@@ -51,8 +51,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use super::{Attr, Bin, Cast, Const, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred, successors};
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES};
+use super::{
+    Attr, Bin, Cast, Const, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
+    successors,
+};
+use crate::emit::shader::{
+    ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLES,
+};
 
 /// One NVIDIA SM generation's shared-memory occupancy rules.
 struct SmTarget {
@@ -187,8 +192,16 @@ enum SourceKey {
 /// Reads one batch load can serve (a heap batch takes each lane's slot).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum SourceGroup {
-    Binding { bind: V, index: ExprId, props: V, comps: u32 },
-    Heap { props: V, comps: u32 },
+    Binding {
+        bind: V,
+        index: ExprId,
+        props: V,
+        comps: u32,
+    },
+    Heap {
+        props: V,
+        comps: u32,
+    },
 }
 
 /// A group-uniform, loop-invariant value, as the entry recomputes it.
@@ -196,17 +209,49 @@ enum SourceGroup {
 enum ExprDef {
     Const(V),
     /// `dx.op.cbufferLoadLegacy` through a bound constant buffer.
-    CBufLoad { func: u32, bind: V, index: ExprId, props: V, reg: ExprId },
+    CBufLoad {
+        func: u32,
+        bind: V,
+        index: ExprId,
+        props: V,
+        reg: ExprId,
+    },
     /// Integer arithmetic.
-    Bin { op: u8, a: ExprId, b: ExprId },
-    Cast { ty: Ty, op: u8, v: ExprId },
-    Cmp { pred: u8, a: ExprId, b: ExprId },
-    Select { cond: ExprId, t: ExprId, f: ExprId },
-    Extract { agg: ExprId, comp: u32 },
+    Bin {
+        op: u8,
+        a: ExprId,
+        b: ExprId,
+    },
+    Cast {
+        ty: Ty,
+        op: u8,
+        v: ExprId,
+    },
+    Cmp {
+        pred: u8,
+        a: ExprId,
+        b: ExprId,
+    },
+    Select {
+        cond: ExprId,
+        t: ExprId,
+        f: ExprId,
+    },
+    Extract {
+        agg: ExprId,
+        comp: u32,
+    },
     /// A `ReadNone` integer `dx.op` (`groupId`, `binary.i32` min/max...).
-    PureCall { func: u32, args: Vec<ExprId> },
+    PureCall {
+        func: u32,
+        args: Vec<ExprId>,
+    },
     /// A dword of a staged read, read back from shared memory.
-    PreloadDword { cand: u32, comp: u8, ty: Ty },
+    PreloadDword {
+        cand: u32,
+        comp: u8,
+        ty: Ty,
+    },
 }
 
 struct ExprTable {
@@ -218,7 +263,11 @@ struct ExprTable {
 
 impl ExprTable {
     fn new() -> Self {
-        Self { defs: Vec::new(), ids: HashMap::new(), stages: Vec::new() }
+        Self {
+            defs: Vec::new(),
+            ids: HashMap::new(),
+            stages: Vec::new(),
+        }
     }
 
     fn intern(&mut self, def: ExprDef, stage: u8) -> ExprId {
@@ -378,7 +427,9 @@ fn handle_source(m: &Module, h: V) -> Option<HandleSource> {
     let &[made, props] = ann else { return None };
     const_fields(m, props, 2)?;
     if let Some((_, args)) = dx_call(m, made, "dx.op.createHandleFromBinding", 217) {
-        let &[bind, index, nonuniform] = args else { return None };
+        let &[bind, index, nonuniform] = args else {
+            return None;
+        };
         const_fields(m, bind, 4)?;
         if m.int_value(nonuniform) != Some(0) {
             return None;
@@ -386,7 +437,9 @@ fn handle_source(m: &Module, h: V) -> Option<HandleSource> {
         return Some(HandleSource::Binding { bind, index, props });
     }
     let (_, args) = dx_call(m, made, "dx.op.createHandleFromHeap", 218)?;
-    let &[slot, sampler, nonuniform] = args else { return None };
+    let &[slot, sampler, nonuniform] = args else {
+        return None;
+    };
     if m.int_value(sampler) != Some(0) || m.int_value(nonuniform) != Some(0) {
         return None;
     }
@@ -484,15 +537,29 @@ fn decl_compatible(m: &Module, name: &str, ret: &TypeDef, params: &[TypeDef]) ->
     };
     m.types[r.0 as usize] == *ret
         && ps.len() == params.len()
-        && ps.iter().zip(params).all(|(p, want)| m.types[p.0 as usize] == *want)
+        && ps
+            .iter()
+            .zip(params)
+            .all(|(p, want)| m.types[p.0 as usize] == *want)
 }
 
 /// Lowest power-of-two byte alignment of an expression's value (up to 16).
-fn expr_byte_align(m: &Module, id: ExprId, exprs: &ExprTable, memo: &mut HashMap<ExprId, u32>) -> u32 {
+fn expr_byte_align(
+    m: &Module,
+    id: ExprId,
+    exprs: &ExprTable,
+    memo: &mut HashMap<ExprId, u32>,
+) -> u32 {
     if let Some(&a) = memo.get(&id) {
         return a;
     }
-    let align_of = |v: u64| if v == 0 { 16 } else { 1u32 << v.trailing_zeros().min(4) };
+    let align_of = |v: u64| {
+        if v == 0 {
+            16
+        } else {
+            1u32 << v.trailing_zeros().min(4)
+        }
+    };
     let const_of = |e: ExprId| match exprs.def(e) {
         ExprDef::Const(v) => m.int_k(*v).map(|(_, k)| k),
         _ => None,
@@ -500,7 +567,10 @@ fn expr_byte_align(m: &Module, id: ExprId, exprs: &ExprTable, memo: &mut HashMap
     let res = match exprs.def(id) {
         ExprDef::Const(v) => m.int_k(*v).map(|(_, k)| align_of(k)).unwrap_or(1),
         &ExprDef::Bin { op, a, b } => {
-            let (aa, ab) = (expr_byte_align(m, a, exprs, memo), expr_byte_align(m, b, exprs, memo));
+            let (aa, ab) = (
+                expr_byte_align(m, a, exprs, memo),
+                expr_byte_align(m, b, exprs, memo),
+            );
             match bin_from_code(op) {
                 Some(Bin::Add | Bin::Sub | Bin::Or | Bin::Xor) => aa.min(ab),
                 Some(Bin::Mul) => aa.saturating_mul(ab).min(16),
@@ -519,7 +589,9 @@ fn expr_byte_align(m: &Module, id: ExprId, exprs: &ExprTable, memo: &mut HashMap
                 1
             }
         }
-        &ExprDef::Select { t, f, .. } => expr_byte_align(m, t, exprs, memo).min(expr_byte_align(m, f, exprs, memo)),
+        &ExprDef::Select { t, f, .. } => {
+            expr_byte_align(m, t, exprs, memo).min(expr_byte_align(m, f, exprs, memo))
+        }
         ExprDef::PureCall { func, args } => {
             // `binary.i32` UMax / UMin of two aligned values is aligned;
             // `tertiary.i32` IMad / UMad preserves gcd alignment.
@@ -561,7 +633,10 @@ fn expr_u32_max(m: &Module, id: ExprId, exprs: &ExprTable, memo: &mut HashMap<Ex
     let res = match exprs.def(id) {
         ExprDef::Const(v) => m.int_k(*v).map(|(_, k)| k & full).unwrap_or(full),
         &ExprDef::Bin { op, a, b } => {
-            let (ha, hb) = (expr_u32_max(m, a, exprs, memo), expr_u32_max(m, b, exprs, memo));
+            let (ha, hb) = (
+                expr_u32_max(m, a, exprs, memo),
+                expr_u32_max(m, b, exprs, memo),
+            );
             match bin_from_code(op) {
                 Some(Bin::And) => ha.min(hb),
                 Some(Bin::LShr) => match const_of(b) {
@@ -575,7 +650,13 @@ fn expr_u32_max(m: &Module, id: ExprId, exprs: &ExprTable, memo: &mut HashMap<Ex
                 Some(Bin::Add) if ha + hb <= full => ha + hb,
                 Some(Bin::Mul) => ha.checked_mul(hb).filter(|&p| p <= full).unwrap_or(full),
                 Some(Bin::Or | Bin::Xor) => {
-                    let up = |x: u64| u64::from(u32::MAX.checked_shr((x as u32).leading_zeros()).unwrap_or(0));
+                    let up = |x: u64| {
+                        u64::from(
+                            u32::MAX
+                                .checked_shr((x as u32).leading_zeros())
+                                .unwrap_or(0),
+                        )
+                    };
                     (up(ha) | up(hb)).min(full)
                 }
                 _ => full,
@@ -585,7 +666,9 @@ fn expr_u32_max(m: &Module, id: ExprId, exprs: &ExprTable, memo: &mut HashMap<Ex
             Some(Cast::ZExt) => expr_u32_max(m, v, exprs, memo),
             _ => full,
         },
-        &ExprDef::Select { t, f, .. } => expr_u32_max(m, t, exprs, memo).max(expr_u32_max(m, f, exprs, memo)),
+        &ExprDef::Select { t, f, .. } => {
+            expr_u32_max(m, t, exprs, memo).max(expr_u32_max(m, f, exprs, memo))
+        }
         ExprDef::PureCall { func, args } => {
             let name = func_name(m, *func);
             match (name, args.as_slice()) {
@@ -670,7 +753,11 @@ impl<'a> EntryPostdom<'a> {
         let is_sink = (0..n)
             .map(|b| successors(m.blocks[b].term).is_empty() || !reaches_ret[b])
             .collect();
-        Some(Self { m, is_sink, cache: vec![None; n] })
+        Some(Self {
+            m,
+            is_sink,
+            cache: vec![None; n],
+        })
     }
 
     fn get(&mut self, cand: usize) -> bool {
@@ -713,7 +800,12 @@ fn val_expr(v: V, exprs: &mut ExprTable, inst_expr: &[Option<ExprId>]) -> Option
 }
 
 /// Decides the staging for `m`, or why not (`None`), without changing it.
-fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u32) -> Option<Plan> {
+fn plan(
+    m: &Module,
+    threads: [u32; 3],
+    lds_slot_global: Option<V>,
+    lds_dwords: u32,
+) -> Option<Plan> {
     let cta_threads = threads.iter().try_fold(1u32, |a, &t| a.checked_mul(t))?;
     if cta_threads <= PRELOAD_WARP_LANES || cta_threads > 1024 || m.pixel_stage {
         return None;
@@ -725,11 +817,17 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
     // The program's shared memory, as the shader and the module both see it.
     let (existing_dwords, lds_global) = match (lds_state(m), lds_slot_global) {
         (LdsState::Absent, None) => (lds_dwords, None),
-        (LdsState::Valid { global, dwords }, Some(V::Global(g))) if g == global => (dwords.max(lds_dwords), Some(global)),
+        (LdsState::Valid { global, dwords }, Some(V::Global(g))) if g == global => {
+            (dwords.max(lds_dwords), Some(global))
+        }
         _ => return None,
     };
     let max_lds_bytes = lds_preload_ceiling_bytes(cta_threads, existing_dwords);
-    let guard = if existing_dwords > 0 { PRELOAD_GUARD_DWORDS } else { 0 };
+    let guard = if existing_dwords > 0 {
+        PRELOAD_GUARD_DWORDS
+    } else {
+        0
+    };
     let base_dwords = existing_dwords.checked_add(guard)?;
     let base_bytes = base_dwords.checked_mul(4)?;
     if max_lds_bytes <= base_bytes {
@@ -774,7 +872,11 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
     let mut in_loop = vec![false; n_blocks];
     let mut loop_depth = vec![0u32; n_blocks];
     for &h in &rpo {
-        let back: Vec<usize> = preds[h].iter().copied().filter(|&u| dominates(h, u)).collect();
+        let back: Vec<usize> = preds[h]
+            .iter()
+            .copied()
+            .filter(|&u| dominates(h, u))
+            .collect();
         if back.is_empty() {
             continue;
         }
@@ -848,7 +950,12 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
     let mut cand_ids: HashMap<(SourceKey, ExprId), u32> = HashMap::new();
     let mut pdom_cbuf: BTreeSet<ExprId> = BTreeSet::new();
     let mut pdom_sources: BTreeSet<SourceKey> = BTreeSet::new();
-    let mut decls = Decls { handle_ty: Ty(0), annotate: u32::MAX, from_binding: None, from_heap: None };
+    let mut decls = Decls {
+        handle_ty: Ty(0),
+        annotate: u32::MAX,
+        from_binding: None,
+        from_heap: None,
+    };
 
     for _pass in 0..4 {
         let mut changed = false;
@@ -871,39 +978,71 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                             Bin::SDiv => k.is_some_and(|k| k != 0 && k != -1),
                             _ => true,
                         };
-                        let (Some(ea), Some(eb)) = (val_expr(a, &mut exprs, &inst_expr), val_expr(c, &mut exprs, &inst_expr)) else {
+                        let (Some(ea), Some(eb)) = (
+                            val_expr(a, &mut exprs, &inst_expr),
+                            val_expr(c, &mut exprs, &inst_expr),
+                        ) else {
                             continue;
                         };
                         if !safe {
                             continue;
                         }
-                        let (ea, eb) = if matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor) && eb < ea {
-                            (eb, ea)
-                        } else {
-                            (ea, eb)
-                        };
-                        (ExprDef::Bin { op: op as u8, a: ea, b: eb }, exprs.stage(ea).max(exprs.stage(eb)))
+                        let (ea, eb) =
+                            if matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
+                                && eb < ea
+                            {
+                                (eb, ea)
+                            } else {
+                                (ea, eb)
+                            };
+                        (
+                            ExprDef::Bin {
+                                op: op as u8,
+                                a: ea,
+                                b: eb,
+                            },
+                            exprs.stage(ea).max(exprs.stage(eb)),
+                        )
                     }
                     &Op::Cast(op, a) => {
                         let from = m.type_of(a);
                         let exact = match op {
-                            Cast::Trunc | Cast::ZExt | Cast::SExt => is_int(m, ty) && is_int(m, from),
+                            Cast::Trunc | Cast::ZExt | Cast::SExt => {
+                                is_int(m, ty) && is_int(m, from)
+                            }
                             Cast::Bitcast => is_scalar(m, ty) && is_scalar(m, from),
                             _ => false,
                         };
                         let Some(ea) = val_expr(a, &mut exprs, &inst_expr).filter(|_| exact) else {
                             continue;
                         };
-                        (ExprDef::Cast { ty, op: op as u8, v: ea }, exprs.stage(ea))
+                        (
+                            ExprDef::Cast {
+                                ty,
+                                op: op as u8,
+                                v: ea,
+                            },
+                            exprs.stage(ea),
+                        )
                     }
                     &Op::Cmp(p, a, c) => {
                         if !is_int(m, m.type_of(a)) {
                             continue;
                         }
-                        let (Some(ea), Some(eb)) = (val_expr(a, &mut exprs, &inst_expr), val_expr(c, &mut exprs, &inst_expr)) else {
+                        let (Some(ea), Some(eb)) = (
+                            val_expr(a, &mut exprs, &inst_expr),
+                            val_expr(c, &mut exprs, &inst_expr),
+                        ) else {
                             continue;
                         };
-                        (ExprDef::Cmp { pred: p, a: ea, b: eb }, exprs.stage(ea).max(exprs.stage(eb)))
+                        (
+                            ExprDef::Cmp {
+                                pred: p,
+                                a: ea,
+                                b: eb,
+                            },
+                            exprs.stage(ea).max(exprs.stage(eb)),
+                        )
                     }
                     &Op::Select(c, t, f) => {
                         if !is_scalar(m, ty) {
@@ -917,7 +1056,14 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                             continue;
                         };
                         let st = exprs.stage(ec).max(exprs.stage(et)).max(exprs.stage(ef));
-                        (ExprDef::Select { cond: ec, t: et, f: ef }, st)
+                        (
+                            ExprDef::Select {
+                                cond: ec,
+                                t: et,
+                                f: ef,
+                            },
+                            st,
+                        )
                     }
                     &Op::Extract(agg, comp) => {
                         if let V::Inst(src) = agg
@@ -925,7 +1071,14 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                         {
                             let load_st = cands[cand as usize].stage;
                             if load_st < MAX_STAGE + 1 && comp < 4 && is_scalar(m, ty) {
-                                (ExprDef::PreloadDword { cand, comp: comp as u8, ty }, load_st + 1)
+                                (
+                                    ExprDef::PreloadDword {
+                                        cand,
+                                        comp: comp as u8,
+                                        ty,
+                                    },
+                                    load_st + 1,
+                                )
                             } else {
                                 continue;
                             }
@@ -938,23 +1091,38 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                     }
                     Op::Call(f, args) => {
                         let (f, name) = (*f, func_name(m, *f));
-                        if name == "dx.op.cbufferLoadLegacy.i32" || name == "dx.op.cbufferLoadLegacy.f32" {
+                        if name == "dx.op.cbufferLoadLegacy.i32"
+                            || name == "dx.op.cbufferLoadLegacy.f32"
+                        {
                             // A constant-buffer row through a bound CBV, read on every path.
-                            let &[code, h, reg] = args.as_slice() else { continue };
+                            let &[code, h, reg] = args.as_slice() else {
+                                continue;
+                            };
                             if m.int_value(code) != Some(59) {
                                 continue;
                             }
-                            let Some(HandleSource::Binding { bind, index, props }) = handle_source(m, h) else {
+                            let Some(HandleSource::Binding { bind, index, props }) =
+                                handle_source(m, h)
+                            else {
                                 continue;
                             };
                             if const_fields(m, bind, 4).is_none_or(|b| b[3] != 2) {
                                 continue;
                             }
-                            let (Some(ei), Some(er)) = (val_expr(index, &mut exprs, &inst_expr), val_expr(reg, &mut exprs, &inst_expr)) else {
+                            let (Some(ei), Some(er)) = (
+                                val_expr(index, &mut exprs, &inst_expr),
+                                val_expr(reg, &mut exprs, &inst_expr),
+                            ) else {
                                 continue;
                             };
                             let st = exprs.stage(ei).max(exprs.stage(er));
-                            let def = ExprDef::CBufLoad { func: f, bind, index: ei, props, reg: er };
+                            let def = ExprDef::CBufLoad {
+                                func: f,
+                                bind,
+                                index: ei,
+                                props,
+                                reg: er,
+                            };
                             if postdom.get(b) {
                                 let id = exprs.intern(def, st);
                                 pdom_cbuf.insert(id);
@@ -968,10 +1136,15 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                             }
                             continue;
                         }
-                        if pure_int_call(name) && is_int(m, ty) && m.funcs[f as usize].attr == Some(Attr::ReadNone) {
+                        if pure_int_call(name)
+                            && is_int(m, ty)
+                            && m.funcs[f as usize].attr == Some(Attr::ReadNone)
+                        {
                             let mut ea = Vec::with_capacity(args.len());
                             for &a in args {
-                                let Some(e) = val_expr(a, &mut exprs, &inst_expr) else { break };
+                                let Some(e) = val_expr(a, &mut exprs, &inst_expr) else {
+                                    break;
+                                };
                                 ea.push(e);
                             }
                             if ea.len() != args.len() {
@@ -979,14 +1152,18 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                             }
                             let st = ea.iter().map(|&e| exprs.stage(e)).max().unwrap_or(0);
                             (ExprDef::PureCall { func: f, args: ea }, st)
-                        } else if name == "dx.op.rawBufferLoad.f32" || name == "dx.op.rawBufferLoad.i32" {
+                        } else if name == "dx.op.rawBufferLoad.f32"
+                            || name == "dx.op.rawBufferLoad.i32"
+                        {
                             let Some((source, offset, st, align, mask, src)) =
                                 classify_raw_load(m, args, any_buf_stores, &mut exprs, &inst_expr)
                             else {
                                 continue;
                             };
                             // The handle's declarations, for the batch loads.
-                            let Some((ann, made)) = handle_funcs(m, args[1]) else { continue };
+                            let Some((ann, made)) = handle_funcs(m, args[1]) else {
+                                continue;
+                            };
                             decls.handle_ty = m.type_of(args[1]);
                             decls.annotate = ann;
                             match src {
@@ -997,7 +1174,10 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                             if pdom {
                                 pdom_sources.insert(source);
                             }
-                            if st <= MAX_STAGE && !non_extract_use[iu] && !extract_users[iu].is_empty() {
+                            if st <= MAX_STAGE
+                                && !non_extract_use[iu]
+                                && !extract_users[iu].is_empty()
+                            {
                                 let pdom_mask = if pdom { mask } else { 0 };
                                 let key = (source, offset);
                                 let id = if let Some(&id) = cand_ids.get(&key) {
@@ -1129,7 +1309,9 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
         }
         let safe_align = c.min_align.min(proven).clamp(4, 16);
         match c.source {
-            SourceKey::Heap { props, .. } if const_fields(m, props, 2)? == [11, 0] => Some(safe_align),
+            SourceKey::Heap { props, .. } if const_fields(m, props, 2)? == [11, 0] => {
+                Some(safe_align)
+            }
             SourceKey::Binding { bind, props, .. } => {
                 let b = const_fields(m, bind, 4)?;
                 let host_sized = b[2] == i64::from(ROOT_CBV_SPACE)
@@ -1147,7 +1329,9 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
     };
 
     // Greedy by loop weight, each read with what its address needs, within budget.
-    let mut order: Vec<usize> = (0..n_cands).filter(|&c| loop_sites[c] > 0 && needed_mask[c] != 0).collect();
+    let mut order: Vec<usize> = (0..n_cands)
+        .filter(|&c| loop_sites[c] > 0 && needed_mask[c] != 0)
+        .collect();
     order.sort_by(|&a, &b| loop_weight[b].cmp(&loop_weight[a]).then(a.cmp(&b)));
     let mut selected = vec![false; n_cands];
     let mut sel_mask = needed_mask.clone();
@@ -1156,7 +1340,11 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
     let mut selected_loop_sites = 0usize;
     for cid in order {
         let mut trial: Vec<(usize, u8)> = vec![(cid, sel_mask[cid])];
-        trial.extend(collect_deps(cid).into_iter().map(|(dep, mask)| (dep, sel_mask[dep] | mask)));
+        trial.extend(
+            collect_deps(cid)
+                .into_iter()
+                .map(|(dep, mask)| (dep, sel_mask[dep] | mask)),
+        );
         let mut aligns = Vec::with_capacity(trial.len());
         for &(id, mask) in &trial {
             match execution_safe(id, mask) {
@@ -1175,7 +1363,11 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
         let delta: u32 = widest
             .iter()
             .map(|(&id, &mask)| {
-                let old = if selected[id] { dwords_for_mask(sel_mask[id]) } else { 0 };
+                let old = if selected[id] {
+                    dwords_for_mask(sel_mask[id])
+                } else {
+                    0
+                };
                 dwords_for_mask(mask).saturating_sub(old)
             })
             .sum();
@@ -1194,7 +1386,8 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
         }
         used_dwords += delta;
     }
-    if selected_loop_sites < MIN_LOOP_UNIFORM_LOAD_SITES || used_dwords < MIN_UNIQUE_PRELOAD_DWORDS {
+    if selected_loop_sites < MIN_LOOP_UNIFORM_LOAD_SITES || used_dwords < MIN_UNIQUE_PRELOAD_DWORDS
+    {
         return None;
     }
     // A staged read's widest mask must still be one the entry may load, at
@@ -1216,7 +1409,12 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                 return None;
             }
             let group = match cands[cid].source {
-                SourceKey::Binding { bind, index, props } => SourceGroup::Binding { bind, index, props, comps },
+                SourceKey::Binding { bind, index, props } => SourceGroup::Binding {
+                    bind,
+                    index,
+                    props,
+                    comps,
+                },
                 SourceKey::Heap { props, .. } => SourceGroup::Heap { props, comps },
             };
             let list = grouped.entry(group).or_default();
@@ -1240,7 +1438,13 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
                         cand_slot[cid][c as usize] = base + c * len + lane as u32;
                     }
                 }
-                batches[st as usize].push(Batch { group, cands: chunk.to_vec(), num_comps: comps, min_align, lds_base: base });
+                batches[st as usize].push(Batch {
+                    group,
+                    cands: chunk.to_vec(),
+                    num_comps: comps,
+                    min_align,
+                    lds_base: base,
+                });
             }
         }
     }
@@ -1272,12 +1476,21 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
     if decls.annotate == u32::MAX {
         return None;
     }
-    let uses_heap = batches.iter().flatten().any(|b| matches!(b.group, SourceGroup::Heap { .. }));
-    let uses_binding = batches.iter().flatten().any(|b| matches!(b.group, SourceGroup::Binding { .. }));
+    let uses_heap = batches
+        .iter()
+        .flatten()
+        .any(|b| matches!(b.group, SourceGroup::Heap { .. }));
+    let uses_binding = batches
+        .iter()
+        .flatten()
+        .any(|b| matches!(b.group, SourceGroup::Binding { .. }));
     if (uses_heap && decls.from_heap.is_none()) || (uses_binding && decls.from_binding.is_none()) {
         return None;
     }
-    let cbuf_handles = exprs.defs.iter().any(|d| matches!(d, ExprDef::CBufLoad { .. }));
+    let cbuf_handles = exprs
+        .defs
+        .iter()
+        .any(|d| matches!(d, ExprDef::CBufLoad { .. }));
     if cbuf_handles && !m.func_ids.contains_key("dx.op.createHandleFromBinding") {
         return None;
     }
@@ -1302,8 +1515,18 @@ fn plan(m: &Module, threads: [u32; 3], lds_slot_global: Option<V>, lds_dwords: u
         }
     };
     if !res_ret_ok
-        || !decl_compatible(m, "dx.op.flattenedThreadIdInGroup.i32", &i32d, &[i32d.clone()])
-        || !decl_compatible(m, "dx.op.barrier", &TypeDef::Void, &[i32d.clone(), i32d.clone()])
+        || !decl_compatible(
+            m,
+            "dx.op.flattenedThreadIdInGroup.i32",
+            &i32d,
+            &[i32d.clone()],
+        )
+        || !decl_compatible(
+            m,
+            "dx.op.barrier",
+            &TypeDef::Void,
+            &[i32d.clone(), i32d.clone()],
+        )
     {
         return None;
     }
@@ -1367,13 +1590,26 @@ fn classify_raw_load(
             }
             let host_table = b[2] == i64::from(ROOT_CBV_SPACE)
                 && b[0] == b[1]
-                && [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES].iter().any(|&s| b[0] == i64::from(s));
+                && [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES]
+                    .iter()
+                    .any(|&s| b[0] == i64::from(s));
             if any_buf_stores && !host_table {
                 return None;
             }
             let idx = val_expr(index, exprs, inst_expr)?;
             let st = exprs.stage(idx).max(exprs.stage(off));
-            Some((SourceKey::Binding { bind, index: idx, props }, off, st, align, mask, HandleKind::Binding))
+            Some((
+                SourceKey::Binding {
+                    bind,
+                    index: idx,
+                    props,
+                },
+                off,
+                st,
+                align,
+                mask,
+                HandleKind::Binding,
+            ))
         }
         HandleSource::Heap { slot, props } => {
             if any_buf_stores || const_fields(m, props, 2)? != [11, 0] {
@@ -1381,7 +1617,14 @@ fn classify_raw_load(
             }
             let sl = val_expr(slot, exprs, inst_expr)?;
             let st = exprs.stage(sl).max(exprs.stage(off));
-            Some((SourceKey::Heap { slot: sl, props }, off, st, align, mask, HandleKind::Heap))
+            Some((
+                SourceKey::Heap { slot: sl, props },
+                off,
+                st,
+                align,
+                mask,
+                HandleKind::Heap,
+            ))
         }
     }
 }
@@ -1413,7 +1656,13 @@ struct EmitCtx<'a> {
 
 /// Recomputes expression `id` in `block` (the staging's own blocks, which every
 /// thread of warp 0 runs).
-fn emit_expr(m: &mut Module, id: ExprId, block: usize, cx: &EmitCtx<'_>, memo: &mut HashMap<ExprId, V>) -> V {
+fn emit_expr(
+    m: &mut Module,
+    id: ExprId,
+    block: usize,
+    cx: &EmitCtx<'_>,
+    memo: &mut HashMap<ExprId, V>,
+) -> V {
     if let ExprDef::Const(v) = cx.exprs.def(id) {
         return *v;
     }
@@ -1422,29 +1671,55 @@ fn emit_expr(m: &mut Module, id: ExprId, block: usize, cx: &EmitCtx<'_>, memo: &
     }
     let v = match cx.exprs.def(id).clone() {
         ExprDef::Const(v) => v,
-        ExprDef::CBufLoad { func, bind, index, props, reg } => {
+        ExprDef::CBufLoad {
+            func,
+            bind,
+            index,
+            props,
+            reg,
+        } => {
             let index = emit_expr(m, index, block, cx, memo);
             let reg = emit_expr(m, reg, block, cx, memo);
             let uniform = m.bool(false);
-            let made = call_op(m, block, cx.from_binding.expect("checked by plan"), 217, &[bind, index, uniform]);
+            let made = call_op(
+                m,
+                block,
+                cx.from_binding.expect("checked by plan"),
+                217,
+                &[bind, index, uniform],
+            );
             let h = call_op(m, block, cx.annotate, 216, &[made, props]);
             call_op(m, block, V::Func(func), 59, &[h, reg])
         }
         ExprDef::Bin { op, a, b } => {
-            let (a, b) = (emit_expr(m, a, block, cx, memo), emit_expr(m, b, block, cx, memo));
+            let (a, b) = (
+                emit_expr(m, a, block, cx, memo),
+                emit_expr(m, b, block, cx, memo),
+            );
             m.bin(block, bin_from_code(op).expect("interned from a Bin"), a, b)
         }
         ExprDef::Cast { ty, op, v } => {
             let v = emit_expr(m, v, block, cx, memo);
-            m.cast(block, cast_from_code(op).expect("interned from a Cast"), v, ty)
+            m.cast(
+                block,
+                cast_from_code(op).expect("interned from a Cast"),
+                v,
+                ty,
+            )
         }
         ExprDef::Cmp { pred, a, b } => {
-            let (a, b) = (emit_expr(m, a, block, cx, memo), emit_expr(m, b, block, cx, memo));
+            let (a, b) = (
+                emit_expr(m, a, block, cx, memo),
+                emit_expr(m, b, block, cx, memo),
+            );
             m.cmp(block, pred, a, b)
         }
         ExprDef::Select { cond, t, f } => {
             let c = emit_expr(m, cond, block, cx, memo);
-            let (t, f) = (emit_expr(m, t, block, cx, memo), emit_expr(m, f, block, cx, memo));
+            let (t, f) = (
+                emit_expr(m, t, block, cx, memo),
+                emit_expr(m, f, block, cx, memo),
+            );
             m.select(block, c, t, f)
         }
         ExprDef::Extract { agg, comp } => {
@@ -1452,7 +1727,10 @@ fn emit_expr(m: &mut Module, id: ExprId, block: usize, cx: &EmitCtx<'_>, memo: &
             m.extract(block, agg, comp)
         }
         ExprDef::PureCall { func, args } => {
-            let args: Vec<V> = args.iter().map(|&a| emit_expr(m, a, block, cx, memo)).collect();
+            let args: Vec<V> = args
+                .iter()
+                .map(|&a| emit_expr(m, a, block, cx, memo))
+                .collect();
             m.call(block, V::Func(func), args)
         }
         ExprDef::PreloadDword { cand, comp, ty } => {
@@ -1460,7 +1738,11 @@ fn emit_expr(m: &mut Module, id: ExprId, block: usize, cx: &EmitCtx<'_>, memo: &
             let at = m.i32(slot);
             let ptr = m.element(block, cx.lds, at);
             let bits = m.load(block, ptr);
-            if m.type_of(bits) == ty { bits } else { m.cast(block, Cast::Bitcast, bits, ty) }
+            if m.type_of(bits) == ty {
+                bits
+            } else {
+                m.cast(block, Cast::Bitcast, bits, ty)
+            }
         }
     };
     memo.insert(id, v);
@@ -1479,7 +1761,11 @@ fn lane_select_tree(m: &mut Module, block: usize, vals: &[V], tid_bits: &[V; 5])
         let cond = tid_bits[bit];
         let mut next = Vec::with_capacity(layer.len() / 2);
         for pair in layer.chunks_exact(2) {
-            next.push(if pair[0] == pair[1] { pair[0] } else { m.select(block, cond, pair[1], pair[0]) });
+            next.push(if pair[0] == pair[1] {
+                pair[0]
+            } else {
+                m.select(block, cond, pair[1], pair[0])
+            });
         }
         layer = next;
         bit += 1;
@@ -1531,13 +1817,19 @@ fn apply(m: &mut Module, p: Plan, lds_slot_global: &mut Option<V>, lds_dwords: &
             if let Some(&slot) = p.rewrites.get(&i) {
                 let at = m.i32(slot);
                 let gep = m.insts.len() as u32;
-                m.insts.push(Inst { ty: ptr_i32, op: Op::Gep(arr, lds, vec![zero, at]) });
+                m.insts.push(Inst {
+                    ty: ptr_i32,
+                    op: Op::Gep(arr, lds, vec![zero, at]),
+                });
                 body.push(gep);
                 if m.insts[i as usize].ty == i32t {
                     m.insts[i as usize].op = Op::Load(V::Inst(gep));
                 } else {
                     let ld = m.insts.len() as u32;
-                    m.insts.push(Inst { ty: i32t, op: Op::Load(V::Inst(gep)) });
+                    m.insts.push(Inst {
+                        ty: i32t,
+                        op: Op::Load(V::Inst(gep)),
+                    });
                     body.push(ld);
                     debug_assert_eq!(m.insts[i as usize].ty, f32t);
                     m.insts[i as usize].op = Op::Cast(Cast::Bitcast, V::Inst(ld));
@@ -1554,7 +1846,13 @@ fn apply(m: &mut Module, p: Plan, lds_slot_global: &mut Option<V>, lds_dwords: &
     // The staging, in new blocks between the entry and its old code.
     let orig_body = std::mem::take(&mut m.blocks[0].body);
     let orig_term = m.blocks[0].term.take().expect("checked by plan");
-    let tid_fn = dx_decl(m, "dx.op.flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, &[]);
+    let tid_fn = dx_decl(
+        m,
+        "dx.op.flattenedThreadIdInGroup.i32",
+        Attr::ReadNone,
+        i32t,
+        &[],
+    );
     let tid = call_op(m, 0, tid_fn, 96, &[]);
     let one = m.i32(1);
     let mut tid_bits = [zero; 5];
@@ -1570,18 +1868,24 @@ fn apply(m: &mut Module, p: Plan, lds_slot_global: &mut Option<V>, lds_dwords: &
     }
     let handle_ty = p.decls.handle_ty;
     let res_ret = m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-    let raw_load = dx_decl(m, "dx.op.rawBufferLoad.i32", Attr::ReadOnly, res_ret, &[handle_ty, i32t, i32t, i8t, i32t]);
+    let raw_load = dx_decl(
+        m,
+        "dx.op.rawBufferLoad.i32",
+        Attr::ReadOnly,
+        res_ret,
+        &[handle_ty, i32t, i32t, i8t, i32t],
+    );
     let barrier = dx_decl(m, "dx.op.barrier", Attr::NoDuplicate, void, &[i32t]);
     let cx = EmitCtx {
         exprs: &p.exprs,
         cand_slot: &p.cand_slot,
         lds,
         annotate: V::Func(p.decls.annotate),
-        from_binding: p
-            .decls
-            .from_binding
-            .map(V::Func)
-            .or_else(|| m.func_ids.get("dx.op.createHandleFromBinding").map(|&f| V::Func(f))),
+        from_binding: p.decls.from_binding.map(V::Func).or_else(|| {
+            m.func_ids
+                .get("dx.op.createHandleFromBinding")
+                .map(|&f| V::Func(f))
+        }),
     };
 
     let mut cur = 0usize;
@@ -1606,9 +1910,12 @@ fn apply(m: &mut Module, p: Plan, lds_slot_global: &mut Option<V>, lds_dwords: &
                 }
             }
             let lane_offset = lane_select_tree(m, run, &offsets, &tid_bits);
-            let lane_slot = (!slots.is_empty()).then(|| lane_select_tree(m, run, &slots, &tid_bits));
+            let lane_slot =
+                (!slots.is_empty()).then(|| lane_select_tree(m, run, &slots, &tid_bits));
             let bind_index = match batch.group {
-                SourceGroup::Binding { index, .. } => Some(emit_expr(m, index, run, &cx, &mut memo)),
+                SourceGroup::Binding { index, .. } => {
+                    Some(emit_expr(m, index, run, &cx, &mut memo))
+                }
                 SourceGroup::Heap { .. } => None,
             };
             // A batch of fewer than 32 reads: only its lanes load.
@@ -1626,7 +1933,13 @@ fn apply(m: &mut Module, p: Plan, lds_slot_global: &mut Option<V>, lds_dwords: &
                 SourceGroup::Binding { bind, props, .. } => {
                     let uniform = m.bool(false);
                     let index = bind_index.expect("a binding batch");
-                    let made = call_op(m, io, V::Func(p.decls.from_binding.expect("checked by plan")), 217, &[bind, index, uniform]);
+                    let made = call_op(
+                        m,
+                        io,
+                        V::Func(p.decls.from_binding.expect("checked by plan")),
+                        217,
+                        &[bind, index, uniform],
+                    );
                     call_op(m, io, cx.annotate, 216, &[made, props])
                 }
                 SourceGroup::Heap { props, .. } => {
@@ -1636,18 +1949,34 @@ fn apply(m: &mut Module, p: Plan, lds_slot_global: &mut Option<V>, lds_dwords: &
                     // handle nonuniform, even in a full 32-lane batch.
                     let sampler = m.bool(false);
                     let nonuniform = m.bool(slots.iter().any(|&s| s != slots[0]));
-                    let made = call_op(m, io, V::Func(p.decls.from_heap.expect("checked by plan")), 218, &[slot, sampler, nonuniform]);
+                    let made = call_op(
+                        m,
+                        io,
+                        V::Func(p.decls.from_heap.expect("checked by plan")),
+                        218,
+                        &[slot, sampler, nonuniform],
+                    );
                     call_op(m, io, cx.annotate, 216, &[made, props])
                 }
             };
             let undef = m.undef(i32t);
             let mask = m.i8(((1u32 << batch.num_comps) - 1) as u8);
             let align = m.i32(batch.min_align);
-            let loaded = call_op(m, io, raw_load, 139, &[handle, lane_offset, undef, mask, align]);
+            let loaded = call_op(
+                m,
+                io,
+                raw_load,
+                139,
+                &[handle, lane_offset, undef, mask, align],
+            );
             for c in 0..batch.num_comps {
                 let dword = m.extract(io, loaded, c);
                 let base = m.i32(batch.lds_base + c * len as u32);
-                let at = if len == 1 { base } else { m.bin(io, Bin::Add, base, tid) };
+                let at = if len == 1 {
+                    base
+                } else {
+                    m.bin(io, Bin::Add, base, tid)
+                };
                 let ptr = m.element(io, lds, at);
                 m.store(io, ptr, dword);
             }
@@ -1729,7 +2058,11 @@ mod tests {
     }
 
     fn mask(bits: u32) -> u64 {
-        if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 }
+        if bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        }
     }
 
     struct Thread {
@@ -1771,7 +2104,9 @@ mod tests {
                     ),
                 }
             }
-            V::Inst(i) => t.vals[i as usize].clone().unwrap_or_else(|| panic!("%{i} read before it is made")),
+            V::Inst(i) => t.vals[i as usize]
+                .clone()
+                .unwrap_or_else(|| panic!("%{i} read before it is made")),
             V::Global(g) => Val::P(g, 0),
             V::Func(_) => panic!("a function as a value"),
         }
@@ -1793,8 +2128,13 @@ mod tests {
                     .phis
                     .iter()
                     .map(|&p| {
-                        let Op::Phi(inc) = &m.insts[p as usize].op else { panic!("%{p}: no phi") };
-                        let &(v, _) = inc.iter().find(|x| x.1 == t.from).expect("an incoming edge");
+                        let Op::Phi(inc) = &m.insts[p as usize].op else {
+                            panic!("%{p}: no phi")
+                        };
+                        let &(v, _) = inc
+                            .iter()
+                            .find(|x| x.1 == t.from)
+                            .expect("an incoming edge");
                         (p, get(m, t, v))
                     })
                     .collect();
@@ -1830,7 +2170,9 @@ mod tests {
                         let x = int(&get(m, t, a));
                         let from = width(m, m.type_of(a));
                         Val::I(match op {
-                            Cast::SExt if from < 64 && x >> (from - 1) & 1 == 1 => (x | !mask(from)) & mask(w),
+                            Cast::SExt if from < 64 && x >> (from - 1) & 1 == 1 => {
+                                (x | !mask(from)) & mask(w)
+                            }
                             _ => x & mask(w),
                         })
                     }
@@ -1847,29 +2189,46 @@ mod tests {
                         }))
                     }
                     &Op::Select(c, a, b) => {
-                        if int(&get(m, t, c)) != 0 { get(m, t, a) } else { get(m, t, b) }
+                        if int(&get(m, t, c)) != 0 {
+                            get(m, t, a)
+                        } else {
+                            get(m, t, b)
+                        }
                     }
                     &Op::Extract(a, k) => match get(m, t, a) {
                         Val::Agg(f) => Val::I(f[k as usize]),
                         v => panic!("extract of {v:?}"),
                     },
                     Op::Gep(_, base, idx) => {
-                        let Val::P(g, 0) = get(m, t, *base) else { panic!("gep base") };
+                        let Val::P(g, 0) = get(m, t, *base) else {
+                            panic!("gep base")
+                        };
                         Val::P(g, int(&get(m, t, idx[1])))
                     }
                     &Op::Load(p) => {
-                        let Val::P(g, at) = get(m, t, p) else { panic!("load address") };
+                        let Val::P(g, at) = get(m, t, p) else {
+                            panic!("load address")
+                        };
                         if m.globals[g as usize].space == 3 {
-                            Val::I(*sh.lds.get(at as usize).unwrap_or_else(|| panic!("shared read out of bounds: {at}")))
+                            Val::I(
+                                *sh.lds
+                                    .get(at as usize)
+                                    .unwrap_or_else(|| panic!("shared read out of bounds: {at}")),
+                            )
                         } else {
                             Val::I(t.private.get(&(g, at)).copied().unwrap_or(0))
                         }
                     }
                     &Op::Store(p, v) => {
-                        let Val::P(g, at) = get(m, t, p) else { panic!("store address") };
+                        let Val::P(g, at) = get(m, t, p) else {
+                            panic!("store address")
+                        };
                         let v = int(&get(m, t, v));
                         if m.globals[g as usize].space == 3 {
-                            assert!((at as usize) < sh.lds.len(), "shared write out of bounds: {at}");
+                            assert!(
+                                (at as usize) < sh.lds.len(),
+                                "shared write out of bounds: {at}"
+                            );
                             sh.lds[at as usize] = v;
                             sh.lds_log.push((t.tid, at, sh.round));
                             if at < sh.guest {
@@ -1889,7 +2248,9 @@ mod tests {
                             "dx.op.groupId.i32" => Val::I(7),
                             "dx.op.createHandleFromHeap" => Val::H(int(&args[1])),
                             "dx.op.createHandleFromBinding" => {
-                                let Val::Agg(b) = &args[1] else { panic!("binding") };
+                                let Val::Agg(b) = &args[1] else {
+                                    panic!("binding")
+                                };
                                 Val::H(1_000_000 + b[2] * 1000 + b[0] + int(&args[2]))
                             }
                             "dx.op.annotateHandle" => args[1].clone(),
@@ -1954,7 +2315,12 @@ mod tests {
                 _ => 0,
             })
             .sum();
-        let mut sh = Shared { lds: vec![0; lds_len], lds_log: Vec::new(), round: 0, guest: u64::from(guest) };
+        let mut sh = Shared {
+            lds: vec![0; lds_len],
+            lds_log: Vec::new(),
+            round: 0,
+            guest: u64::from(guest),
+        };
         let mut ts: Vec<Thread> = (0..threads)
             .map(|tid| Thread {
                 tid: u64::from(tid),
@@ -2018,7 +2384,14 @@ mod tests {
         let undef = s.m.undef(s.t.i32);
         let (mask, align) = (s.m.i8(mask), s.m.i32(4));
         let ret = s.t.res_ret;
-        s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ret, 139, &[h, off, undef, mask, align])
+        s.op(
+            b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[h, off, undef, mask, align],
+        )
     }
 
     fn bits(s: &mut Shader, b: usize, ld: V, c: u32) -> V {
@@ -2048,7 +2421,14 @@ mod tests {
             let ud = s.user_data_handle();
             let reg = s.m.i32(0);
             let ret = s.t.cbuf_ret;
-            let row = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, ret, 59, &[ud, reg]);
+            let row = s.op(
+                e,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                ret,
+                59,
+                &[ud, reg],
+            );
             let x = s.m.extract(e, row, 1);
             let k = s.m.i32(0x3F0);
             s.m.bin(e, Bin::And, x, k)
@@ -2085,10 +2465,13 @@ mod tests {
             for c in 0..2 {
                 let x = bits(&mut s, body, ld, c);
                 first.get_or_insert(x);
-                a = s.m.bin(body, if c == 0 { Bin::Add } else { Bin::Xor }, a, x);
+                a =
+                    s.m.bin(body, if c == 0 { Bin::Add } else { Bin::Xor }, a, x);
             }
         }
-        if sh.chained && let Some(x) = first {
+        if sh.chained
+            && let Some(x) = first
+        {
             let k = s.m.i32(0xF0);
             let low = s.m.bin(body, Bin::And, x, k);
             let far = s.m.i32(0x400);
@@ -2102,7 +2485,14 @@ mod tests {
         s.m.terminate(body, Term::Br(head));
         s.m.set_phi(i, vec![(zero, e), (i1, body)]);
         s.m.set_phi(acc, vec![(acc0, e), (a, body)]);
-        let tid = s.op(exit, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let tid = s.op(
+            exit,
+            "flattenedThreadIdInGroup.i32",
+            Attr::ReadNone,
+            i32t,
+            96,
+            &[],
+        );
         if let Some(lds) = lds {
             let three = s.m.i32(3);
             let idx = s.m.bin(exit, Bin::And, tid, three);
@@ -2118,7 +2508,14 @@ mod tests {
             let undef = s.m.undef(i32t);
             let (mask, align) = (s.m.i8(1), s.m.i32(4));
             let void = s.t.void;
-            s.op(exit, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, tid, undef, acc, acc, acc, acc, mask, align]);
+            s.op(
+                exit,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[uav, tid, undef, acc, acc, acc, acc, mask, align],
+            );
         }
         s.m.terminate(exit, Term::Ret);
         (s, lds)
@@ -2131,7 +2528,10 @@ mod tests {
         let (mut s, mut lds) = build(sh);
         let mut dwords = s.lds_dwords;
         let threads = sh.threads.iter().product::<u32>();
-        if !s.m.preload_loop_uniform_lds(sh.threads, &mut lds, &mut dwords) {
+        if !s
+            .m
+            .preload_loop_uniform_lds(sh.threads, &mut lds, &mut dwords)
+        {
             return None;
         }
         assert_well_formed(&s.m);
@@ -2143,18 +2543,36 @@ mod tests {
         assert_eq!(want, got, "{sh:?}");
         // The staging writes only past the program's memory and the guard,
         // only from the first warp, only before the program runs.
-        let first_program_round = shared.lds_log.iter().filter(|w| (w.1 as u32) < sh.existing).map(|w| w.2).min();
+        let first_program_round = shared
+            .lds_log
+            .iter()
+            .filter(|w| (w.1 as u32) < sh.existing)
+            .map(|w| w.2)
+            .min();
         for &(tid, at, round) in &shared.lds_log {
             if at as u32 >= sh.existing {
-                assert!(at as u32 >= sh.existing + if sh.existing > 0 { PRELOAD_GUARD_DWORDS } else { 0 });
+                assert!(
+                    at as u32
+                        >= sh.existing
+                            + if sh.existing > 0 {
+                                PRELOAD_GUARD_DWORDS
+                            } else {
+                                0
+                            }
+                );
                 assert!((at as u32) < dwords);
                 assert!(tid < u64::from(PRELOAD_WARP_LANES));
                 assert!(first_program_round.is_none_or(|r| round < r));
             }
         }
-        let Some(V::Global(g)) = lds else { panic!("a shared-memory global") };
+        let Some(V::Global(g)) = lds else {
+            panic!("a shared-memory global")
+        };
         assert_eq!(s.m.globals[g as usize].name, "lds");
-        assert_eq!(s.m.types[s.m.globals[g as usize].ty.0 as usize], TypeDef::Array(dwords, s.m.ty_i32.unwrap()));
+        assert_eq!(
+            s.m.types[s.m.globals[g as usize].ty.0 as usize],
+            TypeDef::Array(dwords, s.m.ty_i32.unwrap())
+        );
         Some(dwords)
     }
 
@@ -2178,7 +2596,9 @@ mod tests {
                 });
             }
             for &p in &blk.phis {
-                let Op::Phi(inc) = &m.insts[p as usize].op else { panic!() };
+                let Op::Phi(inc) = &m.insts[p as usize].op else {
+                    panic!()
+                };
                 let mut froms: Vec<usize> = inc.iter().map(|x| x.1).collect();
                 froms.sort_unstable();
                 let mut ps = preds[b].clone();
@@ -2189,7 +2609,11 @@ mod tests {
     }
 
     fn snapshot(m: &Module) -> (usize, Vec<String>) {
-        let blocks = m.blocks.iter().map(|b| format!("{:?} {:?} {:?}", b.phis, b.body, b.term)).collect();
+        let blocks = m
+            .blocks
+            .iter()
+            .map(|b| format!("{:?} {:?} {:?}", b.phis, b.body, b.term))
+            .collect();
         (m.insts.len(), blocks)
     }
 
@@ -2221,7 +2645,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(staged_handles, 2, "one original and one uniform preload handle");
+        assert_eq!(
+            staged_handles, 2,
+            "one original and one uniform preload handle"
+        );
         let barriers = s
             .m
             .insts
@@ -2234,20 +2661,47 @@ mod tests {
     #[test]
     fn stages_chained_cbuffer_and_root_table_reads() {
         for sh in [
-            Shape { chained: true, ..BASE },
+            Shape {
+                chained: true,
+                ..BASE
+            },
             Shape { cbuf: true, ..BASE },
-            Shape { cbuf: true, chained: true, sites: 20, ..BASE },
-            Shape { source: Src::Shifts, ..BASE },
-            Shape { existing: 0, ..BASE },
-            Shape { threads: [8, 8, 2], ..BASE },
-            Shape { sites: 40, threads: [256, 1, 1], ..BASE },
+            Shape {
+                cbuf: true,
+                chained: true,
+                sites: 20,
+                ..BASE
+            },
+            Shape {
+                source: Src::Shifts,
+                ..BASE
+            },
+            Shape {
+                existing: 0,
+                ..BASE
+            },
+            Shape {
+                threads: [8, 8, 2],
+                ..BASE
+            },
+            Shape {
+                sites: 40,
+                threads: [256, 1, 1],
+                ..BASE
+            },
         ] {
             let dwords = staged(sh).unwrap_or_else(|| panic!("{sh:?} not staged"));
             let threads = sh.threads.iter().product();
-            assert!(dwords * 4 <= lds_preload_ceiling_bytes(threads, sh.existing), "{sh:?}");
+            assert!(
+                dwords * 4 <= lds_preload_ceiling_bytes(threads, sh.existing),
+                "{sh:?}"
+            );
         }
         // Two rounds (and two barriers) for the chained read.
-        let (mut s, mut lds) = build(Shape { chained: true, ..BASE });
+        let (mut s, mut lds) = build(Shape {
+            chained: true,
+            ..BASE
+        });
         let mut d = s.lds_dwords;
         assert!(s.m.preload_loop_uniform_lds(BASE.threads, &mut lds, &mut d));
         let barriers = s.m.insts.iter().filter(|i| matches!(&i.op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.barrier")).count();
@@ -2258,24 +2712,45 @@ mod tests {
     fn leaves_unsafe_or_unprofitable_programs_untouched() {
         for sh in [
             // Offsets that change with the loop.
-            Shape { varying: true, ..BASE },
+            Shape {
+                varying: true,
+                ..BASE
+            },
             // No read of the source on every path: a heap slot may be invalid there.
-            Shape { pdom_source: false, ..BASE },
+            Shape {
+                pdom_source: false,
+                ..BASE
+            },
             // A buffer store: a read may not move past it.
-            Shape { store: true, ..BASE },
+            Shape {
+                store: true,
+                ..BASE
+            },
             // A root table without a known size, read only in the loop.
-            Shape { source: Src::Tables, ..BASE },
+            Shape {
+                source: Src::Tables,
+                ..BASE
+            },
             // Too few loop reads to pay for a barrier.
             Shape { sites: 8, ..BASE },
             // One warp: nothing to share.
-            Shape { threads: [32, 1, 1], ..BASE },
-            Shape { threads: [2048, 1, 1], ..BASE },
+            Shape {
+                threads: [32, 1, 1],
+                ..BASE
+            },
+            Shape {
+                threads: [2048, 1, 1],
+                ..BASE
+            },
         ] {
             let (mut s, mut lds) = build(sh);
             let before = snapshot(&s.m);
             let ty = lds.map(|g| s.m.type_of(g));
             let mut d = s.lds_dwords;
-            assert!(!s.m.preload_loop_uniform_lds(sh.threads, &mut lds, &mut d), "{sh:?}");
+            assert!(
+                !s.m.preload_loop_uniform_lds(sh.threads, &mut lds, &mut d),
+                "{sh:?}"
+            );
             assert_eq!(snapshot(&s.m), before, "{sh:?}");
             assert_eq!(d, sh.existing);
             assert_eq!(lds.map(|g| s.m.type_of(g)), ty);
@@ -2296,12 +2771,20 @@ mod tests {
         let mut refused_once = false;
         // Program memory near the ceiling leaves room for fewer reads.
         for existing in (3880..3990).step_by(6) {
-            let sh = Shape { existing, threads, sites: 24, ..BASE };
+            let sh = Shape {
+                existing,
+                threads,
+                sites: 24,
+                ..BASE
+            };
             let ceiling = lds_preload_ceiling_bytes(total, existing);
             match staged(sh) {
                 Some(d) => {
                     staged_once = true;
-                    assert!(d * 4 <= ceiling, "existing {existing}: {d} dwords over {ceiling} bytes");
+                    assert!(
+                        d * 4 <= ceiling,
+                        "existing {existing}: {d} dwords over {ceiling} bytes"
+                    );
                     assert!(d * 4 <= HARD_MAX_TOTAL_LDS_BYTES);
                 }
                 None => refused_once = true,
@@ -2309,7 +2792,11 @@ mod tests {
         }
         assert!(staged_once && refused_once);
         // Program memory past the hard cap: never.
-        let sh = Shape { existing: HARD_MAX_TOTAL_LDS_BYTES / 4, threads, ..BASE };
+        let sh = Shape {
+            existing: HARD_MAX_TOTAL_LDS_BYTES / 4,
+            threads,
+            ..BASE
+        };
         assert_eq!(staged(sh), None);
     }
 
@@ -2322,7 +2809,9 @@ mod tests {
     #[test]
     fn ceiling_never_costs_ada_or_blackwell_a_resident_group() {
         for threads in [33, 64, 96, 128, 192, 256, 320, 384, 512, 640, 768, 1024] {
-            for existing in [0u32, 1, 16, 64, 256, 512, 1024, 2048, 3000, 3900, 4095, 4096, 8000] {
+            for existing in [
+                0u32, 1, 16, 64, 256, 512, 1024, 2048, 3000, 3900, 4095, 4096, 8000,
+            ] {
                 let ceiling = lds_preload_ceiling_bytes(threads, existing);
                 assert!(ceiling <= HARD_MAX_TOTAL_LDS_BYTES && ceiling % 4 == 0);
                 if ceiling == 0 {
@@ -2344,13 +2833,22 @@ mod tests {
 
     #[test]
     fn staging_is_deterministic() {
-        let sh = Shape { chained: true, cbuf: true, sites: 20, ..BASE };
+        let sh = Shape {
+            chained: true,
+            cbuf: true,
+            sites: 20,
+            ..BASE
+        };
         let mut runs = Vec::new();
         for _ in 0..3 {
             let (mut s, mut lds) = build(sh);
             let mut d = s.lds_dwords;
             assert!(s.m.preload_loop_uniform_lds(sh.threads, &mut lds, &mut d));
-            let ops: Vec<String> = s.m.insts.iter().map(|i| format!("{:?} {:?}", i.ty, i.op)).collect();
+            let ops: Vec<String> =
+                s.m.insts
+                    .iter()
+                    .map(|i| format!("{:?} {:?}", i.ty, i.op))
+                    .collect();
             runs.push((snapshot(&s.m), ops, d));
         }
         assert!(runs.windows(2).all(|w| w[0] == w[1]));
@@ -2361,9 +2859,19 @@ mod tests {
         let (mut s, mut lds) = build(BASE);
         let before = snapshot(&s.m);
         let mut d = s.lds_dwords;
-        assert!(!with_lds_preload(false, || run_lds_preload(&mut s.m, BASE.threads, &mut lds, &mut d)));
+        assert!(!with_lds_preload(false, || run_lds_preload(
+            &mut s.m,
+            BASE.threads,
+            &mut lds,
+            &mut d
+        )));
         assert_eq!(snapshot(&s.m), before);
-        assert!(with_lds_preload(true, || run_lds_preload(&mut s.m, BASE.threads, &mut lds, &mut d)));
+        assert!(with_lds_preload(true, || run_lds_preload(
+            &mut s.m,
+            BASE.threads,
+            &mut lds,
+            &mut d
+        )));
     }
 
     #[test]
@@ -2386,10 +2894,31 @@ mod tests {
         let i32t = s.t.i32;
         let i8t = s.m.int(8);
         let z0 = s.m.i32(0);
-        let ter = s.op(s.entry, "tertiary.i32", Attr::ReadNone, i32t, 49, &[z0, z0, z0]);
+        let ter = s.op(
+            s.entry,
+            "tertiary.i32",
+            Attr::ReadNone,
+            i32t,
+            49,
+            &[z0, z0, z0],
+        );
         let bin = s.op(s.entry, "binary.i32", Attr::ReadNone, i32t, 39, &[z0, z0]);
-        let Op::Call(ter_f, _) = s.m.insts[match ter { V::Inst(i) => i as usize, _ => unreachable!() }].op else { unreachable!() };
-        let Op::Call(bin_f, _) = s.m.insts[match bin { V::Inst(i) => i as usize, _ => unreachable!() }].op else { unreachable!() };
+        let Op::Call(ter_f, _) = s.m.insts[match ter {
+            V::Inst(i) => i as usize,
+            _ => unreachable!(),
+        }]
+        .op
+        else {
+            unreachable!()
+        };
+        let Op::Call(bin_f, _) = s.m.insts[match bin {
+            V::Inst(i) => i as usize,
+            _ => unreachable!(),
+        }]
+        .op
+        else {
+            unreachable!()
+        };
         let mut t = ExprTable::new();
         let c = |t: &mut ExprTable, s: &mut Shader, v: u32| t.intern(ExprDef::Const(s.m.i32(v)), 0);
         let (c0, c2, c4, c8, c12, c16, c39, c49, c52) = (
@@ -2405,14 +2934,66 @@ mod tests {
         );
         let k_big = c(&mut t, &mut s, 0x8000_0000);
         let u8_k = t.intern(ExprDef::Const(s.m.int_const(i8t, 12)), 0);
-        let zext = t.intern(ExprDef::Cast { ty: i32t, op: Cast::ZExt as u8, v: u8_k }, 0);
-        let ubfe = t.intern(ExprDef::PureCall { func: ter_f, args: vec![c52, c4, c2, c12] }, 0);
-        let ubfe0 = t.intern(ExprDef::PureCall { func: ter_f, args: vec![c52, c0, c2, c12] }, 0);
-        let umad = t.intern(ExprDef::PureCall { func: ter_f, args: vec![c49, c4, c8, c16] }, 0);
-        let mul = t.intern(ExprDef::Bin { op: Bin::Mul as u8, a: c8, b: c4 }, 0);
-        let mul_ovf = t.intern(ExprDef::Bin { op: Bin::Mul as u8, a: k_big, b: c4 }, 0);
-        let or = t.intern(ExprDef::Bin { op: Bin::Or as u8, a: c8, b: c4 }, 0);
-        let umax = t.intern(ExprDef::PureCall { func: bin_f, args: vec![c39, c8, c12] }, 0);
+        let zext = t.intern(
+            ExprDef::Cast {
+                ty: i32t,
+                op: Cast::ZExt as u8,
+                v: u8_k,
+            },
+            0,
+        );
+        let ubfe = t.intern(
+            ExprDef::PureCall {
+                func: ter_f,
+                args: vec![c52, c4, c2, c12],
+            },
+            0,
+        );
+        let ubfe0 = t.intern(
+            ExprDef::PureCall {
+                func: ter_f,
+                args: vec![c52, c0, c2, c12],
+            },
+            0,
+        );
+        let umad = t.intern(
+            ExprDef::PureCall {
+                func: ter_f,
+                args: vec![c49, c4, c8, c16],
+            },
+            0,
+        );
+        let mul = t.intern(
+            ExprDef::Bin {
+                op: Bin::Mul as u8,
+                a: c8,
+                b: c4,
+            },
+            0,
+        );
+        let mul_ovf = t.intern(
+            ExprDef::Bin {
+                op: Bin::Mul as u8,
+                a: k_big,
+                b: c4,
+            },
+            0,
+        );
+        let or = t.intern(
+            ExprDef::Bin {
+                op: Bin::Or as u8,
+                a: c8,
+                b: c4,
+            },
+            0,
+        );
+        let umax = t.intern(
+            ExprDef::PureCall {
+                func: bin_f,
+                args: vec![c39, c8, c12],
+            },
+            0,
+        );
         let mut am = HashMap::new();
         let mut mm = HashMap::new();
         assert_eq!(expr_byte_align(&s.m, zext, &t, &mut am), 4);
@@ -2422,7 +3003,10 @@ mod tests {
         assert_eq!(expr_u32_max(&s.m, ubfe0, &t, &mut mm), 0);
         assert_eq!(expr_u32_max(&s.m, umad, &t, &mut mm), 48);
         assert_eq!(expr_u32_max(&s.m, mul, &t, &mut mm), 32);
-        assert_eq!(expr_u32_max(&s.m, mul_ovf, &t, &mut mm), u64::from(u32::MAX));
+        assert_eq!(
+            expr_u32_max(&s.m, mul_ovf, &t, &mut mm),
+            u64::from(u32::MAX)
+        );
         assert_eq!(expr_u32_max(&s.m, or, &t, &mut mm), 15);
         assert_eq!(expr_u32_max(&s.m, umax, &t, &mut mm), 12);
     }
@@ -2438,8 +3022,22 @@ mod tests {
         let mut s = Shader::new(false);
         let i32t = s.t.i32;
         let z0 = s.m.i32(0);
-        let ter = s.op(s.entry, "tertiary.i32", Attr::ReadNone, i32t, 49, &[z0, z0, z0]);
-        let Op::Call(ter_f, _) = s.m.insts[match ter { V::Inst(i) => i as usize, _ => unreachable!() }].op else { unreachable!() };
+        let ter = s.op(
+            s.entry,
+            "tertiary.i32",
+            Attr::ReadNone,
+            i32t,
+            49,
+            &[z0, z0, z0],
+        );
+        let Op::Call(ter_f, _) = s.m.insts[match ter {
+            V::Inst(i) => i as usize,
+            _ => unreachable!(),
+        }]
+        .op
+        else {
+            unreachable!()
+        };
         let mut t = ExprTable::new();
         let c = |t: &mut ExprTable, s: &mut Shader, v: u32| t.intern(ExprDef::Const(s.m.i32(v)), 0);
         let (c1, c4, c8, c16, c24, c48, c49, c52) = (
@@ -2455,8 +3053,17 @@ mod tests {
         let ones = c(&mut t, &mut s, u32::MAX);
         let big = c(&mut t, &mut s, 0x1_0000);
         // an operand the analysis knows nothing of
-        let unknown = t.intern(ExprDef::Cast { ty: i32t, op: Cast::SExt as u8, v: ones }, 0);
-        let pure = |t: &mut ExprTable, args: Vec<ExprId>| t.intern(ExprDef::PureCall { func: ter_f, args }, 0);
+        let unknown = t.intern(
+            ExprDef::Cast {
+                ty: i32t,
+                op: Cast::SExt as u8,
+                v: ones,
+            },
+            0,
+        );
+        let pure = |t: &mut ExprTable, args: Vec<ExprId>| {
+            t.intern(ExprDef::PureCall { func: ter_f, args }, 0)
+        };
         // Ubfe(width 16, offset 24, x): 8 bits remain above the offset.
         let past_top = pure(&mut t, vec![c52, c16, c24, ones]);
         // Ubfe(width 16, unknown offset, x): at most the 16-bit mask.

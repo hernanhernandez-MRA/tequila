@@ -423,21 +423,32 @@ impl Module {
 
     /// Whether `arm` only computes lane-local values for itself and stores
     /// outputs at `index`: its body can run in another arm of the same guard.
-    fn mergeable_output_arm(&self, effects: &[Effect], escapes: &[bool], arm: usize, index: V) -> bool {
+    fn mergeable_output_arm(
+        &self,
+        effects: &[Effect],
+        escapes: &[bool],
+        arm: usize,
+        index: V,
+    ) -> bool {
         !escapes[arm]
-            && self.blocks[arm].body.iter().all(|&id| match self.mesh_output_index(id) {
-                Some(at) => at == index,
-                None => match &self.insts[id as usize].op {
-                    Op::Call(f, _) => {
-                        effects[*f as usize] == Effect::Pure
-                            && !matches!(self.dx_code(id), Some(93..=96))
-                    }
-                    Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) => {
-                        true
-                    }
-                    _ => false,
-                },
-            })
+            && self.blocks[arm]
+                .body
+                .iter()
+                .all(|&id| match self.mesh_output_index(id) {
+                    Some(at) => at == index,
+                    None => match &self.insts[id as usize].op {
+                        Op::Call(f, _) => {
+                            effects[*f as usize] == Effect::Pure
+                                && !matches!(self.dx_code(id), Some(93..=96))
+                        }
+                        Op::Bin(..)
+                        | Op::Cast(..)
+                        | Op::Cmp(..)
+                        | Op::Select(..)
+                        | Op::Extract(..) => true,
+                        _ => false,
+                    },
+                })
     }
 
     /// `LARP_MESH_GUARD_MERGE` (LMB v0.6.3, standalone form): a run of
@@ -792,9 +803,8 @@ mod tests {
         let (pre, header, latch) = s.m.fold_mesh_wave32_ex(4, s.t.i32).unwrap();
         assert_eq!(s.m.hoist_folded_mesh_reads_at(pre, latch, header), 0);
         assert_eq!(s.m.hoist_folded_mesh_reads_at(pre, header, usize::MAX), 0);
-        let moved = super::with_mesh_fold_dyn(false, || {
-            s.m.hoist_folded_mesh_reads_at(pre, header, latch)
-        });
+        let moved =
+            super::with_mesh_fold_dyn(false, || s.m.hoist_folded_mesh_reads_at(pre, header, latch));
         let n = reads.iter().take_while(|&&i| in_entry(&s, i)).count();
         assert_eq!(moved, n);
         assert_eq!(s.m.hoist_folded_mesh_reads(), 0);
@@ -853,8 +863,9 @@ mod w4_tests {
             let mut s = tests::budget_fixture();
             let (pre, header, latch) = s.m.fold_mesh_wave32_ex(4, s.t.i32).unwrap();
             let before = s.m.register_peak();
-            let moved =
-                with_mesh_fold_dyn(dyn_on, || s.m.hoist_folded_mesh_reads_at(pre, header, latch));
+            let moved = with_mesh_fold_dyn(dyn_on, || {
+                s.m.hoist_folded_mesh_reads_at(pre, header, latch)
+            });
             assert_eq!(s.m.ssa_check(), Ok(()));
             if dyn_on {
                 assert!(keeps_occupancy(before, s.m.register_peak()) || moved == 0);
@@ -888,7 +899,12 @@ mod w4_tests {
         let f32t = m.float();
         let void = m.void();
         let ty = m.func_ty(void, vec![i32t, i32t, i32t, i8t, f32t, i32t]);
-        let store = m.function("dx.op.storeVertexOutput.f32", ty, Some(Attr::NoUnwind), false);
+        let store = m.function(
+            "dx.op.storeVertexOutput.f32",
+            ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
         let ptr = m.global("lane", i32t, 3);
         let lane = m.load(head, ptr);
         let limit = m.i32(64);
@@ -921,12 +937,22 @@ mod w4_tests {
             m.store(exit, ptr, merged);
         }
         m.terminate(exit, Term::Ret);
-        Outputs { m, head, arms: [a1, a2], exit }
+        Outputs {
+            m,
+            head,
+            arms: [a1, a2],
+            exit,
+        }
     }
 
     #[test]
     fn guard_merge_joins_a_run_of_same_guard_output_diamonds() {
-        let Outputs { mut m, head, arms: [a1, a2], exit } = output_diamonds(true, false);
+        let Outputs {
+            mut m,
+            head,
+            arms: [a1, a2],
+            exit,
+        } = output_diamonds(true, false);
         assert!(m.checked_rewrite(Module::merge_mesh_output_guards));
         assert!(matches!(m.blocks[head].term, Some(Term::CondBr(_, t, f)) if t == a1 && f == exit));
         assert!(matches!(m.blocks[a1].term, Some(Term::Br(t)) if t == exit));
@@ -943,11 +969,15 @@ mod w4_tests {
     #[test]
     fn guard_merge_keeps_different_guards_and_escaping_arms_apart() {
         for (same_guard, escape) in [(false, false), (true, true)] {
-            let Outputs { mut m, head, arms: [a1, _], .. } = output_diamonds(same_guard, escape);
+            let Outputs {
+                mut m,
+                head,
+                arms: [a1, _],
+                ..
+            } = output_diamonds(same_guard, escape);
             assert!(!m.checked_rewrite(Module::merge_mesh_output_guards));
             assert!(matches!(m.blocks[head].term, Some(Term::CondBr(_, t, _)) if t == a1));
             assert_eq!(m.ssa_check(), Ok(()));
         }
     }
 }
-

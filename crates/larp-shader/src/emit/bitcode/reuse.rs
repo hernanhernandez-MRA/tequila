@@ -180,10 +180,12 @@ impl Cfg {
             }
         }
         let insts = m.insts.len();
-        cfg.malformed |= m
-            .blocks
-            .iter()
-            .any(|blk| blk.phis.iter().chain(&blk.body).any(|&i| i as usize >= insts));
+        cfg.malformed |= m.blocks.iter().any(|blk| {
+            blk.phis
+                .iter()
+                .chain(&blk.body)
+                .any(|&i| i as usize >= insts)
+        });
         cfg.order = post;
         cfg
     }
@@ -215,9 +217,9 @@ impl Cfg {
     /// source (no cycle has two entries).
     pub(super) fn reducible(&self, m: &Module) -> bool {
         self.order.iter().all(|&b| {
-            successors(m.blocks[b].term).iter().all(|&s| {
-                !self.reached(s) || self.rank[s] > self.rank[b] || self.dominates(s, b)
-            })
+            successors(m.blocks[b].term)
+                .iter()
+                .all(|&s| !self.reached(s) || self.rank[s] > self.rank[b] || self.dominates(s, b))
         })
     }
 
@@ -251,7 +253,11 @@ impl Cfg {
                     }
                 }
             }
-            let entries = self.preds[header].iter().copied().filter(|&p| !body[p]).collect();
+            let entries = self.preds[header]
+                .iter()
+                .copied()
+                .filter(|&p| !body[p])
+                .collect();
             loops.push(CfgLoop {
                 header,
                 latches,
@@ -282,7 +288,11 @@ fn inst_of(m: &Module, v: V) -> Option<&Inst> {
 /// Low bits of the 32-bit integer `v` that are zero whatever the program reads.
 pub(super) fn even_low_bits(m: &Module, v: V, depth: u32) -> u32 {
     if let Some((32, k)) = m.int_k(v) {
-        return if k == 0 { 32 } else { (k as u32).trailing_zeros() };
+        return if k == 0 {
+            32
+        } else {
+            (k as u32).trailing_zeros()
+        };
     }
     let Some(inst) = inst_of(m, v) else { return 0 };
     if depth == 0 || int_bits(m, inst.ty) != Some(32) {
@@ -367,14 +377,21 @@ pub(super) fn u32_max_bound(m: &Module, v: V, depth: u32) -> Option<u32> {
         },
         Op::Bin(Bin::Or, a, b) => {
             let x = bound(*a)?.max(bound(*b)?);
-            Some(if x == 0 { 0 } else { u32::MAX >> x.leading_zeros() })
+            Some(if x == 0 {
+                0
+            } else {
+                u32::MAX >> x.leading_zeros()
+            })
         }
         Op::Select(_, t, f) => Some(bound(*t)?.max(bound(*f)?)),
         Op::Cast(Cast::ZExt, x) => {
-            let bits = int_bits(m, inst_of(m, *x).map(|i| i.ty).or_else(|| match *x {
-                V::Const(c) => m.consts.get(c as usize).map(|c| c.0),
-                _ => None,
-            })?)?;
+            let bits = int_bits(
+                m,
+                inst_of(m, *x).map(|i| i.ty).or_else(|| match *x {
+                    V::Const(c) => m.consts.get(c as usize).map(|c| c.0),
+                    _ => None,
+                })?,
+            )?;
             (bits < 32).then(|| (1u32 << bits) - 1)
         }
         Op::Call(f, args) => match (
@@ -407,10 +424,7 @@ pub(super) fn u32_max_bound(m: &Module, v: V, depth: u32) -> Option<u32> {
                     let o = (o & 31) as u32;
                     let eff = w.min(32 - o);
                     let field_max = (1u32 << eff) - 1;
-                    Some(
-                        bound(x)
-                            .map_or(field_max, |bx| (bx >> o).min(field_max)),
-                    )
+                    Some(bound(x).map_or(field_max, |bx| (bx >> o).min(field_max)))
                 } else {
                     Some((1u32 << w) - 1)
                 }
@@ -419,10 +433,9 @@ pub(super) fn u32_max_bound(m: &Module, v: V, depth: u32) -> Option<u32> {
             (Some("dx.op.unaryBits.i32"), &[code, _]) if m.int_k(code) == Some((32, 31)) => {
                 Some(32)
             }
-            (
-                Some("dx.op.threadIdInGroup.i32" | "dx.op.flattenedThreadIdInGroup.i32"),
-                _,
-            ) => Some(1023),
+            (Some("dx.op.threadIdInGroup.i32" | "dx.op.flattenedThreadIdInGroup.i32"), _) => {
+                Some(1023)
+            }
             (Some("dx.op.waveGetLaneIndex"), _) => Some(127),
             _ => None,
         },
@@ -439,17 +452,33 @@ pub(super) fn u32_max_bound(m: &Module, v: V, depth: u32) -> Option<u32> {
 /// and no shader writes.
 pub(super) fn is_host_table_handle(m: &Module, h: V) -> bool {
     use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
-    let Some(Inst { op: Op::Call(fa, a_args), .. }) = inst_of(m, h) else {
+    let Some(Inst {
+        op: Op::Call(fa, a_args),
+        ..
+    }) = inst_of(m, h)
+    else {
         return false;
     };
-    if m.funcs.get(*fa as usize).is_none_or(|f| f.name != "dx.op.annotateHandle") {
+    if m.funcs
+        .get(*fa as usize)
+        .is_none_or(|f| f.name != "dx.op.annotateHandle")
+    {
         return false;
     }
-    let Some(&created) = a_args.get(1) else { return false };
-    let Some(Inst { op: Op::Call(fb, b_args), .. }) = inst_of(m, created) else {
+    let Some(&created) = a_args.get(1) else {
         return false;
     };
-    if m.funcs.get(*fb as usize).is_none_or(|f| f.name != "dx.op.createHandleFromBinding") {
+    let Some(Inst {
+        op: Op::Call(fb, b_args),
+        ..
+    }) = inst_of(m, created)
+    else {
+        return false;
+    };
+    if m.funcs
+        .get(*fb as usize)
+        .is_none_or(|f| f.name != "dx.op.createHandleFromBinding")
+    {
         return false;
     }
     let Some(&V::Const(bind)) = b_args.get(1) else {
@@ -475,7 +504,9 @@ fn uniform(m: &Module, v: V, memo: &mut [Option<bool>], depth: u32) -> bool {
     match v {
         V::Const(i) => match m.consts.get(i as usize).map(|c| &c.1) {
             Some(Const::Undef) | None => false,
-            Some(Const::Aggregate(fields)) => fields.iter().all(|&f| uniform(m, V::Const(f), memo, depth)),
+            Some(Const::Aggregate(fields)) => {
+                fields.iter().all(|&f| uniform(m, V::Const(f), memo, depth))
+            }
             Some(_) => true,
         },
         V::Global(_) | V::Func(_) => true,
@@ -560,12 +591,13 @@ fn uniform_phis(m: &Module, cfg: &Cfg, loops: &[CfgLoop]) -> Vec<Option<bool>> {
             }
             // A varying exit or back edge desynchronises otherwise identical
             // recurrences.
-            let branches_uniform = (0..lp.body.len()).filter(|&b| lp.body[b]).all(|b| {
-                match m.blocks[b].term {
-                    Some(Term::CondBr(c, t, f)) if t != f => uniform(m, c, &mut assumed, 48),
-                    _ => true,
-                }
-            });
+            let branches_uniform =
+                (0..lp.body.len())
+                    .filter(|&b| lp.body[b])
+                    .all(|b| match m.blocks[b].term {
+                        Some(Term::CondBr(c, t, f)) if t != f => uniform(m, c, &mut assumed, 48),
+                        _ => true,
+                    });
             if branches_uniform {
                 for i in phis {
                     proven[i as usize] = Some(true);
@@ -639,7 +671,9 @@ impl Index {
                     }
                 }
                 Op::Call(f, args)
-                    if m.funcs.get(*f as usize).is_some_and(|f| f.name == "dx.op.binary.i32") =>
+                    if m.funcs
+                        .get(*f as usize)
+                        .is_some_and(|f| f.name == "dx.op.binary.i32") =>
                 {
                     if let [code, a, b] = args[..]
                         && m.int_k(code) == Some((32, 40))
@@ -660,7 +694,9 @@ impl Index {
     fn available(&self, at: &impl Fn(V) -> bool) -> bool {
         match self {
             Self::Value(v) => at(*v),
-            Self::Binary(_, args) | Self::Minimum(_, _, args) => args.iter().all(|a| a.available(at)),
+            Self::Binary(_, args) | Self::Minimum(_, _, args) => {
+                args.iter().all(|a| a.available(at))
+            }
         }
     }
 
@@ -745,7 +781,9 @@ fn drop_unread(m: &mut Module, candidates: &[u32]) {
         if iu >= m.insts.len() || dead[iu] || uses[iu] != 0 {
             continue;
         }
-        let Op::Call(f, args) = &m.insts[iu].op else { continue };
+        let Op::Call(f, args) = &m.insts[iu].op else {
+            continue;
+        };
         if effects.get(*f as usize) != Some(&Effect::Pure) {
             continue;
         }
@@ -762,7 +800,8 @@ fn drop_unread(m: &mut Module, candidates: &[u32]) {
         }
     }
     for blk in &mut m.blocks {
-        blk.body.retain(|&i| !dead.get(i as usize).copied().unwrap_or(false));
+        blk.body
+            .retain(|&i| !dead.get(i as usize).copied().unwrap_or(false));
     }
 }
 
@@ -806,7 +845,10 @@ pub(super) fn reuse_descriptors(m: &mut Module) -> bool {
             let Op::Call(annotate, args) = &m.insts[i as usize].op else {
                 continue;
             };
-            if m.funcs.get(*annotate as usize).is_none_or(|f| f.name != "dx.op.annotateHandle") {
+            if m.funcs
+                .get(*annotate as usize)
+                .is_none_or(|f| f.name != "dx.op.annotateHandle")
+            {
                 continue;
             }
             let [annotation_code, V::Inst(h), properties] = args[..] else {
@@ -821,7 +863,9 @@ pub(super) fn reuse_descriptors(m: &mut Module) -> bool {
             let [code, index, sampler, nonuniform] = args[..] else {
                 continue;
             };
-            if m.funcs.get(*create as usize).is_none_or(|f| f.name != "dx.op.createHandleFromHeap")
+            if m.funcs
+                .get(*create as usize)
+                .is_none_or(|f| f.name != "dx.op.createHandleFromHeap")
                 || m.int_k(nonuniform) != Some((1, 0))
                 || !uniform(m, index, &mut invariant, 48)
             {
@@ -880,14 +924,28 @@ pub(super) fn reuse_descriptors(m: &mut Module) -> bool {
     for (key, group) in groups {
         let available = |b: usize| {
             key.index.available(&|v| cfg.available(v, b))
-                && [key.code, key.annotation_code, key.sampler, key.nonuniform, key.properties]
-                    .into_iter()
-                    .all(|v| cfg.available(v, b))
+                && [
+                    key.code,
+                    key.annotation_code,
+                    key.sampler,
+                    key.nonuniform,
+                    key.properties,
+                ]
+                .into_iter()
+                .all(|v| cfg.available(v, b))
         };
         let emit_pair = |m: &mut Module, b: usize| {
             let index = key.index.emit(m, b);
-            let handle = m.call(b, V::Func(key.create), vec![key.code, index, key.sampler, key.nonuniform]);
-            m.call(b, V::Func(key.annotate), vec![key.annotation_code, handle, key.properties])
+            let handle = m.call(
+                b,
+                V::Func(key.create),
+                vec![key.code, index, key.sampler, key.nonuniform],
+            );
+            m.call(
+                b,
+                V::Func(key.annotate),
+                vec![key.annotation_code, handle, key.properties],
+            )
         };
         let mut hoisted = BTreeMap::<usize, V>::new();
         for &(block, instruction) in &group {
@@ -970,8 +1028,12 @@ pub(super) fn reuse_descriptors(m: &mut Module) -> bool {
         };
         let index = key.index.emit(m, common);
         for (_, i) in remaining {
-            let Op::Call(_, args) = &m.insts[i as usize].op else { continue };
-            let Some(&V::Inst(h)) = args.get(1) else { continue };
+            let Op::Call(_, args) = &m.insts[i as usize].op else {
+                continue;
+            };
+            let Some(&V::Inst(h)) = args.get(1) else {
+                continue;
+            };
             if let Op::Call(_, args) = &mut m.insts[h as usize].op
                 && args.len() == 4
             {
@@ -1363,9 +1425,12 @@ struct RawLoadCand {
 }
 
 fn is_raw_load(m: &Module, f: u32) -> bool {
-    m.funcs
-        .get(f as usize)
-        .is_some_and(|f| matches!(f.name.as_str(), "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32"))
+    m.funcs.get(f as usize).is_some_and(|f| {
+        matches!(
+            f.name.as_str(),
+            "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32"
+        )
+    })
 }
 
 fn is_undef(m: &Module, v: V) -> bool {
@@ -1399,12 +1464,15 @@ fn add_const_parts(m: &Module, v: V) -> Option<(V, u64)> {
 
 /// `aligned + bias` with `aligned` a multiple of 16 and `bias <= 12`.
 fn is_biased_raw_base(m: &Module, v: V) -> bool {
-    let Some(inst) = inst_of(m, v) else { return false };
+    let Some(inst) = inst_of(m, v) else {
+        return false;
+    };
     let Op::Bin(Bin::Add, a, b) = inst.op else {
         return false;
     };
     let ok = |aligned: V, bias: V| {
-        even_low_bits(m, aligned, 8) >= 4 && u32_max_bound(m, bias, 8).is_some_and(|max_b| max_b <= 12)
+        even_low_bits(m, aligned, 8) >= 4
+            && u32_max_bound(m, bias, 8).is_some_and(|max_b| max_b <= 12)
     };
     ok(a, b) || ok(b, a)
 }
@@ -1696,7 +1764,8 @@ fn narrow_raw_loads(m: &mut Module) -> bool {
                     && let Some(new_e) = e32.checked_add(shift_bytes)
                 {
                     let new_align = m.int_k(alignment).and_then(|(bits, al)| {
-                        (bits == 32 && al > 4 && !u64::from(shift_bytes).is_multiple_of(al)).then_some(4u32)
+                        (bits == 32 && al > 4 && !u64::from(shift_bytes).is_multiple_of(al))
+                            .then_some(4u32)
                     });
                     let new_element = m.i32(new_e);
                     let new_mask = m.i8(new_mask);
@@ -1743,7 +1812,9 @@ fn narrow_raw_loads(m: &mut Module) -> bool {
 fn writes(m: &Module, effects: &[Effect], i: u32) -> bool {
     match &m.insts[i as usize].op {
         Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => true,
-        Op::Call(f, _) => effects.get(*f as usize).is_none_or(|e| *e == Effect::Writes),
+        Op::Call(f, _) => effects
+            .get(*f as usize)
+            .is_none_or(|e| *e == Effect::Writes),
         _ => false,
     }
 }
@@ -1751,10 +1822,17 @@ fn writes(m: &Module, effects: &[Effect], i: u32) -> bool {
 /// Whether `handle` is an `annotateHandle` of a read-only raw, structured or
 /// typed buffer view (kinds 10..=12, no UAV bit).
 fn is_srv(m: &Module, handle: V) -> bool {
-    let Some(Inst { op: Op::Call(f, args), .. }) = inst_of(m, handle) else {
+    let Some(Inst {
+        op: Op::Call(f, args),
+        ..
+    }) = inst_of(m, handle)
+    else {
         return false;
     };
-    if m.funcs.get(*f as usize).is_none_or(|f| f.name != "dx.op.annotateHandle") {
+    if m.funcs
+        .get(*f as usize)
+        .is_none_or(|f| f.name != "dx.op.annotateHandle")
+    {
         return false;
     }
     let [_, _, V::Const(props)] = args[..] else {
@@ -1780,7 +1858,10 @@ pub(crate) fn raw_loads(m: &mut Module) -> bool {
 /// each dword individually; status and structured reads keep their rules.
 pub(super) fn reuse_raw_loads(m: &mut Module) -> bool {
     if m.blocks.iter().any(|blk| {
-        blk.phis.iter().chain(&blk.body).any(|&i| i as usize >= m.insts.len())
+        blk.phis
+            .iter()
+            .chain(&blk.body)
+            .any(|&i| i as usize >= m.insts.len())
     }) {
         return false;
     }
@@ -1795,7 +1876,14 @@ pub(super) fn reuse_raw_loads(m: &mut Module) -> bool {
         let body = std::mem::take(&mut m.blocks[b].body);
         for (pos, &i) in body.iter().enumerate() {
             if writes(m, &effects, i) {
-                changed |= flush_raw_loads(m, &body, &mut group_order, &mut groups, &mut moved, &mut inserts);
+                changed |= flush_raw_loads(
+                    m,
+                    &body,
+                    &mut group_order,
+                    &mut groups,
+                    &mut moved,
+                    &mut inserts,
+                );
                 continue;
             }
             let Op::Call(f, args) = &m.insts[i as usize].op else {
@@ -1841,7 +1929,14 @@ pub(super) fn reuse_raw_loads(m: &mut Module) -> bool {
                 offset,
             });
         }
-        changed |= flush_raw_loads(m, &body, &mut group_order, &mut groups, &mut moved, &mut inserts);
+        changed |= flush_raw_loads(
+            m,
+            &body,
+            &mut group_order,
+            &mut groups,
+            &mut moved,
+            &mut inserts,
+        );
         m.blocks[b].body = splice_inserts(body, inserts);
     }
     if !moved.is_empty() {
@@ -1869,11 +1964,20 @@ mod tests {
         let t = m.int(32);
         let signature = m.func_ty(t, args);
         m.ptr(signature);
-        m.function(name, signature, if opaque { None } else { Some(Attr::ReadNone) }, false)
+        m.function(
+            name,
+            signature,
+            if opaque { None } else { Some(Attr::ReadNone) },
+            false,
+        )
     }
 
     fn body_ops<'a>(m: &'a Module, b: usize) -> Vec<&'a Op> {
-        m.blocks[b].body.iter().map(|&i| &m.insts[i as usize].op).collect()
+        m.blocks[b]
+            .body
+            .iter()
+            .map(|&i| &m.insts[i as usize].op)
+            .collect()
     }
 
     #[test]
@@ -1883,7 +1987,12 @@ mod tests {
             let i32t = m.int(32);
             let i1t = m.int(1);
             let group = function(&mut m, "dx.op.groupId.i32", vec![i32t; 2], false);
-            let create = function(&mut m, "dx.op.createHandleFromHeap", vec![i32t, i32t, i1t, i1t], false);
+            let create = function(
+                &mut m,
+                "dx.op.createHandleFromHeap",
+                vec![i32t, i32t, i1t, i1t],
+                false,
+            );
             let annotate = function(&mut m, "dx.op.annotateHandle", vec![i32t; 3], false);
             let sink = function(&mut m, "sink", vec![i32t], true);
             let entry = m.new_block();
@@ -1915,7 +2024,9 @@ mod tests {
             // groupId + (add, create, annotate) when moved.
             assert_eq!(m.blocks[entry].body.len(), if skip { 1 } else { 4 });
             // The moved pairs left their blocks; the sinks read the new pair.
-            let V::Func(annotate_id) = annotate else { unreachable!() };
+            let V::Func(annotate_id) = annotate else {
+                unreachable!()
+            };
             for b in [left, right_use] {
                 let calls = body_ops(&m, b)
                     .into_iter()
@@ -1932,7 +2043,12 @@ mod tests {
             let mut m = Module::default();
             let i32t = m.int(32);
             let i1t = m.int(1);
-            let create = function(&mut m, "dx.op.createHandleFromHeap", vec![i32t, i32t, i1t, i1t], false);
+            let create = function(
+                &mut m,
+                "dx.op.createHandleFromHeap",
+                vec![i32t, i32t, i1t, i1t],
+                false,
+            );
             let annotate = function(&mut m, "dx.op.annotateHandle", vec![i32t; 3], false);
             let sink = function(&mut m, "sink", vec![i32t], true);
             let entry = m.new_block();
@@ -1968,9 +2084,19 @@ mod tests {
             let mut m = Module::default();
             let i32t = m.int(32);
             let i1t = m.int(1);
-            let tid = function(&mut m, "dx.op.flattenedThreadIdInGroup.i32", vec![i32t], false);
+            let tid = function(
+                &mut m,
+                "dx.op.flattenedThreadIdInGroup.i32",
+                vec![i32t],
+                false,
+            );
             let group = function(&mut m, "dx.op.groupId.i32", vec![i32t; 2], false);
-            let create = function(&mut m, "dx.op.createHandleFromHeap", vec![i32t, i32t, i1t, i1t], false);
+            let create = function(
+                &mut m,
+                "dx.op.createHandleFromHeap",
+                vec![i32t, i32t, i1t, i1t],
+                false,
+            );
             let annotate = function(&mut m, "dx.op.annotateHandle", vec![i32t; 3], false);
             let sink = function(&mut m, "sink", vec![i32t], true);
             let entry = m.new_block();
@@ -2008,7 +2134,12 @@ mod tests {
         let i32t = m.int(32);
         let i1t = m.int(1);
         let void = m.void();
-        let create = function(&mut m, "dx.op.createHandleFromHeap", vec![i32t, i32t, i1t, i1t], false);
+        let create = function(
+            &mut m,
+            "dx.op.createHandleFromHeap",
+            vec![i32t, i32t, i1t, i1t],
+            false,
+        );
         let annotate = function(&mut m, "dx.op.annotateHandle", vec![i32t; 3], false);
         let sink = function(&mut m, "sink", vec![i32t], true);
         let dty = m.func_ty(void, vec![i32t, i1t]);
@@ -2053,7 +2184,12 @@ mod tests {
         m.ptr(sig);
         let raw = m.function("dx.op.rawBufferLoad.f32", sig, Some(Attr::ReadOnly), false);
         let property_type = m.named_struct("test.properties", vec![i32t; 2]);
-        let annotate = function(m, "dx.op.annotateHandle", vec![i32t, i32t, property_type], false);
+        let annotate = function(
+            m,
+            "dx.op.annotateHandle",
+            vec![i32t, i32t, property_type],
+            false,
+        );
         let (k0, k216, kind) = (m.i32(0), m.i32(216), m.i32(kind));
         let props = m.aggregate(property_type, &[kind, k0]);
         let handle = m.call(b, annotate, vec![k216, k0, props]);
@@ -2068,7 +2204,9 @@ mod tests {
     }
 
     fn extract_of(m: &Module, v: V) -> (V, u32) {
-        let V::Inst(id) = v else { panic!("not an instruction") };
+        let V::Inst(id) = v else {
+            panic!("not an instruction")
+        };
         let Op::Extract(base, comp) = m.insts[id as usize].op else {
             panic!("not an extract: {:?}", m.insts[id as usize].op)
         };
@@ -2076,8 +2214,12 @@ mod tests {
     }
 
     fn args_of(m: &Module, v: V) -> Vec<V> {
-        let V::Inst(id) = v else { panic!("not an instruction") };
-        let Op::Call(_, args) = &m.insts[id as usize].op else { panic!("not a call") };
+        let V::Inst(id) = v else {
+            panic!("not an instruction")
+        };
+        let Op::Call(_, args) = &m.insts[id as usize].op else {
+            panic!("not a call")
+        };
         args.clone()
     }
 
@@ -2090,12 +2232,24 @@ mod tests {
         let fence = function(&mut m, "fence", vec![], true);
         let sink = function(&mut m, "sink", vec![f32t; 3], true);
         let (second, third) = (m.i32(4), m.i32(8));
-        let a = m.call(b, kit.raw, vec![kit.k0, kit.handle, kit.k0, kit.undef, kit.mask1, kit.align]);
+        let a = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, kit.k0, kit.undef, kit.mask1, kit.align],
+        );
         let x = m.extract(b, a, 0);
-        let c = m.call(b, kit.raw, vec![kit.k0, kit.handle, second, kit.undef, kit.mask1, kit.align]);
+        let c = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, second, kit.undef, kit.mask1, kit.align],
+        );
         let y = m.extract(b, c, 0);
         m.call(b, fence, vec![]);
-        let d = m.call(b, kit.raw, vec![kit.k0, kit.handle, third, kit.undef, kit.mask1, kit.align]);
+        let d = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, third, kit.undef, kit.mask1, kit.align],
+        );
         let z = m.extract(b, d, 0);
         m.call(b, sink, vec![x, y, z]);
         m.terminate(b, Term::Ret);
@@ -2115,20 +2269,42 @@ mod tests {
         let kit = raw_kit(&mut m, b, 11);
         let (i32t, i8t, f32t, void) = (m.int(32), m.int(8), m.float(), m.void());
         let property_type = m.named_struct("test.properties", vec![i32t; 2]);
-        let sty = m.func_ty(void, vec![i32t, i32t, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t]);
+        let sty = m.func_ty(
+            void,
+            vec![i32t, i32t, i32t, i32t, f32t, f32t, f32t, f32t, i8t, i32t],
+        );
         m.ptr(sty);
         let store = m.function("dx.op.rawBufferStore.f32", sty, Some(Attr::NoUnwind), false);
-        let annotate = function(&mut m, "dx.op.annotateHandle", vec![i32t, i32t, property_type], false);
+        let annotate = function(
+            &mut m,
+            "dx.op.annotateHandle",
+            vec![i32t, i32t, property_type],
+            false,
+        );
         let sink = function(&mut m, "sink", vec![f32t; 2], true);
         let (k140, k216, uav) = (m.i32(140), m.i32(216), m.i32(11 | 0x1000));
         let props = m.aggregate(property_type, &[uav, kit.k0]);
         let out = m.call(b, annotate, vec![k216, kit.k0, props]);
         let k4 = m.i32(4);
-        let a = m.call(b, kit.raw, vec![kit.k0, kit.handle, kit.k0, kit.undef, kit.mask1, kit.align]);
+        let a = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, kit.k0, kit.undef, kit.mask1, kit.align],
+        );
         let x = m.extract(b, a, 0);
         let fu = m.undef(f32t);
-        m.call(b, store, vec![k140, out, kit.k0, kit.undef, x, fu, fu, fu, kit.mask1, kit.align]);
-        let c = m.call(b, kit.raw, vec![kit.k0, kit.handle, k4, kit.undef, kit.mask1, kit.align]);
+        m.call(
+            b,
+            store,
+            vec![
+                k140, out, kit.k0, kit.undef, x, fu, fu, fu, kit.mask1, kit.align,
+            ],
+        );
+        let c = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, k4, kit.undef, kit.mask1, kit.align],
+        );
         let y = m.extract(b, c, 0);
         m.call(b, sink, vec![x, y]);
         m.terminate(b, Term::Ret);
@@ -2147,9 +2323,17 @@ mod tests {
         let f32t = m.float();
         let sink = function(&mut m, "sink", vec![f32t; 2], true);
         let k4 = m.i32(4);
-        let a = m.call(b, kit.raw, vec![kit.k0, kit.handle, kit.k0, kit.undef, kit.mask1, kit.align]);
+        let a = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, kit.k0, kit.undef, kit.mask1, kit.align],
+        );
         let x = m.extract(b, a, 0);
-        let c = m.call(b, kit.raw, vec![kit.k0, kit.handle, k4, kit.undef, kit.mask1, kit.align]);
+        let c = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, k4, kit.undef, kit.mask1, kit.align],
+        );
         let y = m.extract(b, c, 0);
         m.call(b, sink, vec![x, y]);
         m.terminate(b, Term::Ret);
@@ -2162,7 +2346,14 @@ mod tests {
         let mut m = Module::default();
         let b = m.new_block();
         let kit = raw_kit(&mut m, b, 11);
-        let RawKit { raw, handle, k0, undef: u, mask1, align } = kit;
+        let RawKit {
+            raw,
+            handle,
+            k0,
+            undef: u,
+            mask1,
+            align,
+        } = kit;
         let f32t = m.float();
         let input = function(&mut m, "input", vec![], false);
         let fence = function(&mut m, "fence", vec![], true);
@@ -2251,9 +2442,14 @@ mod tests {
         assert_eq!(m.int_k(args_of(&m, bl8)[4]), Some((8, 7)));
         let fl8_args = args_of(&m, fl8);
         assert_eq!(m.int_k(fl8_args[4]), Some((8, 3)));
-        assert_ne!(fl8_args[2], f_off4, "the late offset is not read before it is made");
+        assert_ne!(
+            fl8_args[2], f_off4,
+            "the late offset is not read before it is made"
+        );
         // The new `aligned + 4` comes before the joined read.
-        let V::Inst(new_off) = fl8_args[2] else { panic!() };
+        let V::Inst(new_off) = fl8_args[2] else {
+            panic!()
+        };
         let pos = |id: u32| m.blocks[b].body.iter().position(|&i| i == id).unwrap();
         assert!(pos(new_off) < pos(fl8_i));
         for (ext, base, comp) in [
@@ -2270,7 +2466,11 @@ mod tests {
             (fe4, fl8_i, 0),
             (fe8, fl8_i, 1),
         ] {
-            assert_eq!(extract_of(&m, ext), (V::Inst(base), comp), "extract {ext:?}");
+            assert_eq!(
+                extract_of(&m, ext),
+                (V::Inst(base), comp),
+                "extract {ext:?}"
+            );
         }
         m.write();
     }
@@ -2286,9 +2486,21 @@ mod tests {
         let sink_f = function(&mut m, "sink_f", vec![f32t, f32t], true);
         let sink_i = function(&mut m, "sink_i", vec![f32t, i32t], true);
         let prop_ty = m.named_struct("test.properties", vec![i32t; 2]);
-        let annotate = function(&mut m, "dx.op.annotateHandle", vec![i32t, i32t, prop_ty], false);
-        let (k0, k4, k8, k12, k16, k24, k216) =
-            (m.i32(0), m.i32(4), m.i32(8), m.i32(12), m.i32(16), m.i32(24), m.i32(216));
+        let annotate = function(
+            &mut m,
+            "dx.op.annotateHandle",
+            vec![i32t, i32t, prop_ty],
+            false,
+        );
+        let (k0, k4, k8, k12, k16, k24, k216) = (
+            m.i32(0),
+            m.i32(4),
+            m.i32(8),
+            m.i32(12),
+            m.i32(16),
+            m.i32(24),
+            m.i32(216),
+        );
         let k_wrap = m.i32(u32::MAX - 7);
         let (mask15, align, u) = (m.i8(15), m.i32(4), m.undef(i32t));
         let (k_uav, k_struct) = (m.i32(11 | 0x1000), m.i32(12 | 0x1000));
@@ -2355,8 +2567,12 @@ mod tests {
         assert_eq!(m.int_k(args_of(&m, l_const)[4]), Some((8, 3)));
         assert_eq!(extract_of(&m, c2), (l_const, 0));
         assert_eq!(extract_of(&m, c3), (l_const, 1));
-        let V::Inst(dyn_off) = args_of(&m, l_dyn)[2] else { panic!() };
-        assert!(matches!(m.insts[dyn_off as usize].op, Op::Bin(Bin::Add, base, k, ) if base == aligned && k == k8));
+        let V::Inst(dyn_off) = args_of(&m, l_dyn)[2] else {
+            panic!()
+        };
+        assert!(
+            matches!(m.insts[dyn_off as usize].op, Op::Bin(Bin::Add, base, k, ) if base == aligned && k == k8)
+        );
         assert_eq!(m.int_k(args_of(&m, l_dyn)[4]), Some((8, 3)));
         assert_eq!(extract_of(&m, d2), (l_dyn, 0));
         assert_eq!(extract_of(&m, d3), (l_dyn, 1));
@@ -2437,7 +2653,14 @@ mod tests {
             let at = s.m.bin(b, Bin::Shl, group, two);
             let (none, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
             let ty = s.t.res_ret;
-            let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, ty, 139, &[handle, at, none, mask, align]);
+            let r = s.op(
+                b,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                ty,
+                139,
+                &[handle, at, none, mask, align],
+            );
             let x = s.m.extract(b, r, 0);
             let w = s.m.cast(b, Cast::Bitcast, x, s.t.i32);
             let k = s.m.i32(268_435_455);
@@ -2477,7 +2700,14 @@ mod tests {
             let handle = s.root_srv_handle(slot);
             let (none, mask, align) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
             let ty = s.t.res_ret;
-            let other = s.op(later, "rawBufferLoad.f32", Attr::ReadOnly, ty, 139, &[handle, group, none, mask, align]);
+            let other = s.op(
+                later,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                ty,
+                139,
+                &[handle, group, none, mask, align],
+            );
             let x = s.m.extract(later, other, 0);
             let w = s.m.cast(later, Cast::Bitcast, x, s.t.i32);
             s.m.store(later, sink, w);
@@ -2535,7 +2765,12 @@ mod tests {
         let mut m = Module::default();
         let i32t = m.int(32);
         let i1t = m.int(1);
-        let create = function(&mut m, "dx.op.createHandleFromHeap", vec![i32t, i32t, i1t, i1t], false);
+        let create = function(
+            &mut m,
+            "dx.op.createHandleFromHeap",
+            vec![i32t, i32t, i1t, i1t],
+            false,
+        );
         let sink = function(&mut m, "sink", vec![i32t], true);
         let [e, later, exit] = std::array::from_fn(|_| m.new_block());
         let seed = m.call(e, sink, vec![]);
@@ -2596,9 +2831,17 @@ mod tests {
 
         let off4 = m.bin(b, Bin::Or, aligned, k4);
         let off8 = m.bin(b, Bin::Or, aligned, k8);
-        let l4 = m.call(b, kit.raw, vec![kit.k0, kit.handle, off4, kit.undef, kit.mask1, kit.align]);
+        let l4 = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, off4, kit.undef, kit.mask1, kit.align],
+        );
         let e4 = m.extract(b, l4, 0);
-        let l8 = m.call(b, kit.raw, vec![kit.k0, kit.handle, off8, kit.undef, kit.mask1, kit.align]);
+        let l8 = m.call(
+            b,
+            kit.raw,
+            vec![kit.k0, kit.handle, off8, kit.undef, kit.mask1, kit.align],
+        );
         let e8 = m.extract(b, l8, 0);
         m.call(b, sink, vec![e4, e8]);
         m.terminate(b, Term::Ret);

@@ -15,16 +15,23 @@ impl Module {
         let &[_, handle, row] = args.as_slice() else {
             return None;
         };
-        if !self.funcs[*f as usize].name.starts_with("dx.op.cbufferLoadLegacy.") {
+        if !self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.cbufferLoadLegacy.")
+        {
             return None;
         }
         let (reg, space, class) = self.singleton_binding(handle)?;
-        (class == 2 && space == u64::from(ROOT_CBV_SPACE) && reg >= u64::from(PROMOTED_CBV_BASE)).then_some(row)
+        (class == 2 && space == u64::from(ROOT_CBV_SPACE) && reg >= u64::from(PROMOTED_CBV_BASE))
+            .then_some(row)
     }
 
     /// Whether the code reads a promoted constant buffer.
     pub(crate) fn reads_promoted_rows(&self) -> bool {
-        self.blocks.iter().flat_map(|b| &b.body).any(|&i| self.promoted_row(i).is_some())
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .any(|&i| self.promoted_row(i).is_some())
     }
 
     /// The instructions in `block`, without its phis and its terminator.
@@ -44,7 +51,10 @@ impl Module {
             for i in old {
                 if let Some(row) = self.promoted_row(i) {
                     let sum = self.insts.len() as u32;
-                    self.insts.push(Inst { ty: self.type_of(row), op: Op::Bin(Bin::Add, row, zero) });
+                    self.insts.push(Inst {
+                        ty: self.type_of(row),
+                        op: Op::Bin(Bin::Add, row, zero),
+                    });
                     body.push(sum);
                     if let Op::Call(_, args) = &mut self.insts[i as usize].op {
                         args[2] = V::Inst(sum);
@@ -85,10 +95,20 @@ mod tests {
         let (entry, side, out) = (s.entry, s.m.new_block(), s.m.new_block());
         let user = s.user_data_handle();
         s.user_data = 6;
-        let (own, promoted) = (s.root_cbv_handle(3), s.root_cbv_handle(PROMOTED_CBV_BASE + 1));
+        let (own, promoted) = (
+            s.root_cbv_handle(3),
+            s.root_cbv_handle(PROMOTED_CBV_BASE + 1),
+        );
         let mut reads = Vec::new();
         let mut read = |s: &mut Shader, block: usize, h: V, row: V| {
-            let r = s.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+            let r = s.op(
+                block,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[h, row],
+            );
             reads.push((r, row));
             s.m.extract(block, r, 1)
         };
@@ -106,7 +126,14 @@ mod tests {
         let value = s.m.phi(out, s.t.i32);
         s.m.set_phi(value, vec![(sum, entry), (more, side)]);
         let col = s.m.i8(0);
-        s.op(out, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, value]);
+        s.op(
+            out,
+            "storeOutput.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            5,
+            &[zero, zero, col, value],
+        );
         s.m.terminate(out, Term::Ret);
         (s, reads)
     }
@@ -124,20 +151,39 @@ mod tests {
         let body = &m.blocks[entry].body;
         let made = body.iter().position(|&i| i == first).unwrap();
         let zero = V::Inst(body[made - 1]);
-        let Op::Extract(load, 1) = m.insts[body[made - 1] as usize].op else { panic!("the zero") };
+        let Op::Extract(load, 1) = m.insts[body[made - 1] as usize].op else {
+            panic!("the zero")
+        };
         assert_eq!(m.int_value(row(load)), Some(1));
         let user = m.call_args(load, LOAD).unwrap()[1];
-        assert_eq!(m.singleton_binding(user), Some((0, u64::from(USER_DATA_SPACE), 2)));
-        assert_eq!(body.len(), made + before + 1, "one sum for the entry block's one promoted read");
+        assert_eq!(
+            m.singleton_binding(user),
+            Some((0, u64::from(USER_DATA_SPACE), 2))
+        );
+        assert_eq!(
+            body.len(),
+            made + before + 1,
+            "one sum for the entry block's one promoted read"
+        );
 
         for (n, &(read, was)) in reads.iter().enumerate() {
             if n < 2 {
                 assert_eq!(row(read), was, "read {n}");
                 continue;
             }
-            let (V::Inst(read), V::Inst(sum)) = (read, row(read)) else { panic!("read {n} names its row") };
-            assert!(matches!(m.insts[sum as usize].op, Op::Bin(Bin::Add, r, z) if (r, z) == (was, zero)), "read {n}");
-            assert!(m.blocks.iter().any(|b| b.body.windows(2).any(|w| w == [sum, read])), "read {n}");
+            let (V::Inst(read), V::Inst(sum)) = (read, row(read)) else {
+                panic!("read {n} names its row")
+            };
+            assert!(
+                matches!(m.insts[sum as usize].op, Op::Bin(Bin::Add, r, z) if (r, z) == (was, zero)),
+                "read {n}"
+            );
+            assert!(
+                m.blocks
+                    .iter()
+                    .any(|b| b.body.windows(2).any(|w| w == [sum, read])),
+                "read {n}"
+            );
         }
     }
 
@@ -148,7 +194,10 @@ mod tests {
             s.row_zero = zero;
             let mut dxil = s.finish();
             if let Some(path) = Validator::default_path() {
-                Validator::load(Some(&path)).unwrap().validate(&mut dxil).expect("a valid program");
+                Validator::load(Some(&path))
+                    .unwrap()
+                    .validate(&mut dxil)
+                    .expect("a valid program");
             }
             dxil
         };
@@ -164,7 +213,14 @@ mod tests {
             s.user_data = 6;
             let (entry, row) = (s.entry, s.m.i32(4));
             let h = s.root_cbv_handle(PROMOTED_CBV_BASE - 1);
-            let r = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+            let r = s.op(
+                entry,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                s.t.cbuf_ret,
+                59,
+                &[h, row],
+            );
             let x = s.m.extract(entry, r, 0);
             let gone = s.m.cmp(entry, pred::EQ, x, row);
             s.op(entry, "discard", Attr::NoUnwind, s.t.void, 82, &[gone]);

@@ -1,4 +1,4 @@
-﻿//! Rollback-safe trial rewrites. Ported from larp-more-better v0.6.3
+//! Rollback-safe trial rewrites. Ported from larp-more-better v0.6.3
 //! `opt/trial.rs` (GPL-3.0-or-later) for Tequila DXIL.
 //!
 //! A speculative rewrite runs on the module itself after a [`Mark`] of what
@@ -154,8 +154,14 @@ impl Module {
                     return Err(Malformed::Placed);
                 }
             }
-            if blk.phis.iter().any(|&p| !matches!(self.insts[p as usize].op, Op::Phi(_)))
-                || blk.body.iter().any(|&i| matches!(self.insts[i as usize].op, Op::Phi(_)))
+            if blk
+                .phis
+                .iter()
+                .any(|&p| !matches!(self.insts[p as usize].op, Op::Phi(_)))
+                || blk
+                    .body
+                    .iter()
+                    .any(|&i| matches!(self.insts[i as usize].op, Op::Phi(_)))
             {
                 return Err(Malformed::Phi);
             }
@@ -189,7 +195,10 @@ impl Module {
                         return Err(Malformed::Dominance);
                     }
                 }
-                if preds[b].iter().any(|&from| !incoming.iter().any(|&(_, f)| f == from)) {
+                if preds[b]
+                    .iter()
+                    .any(|&from| !incoming.iter().any(|&(_, f)| f == from))
+                {
                     return Err(Malformed::Predecessors);
                 }
             }
@@ -338,7 +347,10 @@ mod tests {
             m.blocks[2].body.push(li);
             true
         }));
-        assert_eq!(before, (m.insts.len(), m.consts.len(), m.types.len(), m.funcs.len()));
+        assert_eq!(
+            before,
+            (m.insts.len(), m.consts.len(), m.types.len(), m.funcs.len())
+        );
         assert!(m.blocks[1].body.contains(&li));
         assert!(!m.func_ids.contains_key("dx.op.probe"));
         assert_eq!(m.ssa_check(), Ok(()));

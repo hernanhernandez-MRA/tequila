@@ -43,7 +43,11 @@ fn number(s: &str) -> Result<u64, String> {
         }
         // (the table's shorthands: a view at a heap slot, a mask or a ray part in a scalar)
         for (name, f) in [("heap", 0), ("mask_s", 1), ("ray_s", 2)] {
-            if let Some(x) = t.strip_prefix(name).and_then(|x| x.strip_prefix('(')).and_then(|x| x.strip_suffix(')')) {
+            if let Some(x) = t
+                .strip_prefix(name)
+                .and_then(|x| x.strip_prefix('('))
+                .and_then(|x| x.strip_suffix(')'))
+            {
                 let v = one(x, depth + 1)?;
                 let reg = || u8::try_from(v).map_err(|_| "scalar register too large");
                 return Ok(match f {
@@ -76,7 +80,9 @@ fn number(s: &str) -> Result<u64, String> {
             }
         })
     }
-    s.split('|').map(|x| one(x, 0)).try_fold(0, |all, n| Ok(all | n?))
+    s.split('|')
+        .map(|x| one(x, 0))
+        .try_fold(0, |all, n| Ok(all | n?))
 }
 
 // Reject a value that cannot be represented instead of silently passing
@@ -100,7 +106,11 @@ fn lines_of(text: &str) -> Vec<String> {
         if line.is_empty() {
             continue;
         }
-        let alone = matches!(line, "Entry {" | "Site {" | "sites: &[" | "body: Some(Body {" | "&[") || line.starts_with('}') || line.starts_with(']');
+        let alone = matches!(
+            line,
+            "Entry {" | "Site {" | "sites: &[" | "body: Some(Body {" | "&["
+        ) || line.starts_with('}')
+            || line.starts_with(']');
         if held.is_empty() && alone {
             out.push(line.to_string());
             continue;
@@ -126,13 +136,28 @@ fn lines_of(text: &str) -> Vec<String> {
 
 /// `&[a, b]` or `[a, b]`: its numbers.
 fn list<T: TryFrom<u64>>(s: &str) -> Result<Vec<T>, String> {
-    let inner = s.trim().trim_start_matches('&').strip_prefix('[').and_then(|x| x.strip_suffix(']')).ok_or_else(|| format!("not a list: {s:?}"))?;
-    inner.split(',').map(str::trim).filter(|x| !x.is_empty()).map(value).collect()
+    let inner = s
+        .trim()
+        .trim_start_matches('&')
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .ok_or_else(|| format!("not a list: {s:?}"))?;
+    inner
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(value)
+        .collect()
 }
 
 /// `&[(a, X), (b, Y(k))]`: each pair's two parts as text.
 fn pairs(s: &str) -> Result<Vec<(String, String)>, String> {
-    let inner = s.trim().trim_start_matches('&').strip_prefix('[').and_then(|x| x.strip_suffix(']')).ok_or_else(|| format!("not a list: {s:?}"))?;
+    let inner = s
+        .trim()
+        .trim_start_matches('&')
+        .strip_prefix('[')
+        .and_then(|x| x.strip_suffix(']'))
+        .ok_or_else(|| format!("not a list: {s:?}"))?;
     let mut out = Vec::new();
     let (mut depth, mut start) = (0usize, 0usize);
     for (i, c) in inner.char_indices() {
@@ -144,13 +169,19 @@ fn pairs(s: &str) -> Result<Vec<(String, String)>, String> {
                 depth += 1;
             }
             ')' => {
-                depth = depth.checked_sub(1).ok_or_else(|| format!("a stray ')' in {s:?}"))?;
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| format!("a stray ')' in {s:?}"))?;
                 if depth == 0 {
-                    let (a, b) = inner[start..i].split_once(',').ok_or_else(|| format!("not a pair: {:?}", &inner[start..i]))?;
+                    let (a, b) = inner[start..i]
+                        .split_once(',')
+                        .ok_or_else(|| format!("not a pair: {:?}", &inner[start..i]))?;
                     out.push((a.trim().to_string(), b.trim().to_string()));
                 }
             }
-            _ if depth == 0 && c != ',' && !c.is_whitespace() => return Err(format!("outside a pair: {s:?}")),
+            _ if depth == 0 && c != ',' && !c.is_whitespace() => {
+                return Err(format!("outside a pair: {s:?}"));
+            }
             _ => {}
         }
     }
@@ -182,7 +213,10 @@ fn field(s: &str) -> Result<Field, String> {
     let (name, k) = match t.split_once('(') {
         Some((n, rest)) => {
             let index = number(rest.strip_suffix(')').ok_or("missing field parenthesis")?)?;
-            (n, Some(u8::try_from(index).map_err(|_| "field index too large")?))
+            (
+                n,
+                Some(u8::try_from(index).map_err(|_| "field index too large")?),
+            )
         }
         None => (t, None),
     };
@@ -202,24 +236,45 @@ fn field(s: &str) -> Result<Field, String> {
 }
 
 fn meanings(s: &str) -> Result<&'static [(u8, Meaning)], String> {
-    Ok(leak(pairs(s)?.iter().map(|(r, m)| {
-        Ok((u8::try_from(number(r)?).map_err(|_| "register too large")?, meaning(m)?))
-    }).collect::<Result<Vec<_>, String>>()?))
+    Ok(leak(
+        pairs(s)?
+            .iter()
+            .map(|(r, m)| {
+                Ok((
+                    u8::try_from(number(r)?).map_err(|_| "register too large")?,
+                    meaning(m)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    ))
 }
 
 fn fields(s: &str) -> Result<&'static [(usize, Field)], String> {
-    Ok(leak(pairs(s)?.iter().map(|(o, f)| Ok((value(o)?, field(f)?))).collect::<Result<Vec<_>, String>>()?))
+    Ok(leak(
+        pairs(s)?
+            .iter()
+            .map(|(o, f)| Ok((value(o)?, field(f)?)))
+            .collect::<Result<Vec<_>, String>>()?,
+    ))
 }
 
 fn option<T: TryFrom<u64>>(s: &str) -> Result<Option<T>, String> {
     match s.trim() {
         "None" => Ok(None),
-        t => t.strip_prefix("Some(").and_then(|x| x.strip_suffix(')')).ok_or_else(|| format!("not an option: {s:?}")).and_then(value).map(Some),
+        t => t
+            .strip_prefix("Some(")
+            .and_then(|x| x.strip_suffix(')'))
+            .ok_or_else(|| format!("not an option: {s:?}"))
+            .and_then(value)
+            .map(Some),
     }
 }
 
 fn inside<'a>(s: &'a str, open: &str, close: &str) -> Result<&'a str, String> {
-    s.trim().strip_prefix(open).and_then(|x| x.strip_suffix(close)).ok_or_else(|| format!("expected {open}..{close}: {s:?}"))
+    s.trim()
+        .strip_prefix(open)
+        .and_then(|x| x.strip_suffix(close))
+        .ok_or_else(|| format!("expected {open}..{close}: {s:?}"))
 }
 
 /// One entry from its text.
@@ -231,7 +286,12 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
     let mut site: Option<Vec<(String, String)>> = None;
     let mut body: Option<Vec<(String, String)>> = None;
     let mut done_body: Option<Option<Body>> = None;
-    let get = |m: &[(String, String)], k: &str| m.iter().find(|x| x.0 == k).map(|x| x.1.clone()).ok_or_else(|| format!("no {k}"));
+    let get = |m: &[(String, String)], k: &str| {
+        m.iter()
+            .find(|x| x.0 == k)
+            .map(|x| x.1.clone())
+            .ok_or_else(|| format!("no {k}"))
+    };
     let lines = lines_of(text);
     if lines.first().map(String::as_str) != Some("Entry {")
         || !matches!(lines.last().map(String::as_str), Some("}" | "},"))
@@ -267,7 +327,10 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
             "})," if body.is_some() => {
                 let b = body.take().unwrap_or_default();
                 let commit = get(&b, "commit")?;
-                let commit = match (inside(&commit, "Commit::Eq(", ")"), inside(&commit, "Commit::Ne(", ")")) {
+                let commit = match (
+                    inside(&commit, "Commit::Eq(", ")"),
+                    inside(&commit, "Commit::Ne(", ")"),
+                ) {
                     (Ok(v), _) => Commit::Eq(value(v)?),
                     (_, Ok(v)) => Commit::Ne(value(v)?),
                     _ => return Err(format!("not a commit: {commit:?}")),
@@ -285,18 +348,31 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
             }
             "}," if site.is_some() && body.is_none() => {
                 let s = site.take().unwrap_or_default();
-                let ray: [u16; 7] = list(&get(&s, "ray")?)?.try_into().map_err(|_| "a ray is seven registers".to_string())?;
+                let ray: [u16; 7] = list(&get(&s, "ray")?)?
+                    .try_into()
+                    .map_err(|_| "a ray is seven registers".to_string())?;
                 let tmin = get(&s, "tmin")?;
                 let tmin = if let Ok(c) = inside(&tmin, "Tmin::Const(", ")") {
-                    let t = c.trim().parse::<f32>().map_err(|_| format!("not a number: {c:?}"))?;
+                    let t = c
+                        .trim()
+                        .parse::<f32>()
+                        .map_err(|_| format!("not a number: {c:?}"))?;
                     if !t.is_finite() {
                         return Err("non-finite t min".into());
                     }
                     Tmin::Const(t)
                 } else {
                     let r = inside(&tmin, "Tmin::Reg {", "}")?;
-                    let part = |k: &str| r.split(',').find_map(|x| x.trim().strip_prefix(k)).ok_or_else(|| format!("no {k} in {tmin:?}")).and_then(number);
-                    Tmin::Reg { reg: narrow(part("reg:")?)?, test: narrow(part("test:")?)? }
+                    let part = |k: &str| {
+                        r.split(',')
+                            .find_map(|x| x.trim().strip_prefix(k))
+                            .ok_or_else(|| format!("no {k} in {tmin:?}"))
+                            .and_then(number)
+                    };
+                    Tmin::Reg {
+                        reg: narrow(part("reg:")?)?,
+                        test: narrow(part("test:")?)?,
+                    }
                 };
                 sites.push(Site {
                     entry: value(&get(&s, "entry")?)?,
@@ -317,18 +393,50 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
                 });
                 continue;
             }
-            _ if in_sites && site.is_none() => return Err(format!("expected a site, got {line:?}")),
+            _ if in_sites && site.is_none() => {
+                return Err(format!("expected a site, got {line:?}"));
+            }
             _ => {}
         }
-        let (key, value) = line.split_once(':').ok_or_else(|| format!("not a field: {line:?}"))?;
+        let (key, value) = line
+            .split_once(':')
+            .ok_or_else(|| format!("not a field: {line:?}"))?;
         let value = value.trim().trim_end_matches(',').trim().to_string();
         let fields = if let Some(b) = body.as_mut() {
-            Some((b, &["c", "j", "decision", "commit", "candidates", "loads", "scalars"][..]))
+            Some((
+                b,
+                &[
+                    "c",
+                    "j",
+                    "decision",
+                    "commit",
+                    "candidates",
+                    "loads",
+                    "scalars",
+                ][..],
+            ))
         } else {
-            site.as_mut().map(|s| (s, &[
-                "entry", "exit", "test", "bottom", "ray", "view", "roots", "flags", "lane_flags",
-                "mask", "tmin", "outputs", "loads", "group",
-            ][..]))
+            site.as_mut().map(|s| {
+                (
+                    s,
+                    &[
+                        "entry",
+                        "exit",
+                        "test",
+                        "bottom",
+                        "ray",
+                        "view",
+                        "roots",
+                        "flags",
+                        "lane_flags",
+                        "mask",
+                        "tmin",
+                        "outputs",
+                        "loads",
+                        "group",
+                    ][..],
+                )
+            })
         };
         if let Some((fields, allowed)) = fields {
             if !allowed.contains(&key) || fields.iter().any(|(k, _)| k == key) {
@@ -356,18 +464,31 @@ pub(super) fn parse(text: &str) -> Result<Entry, String> {
     }
     for (k, s) in sites.iter().enumerate() {
         if s.group.iter().any(|&g| g >= sites.len() || g == k) {
-            return Err(format!("site {k}: a group names a site that is not another of the entry's"));
+            return Err(format!(
+                "site {k}: a group names a site that is not another of the entry's"
+            ));
         }
     }
-    Ok(Entry { hash: hash.ok_or("no hash")?, unread: unread.ok_or("no unread")?, own_lanes: own_lanes.ok_or("no own_lanes")?, unrolled: unrolled.ok_or("no unrolled")?, sites: leak(sites) })
+    Ok(Entry {
+        hash: hash.ok_or("no hash")?,
+        unread: unread.ok_or("no unread")?,
+        own_lanes: own_lanes.ok_or("no own_lanes")?,
+        unrolled: unrolled.ok_or("no unrolled")?,
+        sites: leak(sites),
+    })
 }
 
 /// The entries of the files in `LARP_SITES_LOCAL` (`<16 hex digits>.sites`, the program's hash),
 /// in the order of their hashes: at most [`MAX`], none for a program `listed` already.
 pub(super) fn load(listed: &dyn Fn(u64) -> bool) -> Vec<Entry> {
-    let Some(dir) = std::env::var_os("LARP_SITES_LOCAL").filter(|d| !d.is_empty()) else { return Vec::new() };
+    let Some(dir) = std::env::var_os("LARP_SITES_LOCAL").filter(|d| !d.is_empty()) else {
+        return Vec::new();
+    };
     let Ok(read) = std::fs::read_dir(&dir) else {
-        eprintln!("RT-LOCAL: LARP_SITES_LOCAL: the folder {} cannot be read", std::path::Path::new(&dir).display());
+        eprintln!(
+            "RT-LOCAL: LARP_SITES_LOCAL: the folder {} cannot be read",
+            std::path::Path::new(&dir).display()
+        );
         return Vec::new();
     };
     let mut files: Vec<(u64, std::path::PathBuf)> = read
@@ -376,7 +497,10 @@ pub(super) fn load(listed: &dyn Fn(u64) -> bool) -> Vec<Entry> {
         .filter(|p| p.extension().is_some_and(|x| x == "sites"))
         .filter_map(|p| {
             let stem = p.file_stem()?.to_str()?.to_string();
-            (stem.len() == 16).then(|| u64::from_str_radix(&stem, 16).ok()).flatten().map(|h| (h, p))
+            (stem.len() == 16)
+                .then(|| u64::from_str_radix(&stem, 16).ok())
+                .flatten()
+                .map(|h| (h, p))
         })
         .collect();
     files.sort();
@@ -390,12 +514,22 @@ pub(super) fn load(listed: &dyn Fn(u64) -> bool) -> Vec<Entry> {
             eprintln!("RT-LOCAL {h:016x}: not read: {MAX} entries from files already");
             continue;
         }
-        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| parse(&t)) {
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| parse(&t))
+        {
             Ok(e) if e.hash == h => {
-                eprintln!("RT-LOCAL {h:016x}: {} sites read from {}", e.sites.len(), path.display());
+                eprintln!(
+                    "RT-LOCAL {h:016x}: {} sites read from {}",
+                    e.sites.len(),
+                    path.display()
+                );
                 out.push(e);
             }
-            Ok(e) => eprintln!("RT-LOCAL {h:016x}: not read: the file's entry is for {:016x}", e.hash),
+            Ok(e) => eprintln!(
+                "RT-LOCAL {h:016x}: not read: the file's entry is for {:016x}",
+                e.hash
+            ),
             Err(why) => eprintln!("RT-LOCAL {h:016x}: not read: {why}"),
         }
     }
@@ -405,9 +539,13 @@ pub(super) fn load(listed: &dyn Fn(u64) -> bool) -> Vec<Entry> {
 /// Writes an entry's text (the finder's, accepted by the checker) to `LARP_SITES_WRITE`, where
 /// that names a folder: `<hash>.sites`.
 pub(super) fn write(hash: u64, text: &str, notes: &[String]) {
-    let Some(dir) = std::env::var_os("LARP_SITES_WRITE").filter(|d| !d.is_empty()) else { return };
+    let Some(dir) = std::env::var_os("LARP_SITES_WRITE").filter(|d| !d.is_empty()) else {
+        return;
+    };
     let dir = std::path::PathBuf::from(dir);
-    let mut t = String::from("// An entry of larp's sites table for one program, as the site finder read it from this\n// computer's own copy of the program (LARP_SITES_DERIVE=1, LARP_SITES_WRITE). Data only; the\n// translator checks it against the program before it uses it (LARP_SITES_LOCAL).\n");
+    let mut t = String::from(
+        "// An entry of larp's sites table for one program, as the site finder read it from this\n// computer's own copy of the program (LARP_SITES_DERIVE=1, LARP_SITES_WRITE). Data only; the\n// translator checks it against the program before it uses it (LARP_SITES_LOCAL).\n",
+    );
     for n in notes {
         t.push_str("// ");
         t.push_str(n);
@@ -417,7 +555,10 @@ pub(super) fn write(hash: u64, text: &str, notes: &[String]) {
     t.push('\n');
     let path = dir.join(format!("{hash:016x}.sites"));
     if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, t)) {
-        eprintln!("RT-LOCAL {hash:016x}: not written to {}: {e}", path.display());
+        eprintln!(
+            "RT-LOCAL {hash:016x}: not written to {}: {e}",
+            path.display()
+        );
         return;
     }
     // (an earlier run's refusal no longer stands)
@@ -428,14 +569,19 @@ pub(super) fn write(hash: u64, text: &str, notes: &[String]) {
 /// `LARP_SITES_WRITE` (the program is then translated with its walks; an entry an earlier run
 /// wrote for it is taken away, since this run's finder no longer stands behind it).
 pub(super) fn refused(hash: u64, why: &[String]) {
-    let Some(dir) = std::env::var_os("LARP_SITES_WRITE").filter(|d| !d.is_empty()) else { return };
+    let Some(dir) = std::env::var_os("LARP_SITES_WRITE").filter(|d| !d.is_empty()) else {
+        return;
+    };
     let dir = std::path::PathBuf::from(dir);
-    let mut t = format!("The site finder's entry for program {hash:016x} was not accepted, so no entry was written and the\nprogram keeps its own traversal (translated with its walks).\n\n");
+    let mut t = format!(
+        "The site finder's entry for program {hash:016x} was not accepted, so no entry was written and the\nprogram keeps its own traversal (translated with its walks).\n\n"
+    );
     for l in why {
         t.push_str(l);
         t.push('\n');
     }
-    let _ = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(dir.join(format!("{hash:016x}.refused.txt")), t));
+    let _ = std::fs::create_dir_all(&dir)
+        .and_then(|()| std::fs::write(dir.join(format!("{hash:016x}.refused.txt")), t));
     let _ = std::fs::remove_file(dir.join(format!("{hash:016x}.sites")));
 }
 
@@ -450,8 +596,18 @@ mod tests {
             let text = super::super::derive::rust(e);
             let back = parse(&text).unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash));
             assert_eq!(back.hash, e.hash);
-            assert_eq!((back.unread, back.own_lanes, back.unrolled), (e.unread, e.own_lanes, e.unrolled), "{:016x}", e.hash);
-            assert_eq!(format!("{:?}", back.sites), format!("{:?}", e.sites), "{:016x}", e.hash);
+            assert_eq!(
+                (back.unread, back.own_lanes, back.unrolled),
+                (e.unread, e.own_lanes, e.unrolled),
+                "{:016x}",
+                e.hash
+            );
+            assert_eq!(
+                format!("{:?}", back.sites),
+                format!("{:?}", e.sites),
+                "{:016x}",
+                e.hash
+            );
         }
     }
 
@@ -464,9 +620,22 @@ mod tests {
         for file in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
             let text = std::fs::read_to_string(&file).unwrap();
             let back = parse(&text).unwrap_or_else(|why| panic!("{}: {why}", file.display()));
-            let e = super::super::LISTED.iter().find(|e| e.hash == back.hash).unwrap_or_else(|| panic!("{}: not listed", file.display()));
-            assert_eq!((back.unread, back.own_lanes, back.unrolled), (e.unread, e.own_lanes, e.unrolled), "{}", file.display());
-            assert_eq!(format!("{:?}", back.sites), format!("{:?}", e.sites), "{}", file.display());
+            let e = super::super::LISTED
+                .iter()
+                .find(|e| e.hash == back.hash)
+                .unwrap_or_else(|| panic!("{}: not listed", file.display()));
+            assert_eq!(
+                (back.unread, back.own_lanes, back.unrolled),
+                (e.unread, e.own_lanes, e.unrolled),
+                "{}",
+                file.display()
+            );
+            assert_eq!(
+                format!("{:?}", back.sites),
+                format!("{:?}", e.sites),
+                "{}",
+                file.display()
+            );
             read += 1;
         }
         assert_eq!(read, super::super::LISTED.len());
@@ -489,19 +658,31 @@ mod tests {
             assert_eq!(table().len(), LISTED.len() + 1);
             assert!(listed(1) && !listed(2) && !listed(3));
             let native = NativeProgram {
-                stage: HwStage::Cs, wave64: false, vgprs: 128, layout: vec![], used: vec![],
-                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }),
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 128,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [1, 1, 1],
+                }),
                 code: 0xbf81_0000u32.to_le_bytes().to_vec(),
             };
             let p = crate::ir::build(&native.code, false, native.vgprs).unwrap();
-            assert!(matches!(plan(1, &native, &p), Some(Err(why)) if why.contains("no single block at E")));
+            assert!(
+                matches!(plan(1, &native, &p), Some(Err(why)) if why.contains("no single block at E"))
+            );
             return;
         }
         let (_, here) = module_path!().split_once("::").unwrap();
         let dir = std::env::temp_dir().join(format!("larp-local-sites-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
         let run = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &format!("{here}::local_files_are_checked_against_the_program_before_substitution")])
+            .args([
+                "--exact",
+                &format!("{here}::local_files_are_checked_against_the_program_before_substitution"),
+            ])
             .env("LARP_TEST_LOCAL_SITES", "1")
             .env("LARP_SITES_LOCAL", &dir)
             .env("LARP_SITES_WRITE", &dir)
@@ -510,7 +691,11 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let out = run.unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// A text that is not an entry is refused with a reason, not read in part.
@@ -528,7 +713,11 @@ mod tests {
         assert!(parse(&text.replace("unread: ", "unread: &[],\n    unread: ")).is_err());
         assert!(parse(&text.replace("Meaning::Hit", "Meaning::Hot")).is_err());
         assert!(parse(&text[..text.len() / 2]).is_err());
-        let without_flags: String = text.lines().filter(|l| !l.trim_start().starts_with("flags:")).collect::<Vec<_>>().join("\n");
+        let without_flags: String = text
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("flags:"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(parse(&without_flags).is_err());
     }
 }

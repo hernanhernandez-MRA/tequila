@@ -1,4 +1,4 @@
-﻿//! Conservative uniformity proofs for values and loop recurrences, and the
+//! Conservative uniformity proofs for values and loop recurrences, and the
 //! read-lane elimination built on them ([`Module::read_lane_elim`]).
 //!
 //! Ported from larp-more-better v0.6.3
@@ -169,7 +169,9 @@ impl Control {
                 control.containing[b].push(header);
             }
             if let [entry] = entries[..]
-                && (0..n).filter(|&b| body[b]).all(|b| control.dominates(header, b))
+                && (0..n)
+                    .filter(|&b| body[b])
+                    .all(|b| control.dominates(header, b))
             {
                 control.loops.push(Loop {
                     header,
@@ -231,10 +233,13 @@ impl Control {
                 }
                 // A varying exit or back edge can desynchronize otherwise
                 // identical recurrences.
-                if (0..lp.body.len()).filter(|&b| lp.body[b]).all(|b| match m.blocks[b].term {
-                    Some(Term::CondBr(c, t, f)) if t != f => same(c),
-                    _ => true,
-                }) {
+                if (0..lp.body.len())
+                    .filter(|&b| lp.body[b])
+                    .all(|b| match m.blocks[b].term {
+                        Some(Term::CondBr(c, t, f)) if t != f => same(c),
+                        _ => true,
+                    })
+                {
                     for i in phis {
                         proven[i as usize] = Some(true);
                     }
@@ -253,7 +258,10 @@ fn wave_uniform_result(name: &str) -> bool {
         || name.starts_with("dx.op.waveActiveOp.")
         || name.starts_with("dx.op.waveActiveBit.")
         || name.starts_with("dx.op.waveActiveAllEqual.")
-        || matches!(name, "dx.op.waveActiveBallot" | "dx.op.waveAnyTrue" | "dx.op.waveAllTrue")
+        || matches!(
+            name,
+            "dx.op.waveActiveBallot" | "dx.op.waveAnyTrue" | "dx.op.waveAllTrue"
+        )
 }
 
 /// Whether `v` is the same in every lane of a wave that reads it together in
@@ -346,12 +354,18 @@ impl Module {
             let Op::Call(f, args) = &m.insts[i as usize].op else {
                 return None;
             };
-            (m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.")
+            (m.funcs[*f as usize]
+                .name
+                .starts_with("dx.op.waveReadLaneFirst.")
                 && args.len() == 2
                 && m.int_k(args[0]) == Some((32, 118)))
             .then(|| args[1])
         };
-        if !self.funcs.iter().any(|f| f.name.starts_with("dx.op.waveReadLaneFirst.")) {
+        if !self
+            .funcs
+            .iter()
+            .any(|f| f.name.starts_with("dx.op.waveReadLaneFirst."))
+        {
             return false;
         }
         let n = self.insts.len();
@@ -532,7 +546,11 @@ mod tests {
         sink(&mut m, exit, after);
         assert!(m.read_lane_elim());
         assert_eq!(stored(&m, latch), inner);
-        assert_eq!(stored(&m, exit), after, "lanes leave the loop in different iterations");
+        assert_eq!(
+            stored(&m, exit),
+            after,
+            "lanes leave the loop in different iterations"
+        );
     }
 
     #[test]

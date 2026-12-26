@@ -710,7 +710,10 @@ mod tests {
     /// composites and 2 blits need the layer's constants, and no other program does.
     #[test]
     fn layer_constants_follow_the_tag_in_hdr() {
-        let hdr = Settings { join: true, vignette_off: false };
+        let hdr = Settings {
+            join: true,
+            vignette_off: false,
+        };
         for &hash in PROGRAMS.iter().chain(BLITS) {
             assert!(tag(hash, hdr).is_some(), "{hash:016x}");
         }
@@ -755,13 +758,23 @@ mod tests {
 
     #[test]
     fn renodx_env_gate_defaults_off() {
-        for off in [None, Some(""), Some("0"), Some("false"), Some("true"), Some("2")] {
+        for off in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("true"),
+            Some("2"),
+        ] {
             assert!(!parse_renodx(off), "expected OFF for {off:?}");
         }
         assert!(parse_renodx(Some("1")));
         assert!(parse_renodx(Some(" 1 ")));
 
-        let hdr = Settings { join: true, vignette_off: false };
+        let hdr = Settings {
+            join: true,
+            vignette_off: false,
+        };
         assert_eq!(tag_if_enabled(PROGRAMS[0], false, false, hdr), None);
         assert_eq!(tag_if_enabled(PROGRAMS[0], false, true, hdr), None);
         assert_eq!(tag_if_enabled(PROGRAMS[0], true, false, hdr), None);
@@ -834,8 +847,10 @@ mod tests {
         let parsed = crate::Container::parse(&joined_dxil).unwrap();
         let psv = parsed.part(FourCC::PSV0).unwrap().data;
         let info_size = u32::from_le_bytes(psv[0..4].try_into().unwrap()) as usize;
-        let res_count = u32::from_le_bytes(psv[4 + info_size..8 + info_size].try_into().unwrap()) as usize;
-        let bind_size = u32::from_le_bytes(psv[8 + info_size..12 + info_size].try_into().unwrap()) as usize;
+        let res_count =
+            u32::from_le_bytes(psv[4 + info_size..8 + info_size].try_into().unwrap()) as usize;
+        let bind_size =
+            u32::from_le_bytes(psv[8 + info_size..12 + info_size].try_into().unwrap()) as usize;
         assert_eq!(res_count, 1);
         let bind = &psv[12 + info_size..12 + info_size + bind_size];
         let kind = u32::from_le_bytes(bind[0..4].try_into().unwrap());
@@ -848,8 +863,11 @@ mod tests {
         let plain_parsed = crate::Container::parse(&plain).unwrap();
         let plain_psv = plain_parsed.part(FourCC::PSV0).unwrap().data;
         let plain_info = u32::from_le_bytes(plain_psv[0..4].try_into().unwrap()) as usize;
-        let plain_res_count =
-            u32::from_le_bytes(plain_psv[4 + plain_info..8 + plain_info].try_into().unwrap());
+        let plain_res_count = u32::from_le_bytes(
+            plain_psv[4 + plain_info..8 + plain_info]
+                .try_into()
+                .unwrap(),
+        );
         assert_eq!(plain_res_count, 0);
 
         // Validate DXIL container through dxil.dll when the Windows SDK is installed.

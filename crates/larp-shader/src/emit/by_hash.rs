@@ -44,8 +44,8 @@ pub(crate) use tune_table::tune_for;
 // Raw reflection siblings adapted from larp-more-better v0.8.1 (Beer, GPL-3.0-or-later).
 #[path = "by_hash/rr_raw.rs"]
 pub(super) mod raw_sites;
-pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
 pub(super) use raw_sites::with_rr_raw;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
 
 /// A stretch of one program's code replaced by other code.
 pub(crate) struct Code {
@@ -128,7 +128,12 @@ fn sun_tile_pack() -> bool {
 // fix for the 16x16 black squares in sunlight (Whiskey f0df676, ported in 6acd1c6).
 // `LARP_SUN_TILE_PACK=0` (or off/false) turns it off.
 fn sun_tile_requested(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        )
+    })
 }
 
 // Private A/B for CS_TemporalResolve2_Water, adapted from PoolBoyVI's VODKA #1285.
@@ -180,8 +185,7 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 }
 
 fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
-    code_rules_with(len, fnv, sun_tile_pack)
-        .chain(water_tap_rules(len, fnv, water_taps_enabled))
+    code_rules_with(len, fnv, sun_tile_pack).chain(water_tap_rules(len, fnv, water_taps_enabled))
 }
 
 fn code_rules_with(
@@ -227,7 +231,10 @@ pub fn code_key(bytes: &[u8]) -> u64 {
 const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
 
 fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
-    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+    LDS_BYTES
+        .iter()
+        .find(|e| e.0 == len && e.1 == fnv)
+        .map(|e| e.2)
 }
 
 /// Only hash candidates. This runs once per lowering attempt, on the original code.
@@ -527,8 +534,12 @@ const LMB_PROFILES: &[(u64, OptProfile)] = &[
 fn lmb_tune_profiles_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_LMB_TUNE_PROFILES")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        !std::env::var("LARP_LMB_TUNE_PROFILES").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        })
     })
 }
 
@@ -779,8 +790,12 @@ const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_bod
 fn local_wave_body() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        !std::env::var("LARP_LOCAL_WAVE_BODY")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+        !std::env::var("LARP_LOCAL_WAVE_BODY").is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "false"
+            )
+        })
     })
 }
 
@@ -813,14 +828,19 @@ const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
 
 fn cube_arrays_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+    *ON.get_or_init(|| {
+        std::env::var("LARP_CUBE_ARRAYS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
 }
 
 /// Byte offsets of decal reciprocals that need finite input and output guards.
 /// The rsq/sqrt guards apply throughout both decal programs independently.
-const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] = &[
-    (0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0]),
-];
+const DECAL_GUARDED_RECIPROCALS: &[(u64, &[usize])] =
+    &[(0xc418_3d3c_bee2_8e8e, &[0x33c, 0x2e64, 0x2ed0])];
 
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -880,13 +900,20 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
         // AlphTransmissionPrefilterMip and DepthProcessingHBO read lane 32 in runs.
-        batch: BATCHED_LANE_READS.contains(&h) || matches!(h, 0x2da4_beb3_8650_9b77 | 0x2f03_a2df_1050_3cef),
+        batch: BATCHED_LANE_READS.contains(&h)
+            || matches!(h, 0x2da4_beb3_8650_9b77 | 0x2f03_a2df_1050_3cef),
         counted: COUNTED_VIEWS.contains(&h),
         chosen_samplers: CHOSEN_SAMPLERS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
-        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h && cube_arrays_on()).map(|e| e.1),
-        decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
+        cube_array_sample: CUBE_ARRAYS
+            .iter()
+            .find(|e| e.0 == h && cube_arrays_on())
+            .map(|e| e.1),
+        decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS
+            .iter()
+            .find(|e| e.0 == h)
+            .map_or(&[], |e| e.1),
         own_barriers: OWN_BARRIERS.iter().find(|e| e.0 == h).map(|e| e.1),
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
@@ -1047,7 +1074,9 @@ fn loops_open_mode_for(value: Option<&str>) -> LoopsOpen {
 
 fn loops_open_mode() -> LoopsOpen {
     static MODE: std::sync::OnceLock<LoopsOpen> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| loops_open_mode_for(std::env::var("LARP_TILED_SHADOWS_OPEN").ok().as_deref()))
+    *MODE.get_or_init(|| {
+        loops_open_mode_for(std::env::var("LARP_TILED_SHADOWS_OPEN").ok().as_deref())
+    })
 }
 
 /// Whether the program in `c` leaves the cautious stall guard out ([`loops_open_of`]).
@@ -1103,7 +1132,9 @@ const RT_LOCAL_SHADOW_CLASSIFIER: u64 = 0x2620_6188_6907_2a85;
 /// larp-more-better v0.6.3's switch of the same name does.
 fn tiled_shadows_stripped() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| tiled_shadows_stripped_for(std::env::var("LARP_TILED_SHADOWS").ok().as_deref()))
+    *ON.get_or_init(|| {
+        tiled_shadows_stripped_for(std::env::var("LARP_TILED_SHADOWS").ok().as_deref())
+    })
 }
 
 fn tiled_shadows_stripped_for(value: Option<&str>) -> bool {
@@ -1188,7 +1219,10 @@ pub fn parse_rr_rt_blend(value: Option<&str>) -> Option<f32> {
     if raw.eq_ignore_ascii_case("raw") || raw.eq_ignore_ascii_case("bypass") {
         return Some(0.0);
     }
-    raw.parse::<f32>().ok().filter(|c| c.is_finite() && *c < 0.999).map(|c| c.clamp(0.0, 0.99))
+    raw.parse::<f32>()
+        .ok()
+        .filter(|c| c.is_finite() && *c < 0.999)
+        .map(|c| c.clamp(0.0, 0.99))
 }
 
 /// Whether DLSS Ray Reconstruction is on for this process, set once by the host
@@ -1244,7 +1278,9 @@ pub(super) fn rt_temporal_blend_cap_of(h: u64) -> Option<f32> {
 }
 
 fn rt_temporal_blend_cap_for(h: u64, cap: Option<f32>) -> Option<f32> {
-    (h == RT_OPAQUE_TEMPORAL_RESOLVE && rt_opaque_of(h)).then_some(cap).flatten()
+    (h == RT_OPAQUE_TEMPORAL_RESOLVE && rt_opaque_of(h))
+        .then_some(cap)
+        .flatten()
 }
 
 /// Whether program `h` is a spatial filter to bypass (`LARP_RR_RT_BLEND=0`). Its rewrite
@@ -1284,7 +1320,11 @@ const fn hex16(h: u64) -> [u8; 16] {
     let mut i = 0;
     while i < 16 {
         let nibble = ((h >> (60 - 4 * i)) & 0xf) as u8;
-        out[i] = if nibble < 10 { b'0' + nibble } else { b'a' + nibble - 10 };
+        out[i] = if nibble < 10 {
+            b'0' + nibble
+        } else {
+            b'a' + nibble - 10
+        };
         i += 1;
     }
     out
@@ -1297,7 +1337,11 @@ const fn ascii(bytes: &'static [u8; 16]) -> &'static str {
     }
 }
 
-static RT_OPAQUE_HEX_BYTES: [[u8; 16]; 3] = [hex16(RT_OPAQUE[0]), hex16(RT_OPAQUE[1]), hex16(RT_OPAQUE[2])];
+static RT_OPAQUE_HEX_BYTES: [[u8; 16]; 3] = [
+    hex16(RT_OPAQUE[0]),
+    hex16(RT_OPAQUE[1]),
+    hex16(RT_OPAQUE[2]),
+];
 static RT_OPAQUE_HEX: [&str; 3] = [
     ascii(&RT_OPAQUE_HEX_BYTES[0]),
     ascii(&RT_OPAQUE_HEX_BYTES[1]),
@@ -1318,7 +1362,12 @@ fn feed_rr_rt_blend(h: u64, cap: Option<f32>, f: &mut Feed) -> bool {
 
 /// A switch that is on unless its value is `0`, `off` or `false` (any case, trimmed).
 fn switch_on(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false"
+        )
+    })
 }
 
 /// Programs whose raw buffer loads in lanes outside EXEC stay inside their views
@@ -1364,18 +1413,33 @@ fn rule_with_tune(h: u64, tune: Option<tune_table::ShaderTuneVec>) -> Option<Rul
     // Tequila's paired and guarded shadow routes take priority over LMB's
     // Blackwell wave default for CascadesAlphaCB.
     if let Some(mode) = tune.and_then(|t| t.wave_mode)
-        && !matches!(h, CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER | SHADOW_RENDER_TILED_CASCADES)
+        && !matches!(
+            h,
+            CASCADES_ALPHA_CB
+                | CASCADES_CB
+                | RT_LOCAL_SHADOW_CLASSIFIER
+                | SHADOW_RENDER_TILED_CASCADES
+        )
         && !TILED_SHADOW_PAIRS.contains(&h)
     {
         return mode.to_rule();
     }
-    rule_with(h, crate::paired_shadows(), tiled_shadows_stripped(), hair_shadows())
+    rule_with(
+        h,
+        crate::paired_shadows(),
+        tiled_shadows_stripped(),
+        hair_shadows(),
+    )
 }
 
 /// [`rule_of`] under the given `LARP_PAIRED_SHADOWS`, `LARP_TILED_SHADOWS` and
 /// `LARP_HAIR_SHADOWS`.
 fn rule_with(h: u64, paired: bool, stripped: bool, hair: HairShadows) -> Option<Rule> {
-    if matches!(h, CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER) && !paired {
+    if matches!(
+        h,
+        CASCADES_ALPHA_CB | CASCADES_CB | RT_LOCAL_SHADOW_CLASSIFIER
+    ) && !paired
+    {
         return (h == RT_LOCAL_SHADOW_CLASSIFIER).then_some(Rule::WaveWide);
     }
     if HAIR_SHADOWS.contains(&h) {
@@ -1396,8 +1460,7 @@ fn rule_with(h: u64, paired: bool, stripped: bool, hair: HairShadows) -> Option<
 // taps' ray-ID check. These are byte offsets in this exact program.
 const WATER_RESOLVE: u64 = 0x9a33_a94e_2820_9a2f;
 const WATER_FALLBACK_LOADS: &[usize] = &[
-    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c,
-    0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
+    0x12244, 0x12294, 0x122d0, 0x12314, 0x1236c, 0x1246c, 0x124bc, 0x124f8, 0x1253c, 0x12594,
 ];
 // (root table slot, dword in the table), as returned by Lower::table_place.
 const WATER_RADIANCE: (u8, u32) = (1, 13 * 8);
@@ -1525,7 +1588,8 @@ const WHOLE_PLACES_TAG: u64 = u64::from_le_bytes(*b"wholeplc");
 /// title made them. Keyed as [`road_gradients_of`] is.
 fn whole_places_of(h: u64) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    WHOLE_PLACES.contains(&h) && *ON.get_or_init(|| super::lower::env_switch_on("LARP_WHOLE_PLACES"))
+    WHOLE_PLACES.contains(&h)
+        && *ON.get_or_init(|| super::lower::env_switch_on("LARP_WHOLE_PLACES"))
 }
 
 /// [`whole_places_of`] the current program.
@@ -1558,8 +1622,12 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
     let mut f = Feed(blake3::Hasher::new());
     // Hash the stored code once for both the replacements and their LDS allocation.
     let program = super::translated_program(c);
-    let mut any = program.as_ref().is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
-    if !super::lower::promoted_row_zero() && program.is_ok_and(|p| super::lower::user_zero_wanted(p.stage)) {
+    let mut any = program
+        .as_ref()
+        .is_ok_and(|p| feed_code(&mut f, p.code.len(), code_key(&p.code)));
+    if !super::lower::promoted_row_zero()
+        && program.is_ok_and(|p| super::lower::user_zero_wanted(p.stage))
+    {
         f.u64(NAMED_ROWS_TAG);
         any = true;
     }
@@ -1574,7 +1642,10 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
     // [`TABLE`], by the code's key
     let r = rules(c);
     if r != Rules::default() {
-        let Rules { swizzle_exec, unread } = r;
+        let Rules {
+            swizzle_exec,
+            unread,
+        } = r;
         f.u64(2);
         f.bool(swizzle_exec);
         f.list(unread, |f, u| {
@@ -1601,9 +1672,23 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, local_wave_body, uint_buffer, rounded_points, submerged_volume_columns,
-            lds_title_bounds, cube_array_sample, decal_guarded_reciprocals, own_walks,
+            alike,
+            halves,
+            batch,
+            counted,
+            chosen_samplers,
+            own_barriers,
+            ordered_views,
+            exchanged_adds,
+            bounded_scalar_reads,
+            local_wave_body,
+            uint_buffer,
+            rounded_points,
+            submerged_volume_columns,
+            lds_title_bounds,
+            cube_array_sample,
+            decal_guarded_reciprocals,
+            own_walks,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1686,7 +1771,11 @@ fn rules_for_tune(c: &Container, h: u64, tune: Option<tune_table::ShaderTuneVec>
         tv.feed(&mut f);
         any = true;
     }
-    if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+    if any {
+        *f.0.finalize().as_bytes()
+    } else {
+        NO_RULES
+    }
 }
 
 fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
@@ -1703,7 +1792,14 @@ fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
 fn feed_replacements(f: &mut Feed, rules: impl Iterator<Item = &'static Code>) -> bool {
     let mut any = false;
     for rule in rules {
-        let Code { len, fnv, from, to, words, every_host } = rule;
+        let Code {
+            len,
+            fnv,
+            from,
+            to,
+            words,
+            every_host,
+        } = rule;
         f.u64(1);
         f.usize(*len);
         f.u64(*fnv);
@@ -1798,7 +1894,10 @@ mod wave32_patch_tests {
             (4416, 0xe857_bbed_be05_ccb1),
         ] {
             let mut end = 0;
-            let mut rules: Vec<_> = CODE.iter().filter(|r| (r.len, r.fnv) == (len, fnv)).collect();
+            let mut rules: Vec<_> = CODE
+                .iter()
+                .filter(|r| (r.len, r.fnv) == (len, fnv))
+                .collect();
             assert!(!rules.is_empty());
             rules.sort_by_key(|r| r.from);
             let wave64 = (len, fnv) != (35712, 0xb6e6_48d7_6401_6f9a);
@@ -1807,8 +1906,13 @@ mod wave32_patch_tests {
                 assert_eq!((r.from % 4, r.to % 4), (0, 0));
                 assert!(end <= r.from && r.from < r.to && r.to <= len);
                 assert!(4 * r.words.len() <= r.to - r.from);
-                let bytes: Vec<_> = r.words.iter().copied().chain([0xbf81_0000])
-                    .flat_map(u32::to_le_bytes).collect();
+                let bytes: Vec<_> = r
+                    .words
+                    .iter()
+                    .copied()
+                    .chain([0xbf81_0000])
+                    .flat_map(u32::to_le_bytes)
+                    .collect();
                 let decoded = crate::gfx10::decode(&bytes).unwrap();
                 assert_eq!(decoded.last().unwrap().text(wave64), "s_endpgm");
                 end = r.to;
@@ -1822,25 +1926,56 @@ mod wave32_patch_tests {
             .iter()
             .find(|r| (r.len, r.fnv, r.from) == (35712, 0xb6e6_48d7_6401_6f9a, 0x7ec))
             .expect("5cf00dc3 cascade_channel_w32 patch");
-        let bytes: Vec<_> = rule.words.iter().copied().chain([0xbf81_0000])
-            .flat_map(u32::to_le_bytes).collect();
-        let text: Vec<_> = crate::gfx10::decode(&bytes).unwrap()
-            .into_iter().map(|i| i.text(false)).collect();
-        assert!(text.iter().all(|t| !t.contains("vcc")), "must not clobber live vcc_lo: {text:?}");
-        assert!(text.iter().any(|t| t == "v_cmp_lt_f32 s0, 0, v26"), "{text:?}");
-        assert!(text.iter().any(|t| t == "v_cndmask_b32 v24, 0, v24, s0"), "{text:?}");
-        assert!(text.iter().any(|t| t == "v_cmp_ne_u32 s0, 0, v38"), "{text:?}");
-        assert!(text.iter().any(|t| t == "v_cndmask_b32 v38, 0, v26, s0"), "{text:?}");
-        assert!(text.iter().any(|t| t == "s_mov_b32 s0, exec_lo"), "{text:?}");
-        assert!(text.iter().any(|t| t == "v_cmpx_eq_u32 exec_lo, 27, v35"), "{text:?}");
-        assert!(text.iter().any(|t| t == "s_mov_b32 exec_lo, s0"), "{text:?}");
+        let bytes: Vec<_> = rule
+            .words
+            .iter()
+            .copied()
+            .chain([0xbf81_0000])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let text: Vec<_> = crate::gfx10::decode(&bytes)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.text(false))
+            .collect();
+        assert!(
+            text.iter().all(|t| !t.contains("vcc")),
+            "must not clobber live vcc_lo: {text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t == "v_cmp_lt_f32 s0, 0, v26"),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t == "v_cndmask_b32 v24, 0, v24, s0"),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t == "v_cmp_ne_u32 s0, 0, v38"),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t == "v_cndmask_b32 v38, 0, v26, s0"),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t == "s_mov_b32 s0, exec_lo"),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t == "v_cmpx_eq_u32 exec_lo, 27, v35"),
+            "{text:?}"
+        );
+        assert!(
+            text.iter().any(|t| t == "s_mov_b32 exec_lo, s0"),
+            "{text:?}"
+        );
 
         // Exhaustive semantic check over all 32 5-bit material IDs and edge floats.
         const FLAGS: [u32; 32] = [
-            0, 1, 4, 2, 64, 16, 128, 8,
-            0x1000, 0x200, 0x4000, 0x8000, 0x18000, 5, 0x8001, 0x18001,
-            3, 0x1001, 12, 44, 10, 0x422, 0x622, 0x240,
-            0x8040, 0x8200, 0x21000, 0x21010, 0x40000, 0x2020, 0, 0,
+            0, 1, 4, 2, 64, 16, 128, 8, 0x1000, 0x200, 0x4000, 0x8000, 0x18000, 5, 0x8001, 0x18001,
+            3, 0x1001, 12, 44, 10, 0x422, 0x622, 0x240, 0x8040, 0x8200, 0x21000, 0x21010, 0x40000,
+            0x2020, 0, 0,
         ];
         const SET_IF_POS: u32 = 0x101c_189c;
         const ALWAYS_CP: u32 = 0x001c_0020;
@@ -1874,10 +2009,18 @@ mod wave32_patch_tests {
         for id in 0..32u32 {
             for x in [-1.0f32, -0.0, 0.0, f32::NAN, 0.5] {
                 let x_pos = 0.0 < x;
-                let Some(want) = orig(id, x_pos) else { continue };
+                let Some(want) = orig(id, x_pos) else {
+                    continue;
+                };
                 let tmp = if x_pos { (SET_IF_POS >> id) & 1 } else { 0 };
                 let out_f = FLAGS[id as usize] | (tmp << 4);
-                let ch = if id == 27 { 2 } else if (((ALWAYS_CP >> id) & 1) | tmp) != 0 { 1 } else { 0 };
+                let ch = if id == 27 {
+                    2
+                } else if (((ALWAYS_CP >> id) & 1) | tmp) != 0 {
+                    1
+                } else {
+                    0
+                };
                 assert_eq!((out_f, ch), want, "id={id} x={x:?}");
             }
         }
@@ -1889,20 +2032,45 @@ mod wave32_patch_tests {
             (8256, 0xe24e_9a0b_e755_8999, 0x1e28, "s[2:3]", "s72", "s74"),
             (9344, 0x800a_232e_1ee0_e0e0, 0x2278, "s[2:3]", "s72", "s74"),
             (3200, 0x341c_6a6c_dba8_3002, 0x0a34, "s[2:3]", "s76", "s78"),
-            (3392, 0xb4d3_3e4d_b74a_1092, 0x0b24, "s[14:15]", "s82", "s84"),
+            (
+                3392,
+                0xb4d3_3e4d_b74a_1092,
+                0x0b24,
+                "s[14:15]",
+                "s82",
+                "s84",
+            ),
             (5120, 0x2394_a868_4b6d_c08e, 0x11dc, "s[2:3]", "s72", "s74"),
             (3200, 0x097f_e919_6880_ab95, 0x0a80, "s[2:3]", "s44", "s46"),
             (6528, 0x2cbf_f27c_9df3_bed6, 0x1738, "s[2:3]", "s78", "s80"),
-            (3776, 0x1a8b_3395_2a60_4777, 0x0c68, "s[14:15]", "s82", "s84"),
+            (
+                3776,
+                0x1a8b_3395_2a60_4777,
+                0x0c68,
+                "s[14:15]",
+                "s82",
+                "s84",
+            ),
             (5312, 0x6c2e_8c1e_6b79_6062, 0x12a4, "s[2:3]", "s72", "s74"),
             (6400, 0x07ac_afcb_4c3f_5d18, 0x16f0, "s[2:3]", "s72", "s74"),
             (6528, 0xe2e9_6157_7632_74c1, 0x1738, "s[2:3]", "s78", "s80"),
         ] {
-            let rule = CODE.iter().find(|r| (r.len, r.fnv, r.from) == (len, fnv, from)).unwrap();
-            let bytes: Vec<_> = rule.words.iter().copied().chain([0xbf81_0000])
-                .flat_map(u32::to_le_bytes).collect();
-            let text: Vec<_> = crate::gfx10::decode(&bytes).unwrap()
-                .into_iter().map(|i| i.text(true)).collect();
+            let rule = CODE
+                .iter()
+                .find(|r| (r.len, r.fnv, r.from) == (len, fnv, from))
+                .unwrap();
+            let bytes: Vec<_> = rule
+                .words
+                .iter()
+                .copied()
+                .chain([0xbf81_0000])
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            let text: Vec<_> = crate::gfx10::decode(&bytes)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.text(true))
+                .collect();
             assert_eq!(
                 &text[..5],
                 &[
@@ -1986,9 +2154,18 @@ mod water_fallback_tests {
         for wrong in [
             UsedResource { slot: 2, ..id },
             UsedResource { user_data: 5, ..id },
-            UsedResource { table_offset_dwords: 56, ..id },
-            UsedResource { root: RootType::Descriptor, ..id },
-            UsedResource { kind: ResourceType::Uav, ..id },
+            UsedResource {
+                table_offset_dwords: 56,
+                ..id
+            },
+            UsedResource {
+                root: RootType::Descriptor,
+                ..id
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                ..id
+            },
             UsedResource { dwords: 4, ..id },
         ] {
             assert_eq!(water_ray_view(color, 4, &[wrong]), None);
@@ -2039,7 +2216,10 @@ mod loops_open_tests {
     #[test]
     fn the_switch_closes_every_loop_or_opens_all_ten() {
         for h in LOOPS_OPEN.iter().copied().chain([WATER]) {
-            assert!(!loops_open_with(h, LoopsOpen::Closed, HairShadows::Default), "{h:#018x}");
+            assert!(
+                !loops_open_with(h, LoopsOpen::Closed, HairShadows::Default),
+                "{h:#018x}"
+            );
             assert_eq!(
                 loops_open_with(h, LoopsOpen::All, HairShadows::Default),
                 h != WATER,
@@ -2062,7 +2242,11 @@ mod loops_open_tests {
             for &h in HAIR_SHADOWS {
                 let listed = loops_open_with(h, mode, HairShadows::Default);
                 assert!(!loops_open_with(h, mode, HairShadows::Guarded), "{h:#018x}");
-                assert_eq!(loops_open_with(h, mode, HairShadows::Stripped), listed, "{h:#018x}");
+                assert_eq!(
+                    loops_open_with(h, mode, HairShadows::Stripped),
+                    listed,
+                    "{h:#018x}"
+                );
             }
             // (the others go as the switch says)
             let cascades = 0xd7db57731ada919b;
@@ -2103,7 +2287,10 @@ mod loops_open_tests {
     fn tables_name_each_program_once() {
         let tables: [(&str, Vec<u64>); 25] = [
             ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
-            ("DECAL_GUARDED_RECIPROCALS", DECAL_GUARDED_RECIPROCALS.iter().map(|e| e.0).collect()),
+            (
+                "DECAL_GUARDED_RECIPROCALS",
+                DECAL_GUARDED_RECIPROCALS.iter().map(|e| e.0).collect(),
+            ),
             ("TILED_SHADOW_PAIRS", TILED_SHADOW_PAIRS.to_vec()),
             ("HAIR_SHADOWS", HAIR_SHADOWS.to_vec()),
             ("RT_OPAQUE", RT_OPAQUE.to_vec()),
@@ -2143,7 +2330,10 @@ mod loops_open_tests {
     #[test]
     fn bounded_scalar_reads_name_the_decoration_blur_only() {
         for h in [0xfd67_a8f1_ed9d_bd52, 0x99c7_7b68_6a2d_332c] {
-            let on = Lowering { bounded_scalar_reads: true, ..Lowering::default() };
+            let on = Lowering {
+                bounded_scalar_reads: true,
+                ..Lowering::default()
+            };
             assert_eq!(lowering_of(h), on, "{h:016x}");
         }
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
@@ -2153,7 +2343,10 @@ mod loops_open_tests {
     #[test]
     fn own_light_walks_change_the_probe_rays_alone() {
         let rays = 0x5a51_983c_7d66_607b;
-        let on = Lowering { own_walks: own_light_walks(), ..Lowering::default() };
+        let on = Lowering {
+            own_walks: own_light_walks(),
+            ..Lowering::default()
+        };
         assert_eq!(lowering_of(rays), on);
         assert!(!lowering_of(rays ^ 1).own_walks);
         assert_eq!(OWN_WALKS, [rays]);
@@ -2167,11 +2360,19 @@ mod tiled_shadow_tests {
     #[test]
     fn tiled_shadows_keep_distinct_routes_and_guarded_fallbacks() {
         let paired = [
-            0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27,
-            0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
-            0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
-            0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
-            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, paired by default
+            0xab5455fc6abb804f,
+            0x31d703207b51549a,
+            0x1d44a723bdebbf27,
+            0x65de113e23fa4fdd,
+            0x466ec41d3f9d24c0,
+            0x56f3bf2d9388e5a7,
+            0x240cb516c1af0bc3,
+            0xb4b0427232707598,
+            0xabd7a22106898c66,
+            0xd7db57731ada919b,
+            0x804b342cb4b9d1e9, // existing MiscCB route
+            0x922e1d0ee1e19a85,
+            0xbe6ce5d849d51127, // two #432 routes, paired by default
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
@@ -2183,8 +2384,13 @@ mod tiled_shadow_tests {
             "constant-cost RT local shadow classifier paired by default"
         );
         // The four other #432 routes, plus the translated fallback for plain Cascades.
-        for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x191ecaed66eea3b1] {
+        for h in [
+            0xf133e35efed2a48a,
+            0x20b78ee12ecdb57d,
+            0xce79e9eba7ae0348,
+            0xfa0bd10a35bfef3c,
+            0x191ecaed66eea3b1,
+        ] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
@@ -2196,12 +2402,32 @@ mod tiled_shadow_tests {
         let whole = |h: u64| WHOLE.iter().find(|e| e.0 == h).map(|e| e.1);
         for &h in super::TILED_SHADOW_PAIRS {
             assert_eq!(whole(h), Some(super::Rule::LanePairs), "{h:016x}");
-            assert_eq!(rule_with(h, true, false, HairShadows::Default), whole(h), "{h:016x}");
-            assert_eq!(rule_with(h, true, false, HairShadows::Pairs), whole(h), "{h:016x}");
+            assert_eq!(
+                rule_with(h, true, false, HairShadows::Default),
+                whole(h),
+                "{h:016x}"
+            );
+            assert_eq!(
+                rule_with(h, true, false, HairShadows::Pairs),
+                whole(h),
+                "{h:016x}"
+            );
             assert!(stripped_gone_of(h), "{h:016x}");
         }
-        assert_eq!(rule_with(super::SHADOW_RENDER_TILED_CASCADES, true, false, HairShadows::Default), None);
-        assert!(super::HAIR_SHADOWS.iter().all(|h| super::TILED_SHADOW_PAIRS.contains(h)));
+        assert_eq!(
+            rule_with(
+                super::SHADOW_RENDER_TILED_CASCADES,
+                true,
+                false,
+                HairShadows::Default
+            ),
+            None
+        );
+        assert!(
+            super::HAIR_SHADOWS
+                .iter()
+                .all(|h| super::TILED_SHADOW_PAIRS.contains(h))
+        );
         assert_eq!(super::TILED_SHADOW_PAIRS.len(), 11);
         assert_eq!(super::CASCADES_ALPHA_CB, 0x922e1d0ee1e19a85);
     }
@@ -2209,35 +2435,74 @@ mod tiled_shadow_tests {
     #[test]
     fn stripped_tiled_shadows_take_the_twelve_to_their_stripped_forms() {
         use super::{HairShadows, rule_with, tiled_shadows_stripped_for};
-        for &h in super::TILED_SHADOW_PAIRS.iter().chain(&[super::SHADOW_RENDER_TILED_CASCADES]) {
-            assert_eq!(rule_with(h, true, true, HairShadows::Default), None, "{h:016x}");
+        for &h in super::TILED_SHADOW_PAIRS
+            .iter()
+            .chain(&[super::SHADOW_RENDER_TILED_CASCADES])
+        {
+            assert_eq!(
+                rule_with(h, true, true, HairShadows::Default),
+                None,
+                "{h:016x}"
+            );
             assert!(stripped_gone_of(h), "{h:016x}");
         }
         // (the sun's paired routes stay with LARP_PAIRED_SHADOWS, the rest of WHOLE as it is)
-        for h in [super::CASCADES_ALPHA_CB, super::CASCADES_CB, super::RT_LOCAL_SHADOW_CLASSIFIER] {
-            assert_eq!(rule_with(h, true, true, HairShadows::Default), Some(super::Rule::LanePairs));
+        for h in [
+            super::CASCADES_ALPHA_CB,
+            super::CASCADES_CB,
+            super::RT_LOCAL_SHADOW_CLASSIFIER,
+        ] {
+            assert_eq!(
+                rule_with(h, true, true, HairShadows::Default),
+                Some(super::Rule::LanePairs)
+            );
         }
-        assert_eq!(rule_with(super::RT_LOCAL_SHADOW_CLASSIFIER, false, true, HairShadows::Default), Some(super::Rule::WaveWide));
-        assert_eq!(rule_with(super::CASCADES_CB, false, false, HairShadows::Default), None);
-        assert_eq!(rule_with(0xe75ab410050ae3e0, true, true, HairShadows::Default), Some(super::Rule::LanePairs));
-        for (v, on) in [(None, false), (Some("default"), false), (Some("pairs"), false), (Some(" Stripped "), true)] {
+        assert_eq!(
+            rule_with(
+                super::RT_LOCAL_SHADOW_CLASSIFIER,
+                false,
+                true,
+                HairShadows::Default
+            ),
+            Some(super::Rule::WaveWide)
+        );
+        assert_eq!(
+            rule_with(super::CASCADES_CB, false, false, HairShadows::Default),
+            None
+        );
+        assert_eq!(
+            rule_with(0xe75ab410050ae3e0, true, true, HairShadows::Default),
+            Some(super::Rule::LanePairs)
+        );
+        for (v, on) in [
+            (None, false),
+            (Some("default"), false),
+            (Some("pairs"), false),
+            (Some(" Stripped "), true),
+        ] {
             assert_eq!(tiled_shadows_stripped_for(v), on, "{v:?}");
         }
     }
 
     #[test]
     fn hair_shadows_steer_the_four_hair_programs_alone() {
-        use super::{HAIR_SHADOWS, HairShadows, rule_with, hair_shadows_for};
+        use super::{HAIR_SHADOWS, HairShadows, hair_shadows_for, rule_with};
         for &h in HAIR_SHADOWS {
             for stripped in [false, true] {
-                assert_eq!(rule_with(h, true, stripped, HairShadows::Pairs), Some(super::Rule::LanePairs));
+                assert_eq!(
+                    rule_with(h, true, stripped, HairShadows::Pairs),
+                    Some(super::Rule::LanePairs)
+                );
                 assert_eq!(rule_with(h, true, stripped, HairShadows::Stripped), None);
                 assert_eq!(rule_with(h, true, stripped, HairShadows::Guarded), None);
             }
             assert_eq!(rule_with(h, true, true, HairShadows::Default), None);
         }
         let misc = 0x65de113e23fa4fdd;
-        assert_eq!(rule_with(misc, true, false, HairShadows::Stripped), Some(super::Rule::LanePairs));
+        assert_eq!(
+            rule_with(misc, true, false, HairShadows::Stripped),
+            Some(super::Rule::LanePairs)
+        );
         assert_eq!(hair_shadows_for(None), HairShadows::Default);
         assert_eq!(hair_shadows_for(Some("other")), HairShadows::Default);
         assert_eq!(hair_shadows_for(Some(" STRIPPED")), HairShadows::Stripped);
@@ -2262,7 +2527,8 @@ mod tiled_shadow_tests {
     #[test]
     fn parses_profile_specs() {
         use super::{OptProfile, parse_profile_spec};
-        let spec = "# comment\n922e1d0ee1e19a85=BalancedSinkRemat\n0xbba90b2f00000001 = agg, *=Standard\n";
+        let spec =
+            "# comment\n922e1d0ee1e19a85=BalancedSinkRemat\n0xbba90b2f00000001 = agg, *=Standard\n";
         let parsed = parse_profile_spec(spec);
         assert_eq!(
             parsed.map.get(&0x922e1d0ee1e19a85),
@@ -2293,7 +2559,10 @@ mod sun_tile_pack_words {
             let mut bytes = Vec::new();
             for (patch, offset) in pair.iter().zip(offsets) {
                 assert_eq!((patch.len, patch.fnv), (len, fnv));
-                assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
+                assert_eq!(
+                    (patch.from, patch.to, patch.words.len()),
+                    (offset, offset + 4, 1)
+                );
                 bytes.extend(patch.words[0].to_le_bytes());
             }
             bytes.extend(0xbf81_0000u32.to_le_bytes());
@@ -2339,14 +2608,20 @@ mod sun_tile_pack_words {
         let mut code = vec![0xa5; STD_LEN];
         code[0x0c6c..0x0c70].copy_from_slice(&0x8F0B_8410u32.to_le_bytes()); // s_lshl_b32 s11, s16, 4
         code[0x0ca4..0x0ca8].copy_from_slice(&0x882C_0B0Au32.to_le_bytes()); // s_or_b32 s44, s10, s11
-        for (at, text) in [(0x0c6c, "s_lshl_b32 s11, s16, 4"), (0x0ca4, "s_or_b32 s44, s10, s11")] {
+        for (at, text) in [
+            (0x0c6c, "s_lshl_b32 s11, s16, 4"),
+            (0x0ca4, "s_or_b32 s44, s10, s11"),
+        ] {
             let mut bytes = code[at..at + 4].to_vec();
             bytes.extend(0xBF81_0000u32.to_le_bytes());
             assert_eq!(crate::gfx10::decode(&bytes).unwrap()[0].text(false), text);
         }
         let mut expected = code.clone();
         apply_code_rules(&mut code, code_rules_with(STD_LEN, STD_FNV, || false));
-        assert_eq!(code, expected, "LARP_SUN_TILE_PACK=0 leaves the title's code");
+        assert_eq!(
+            code, expected,
+            "LARP_SUN_TILE_PACK=0 leaves the title's code"
+        );
         for (at, word) in STD_EDITS {
             expected[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
@@ -2455,9 +2730,14 @@ mod shadow_classifier_tests {
     /// The classifier's patched stretches over a program of `s_nop`s that ends where the
     /// title's does, as text.
     fn patched_text(c: &Classifier) -> Vec<(usize, String)> {
-        let mut code: Vec<u8> = std::iter::repeat_n(S_NOP.to_le_bytes(), c.len / 4).flatten().collect();
+        let mut code: Vec<u8> = std::iter::repeat_n(S_NOP.to_le_bytes(), c.len / 4)
+            .flatten()
+            .collect();
         code[c.endpgm..c.endpgm + 4].copy_from_slice(&0xBF81_0000u32.to_le_bytes());
-        let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == c.len && r.fnv == c.fnv).collect();
+        let rules: Vec<&Code> = CODE
+            .iter()
+            .filter(|r| r.len == c.len && r.fnv == c.fnv)
+            .collect();
         assert!(!rules.is_empty(), "{:016x}", c.hash);
         for rule in rules {
             assert!(rule.every_host, "{:016x}", c.hash);
@@ -2467,17 +2747,27 @@ mod shadow_classifier_tests {
                 code[at..at + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
-        crate::gfx10::decode(&code).unwrap().iter().map(|i| (i.offset, i.text(true))).collect()
+        crate::gfx10::decode(&code)
+            .unwrap()
+            .iter()
+            .map(|i| (i.offset, i.text(true)))
+            .collect()
     }
 
     fn has_run(text: &[(usize, String)], run: &[&str]) -> bool {
-        text.windows(run.len()).any(|w| w.iter().zip(run).all(|((_, t), want)| t == want))
+        text.windows(run.len())
+            .any(|w| w.iter().zip(run).all(|((_, t), want)| t == want))
     }
 
     #[test]
     fn shadow_classifiers_read_tile_flags_through_u32_views_when_asked() {
         for c in &CLASSIFIERS {
-            assert_eq!(classifier_flags(c.hash, true), Some((4, 480)), "{:016x}", c.hash);
+            assert_eq!(
+                classifier_flags(c.hash, true),
+                Some((4, 480)),
+                "{:016x}",
+                c.hash
+            );
             assert_eq!(classifier_flags(c.hash, false), None, "{:016x}", c.hash);
         }
         assert_eq!(classifier_flags(0x6d7fe7745ab9c6d8, true), None);
@@ -2486,19 +2776,42 @@ mod shadow_classifier_tests {
     #[test]
     fn the_classifier_patches_keep_to_their_programs_and_do_not_overlap() {
         for c in &CLASSIFIERS {
-            let rules: Vec<&Code> = CODE.iter().filter(|r| r.len == c.len && r.fnv == c.fnv).collect();
+            let rules: Vec<&Code> = CODE
+                .iter()
+                .filter(|r| r.len == c.len && r.fnv == c.fnv)
+                .collect();
             let mut occupied = vec![false; c.len];
             for r in &rules {
                 assert_eq!((r.from % 4, r.to % 4), (0, 0), "{:016x}", c.hash);
                 // (`words`, then `s_nop` up to `to`: at most one word of padding here)
                 let room = (r.to - r.from) / 4;
-                assert!(r.words.len() <= room && room <= r.words.len() + 1, "{:016x} {:#x}", c.hash, r.from);
-                assert!(!occupied[r.from..r.to].contains(&true), "{:016x} {:#x}", c.hash, r.from);
+                assert!(
+                    r.words.len() <= room && room <= r.words.len() + 1,
+                    "{:016x} {:#x}",
+                    c.hash,
+                    r.from
+                );
+                assert!(
+                    !occupied[r.from..r.to].contains(&true),
+                    "{:016x} {:#x}",
+                    c.hash,
+                    r.from
+                );
                 occupied[r.from..r.to].fill(true);
             }
             // (no other program of the same length takes them)
-            assert_eq!(code_rules_for(c.len, c.fnv ^ 1).count(), 0, "{:016x}", c.hash);
-            assert_eq!(code_rules_for(c.len, c.fnv).count(), rules.len(), "{:016x}", c.hash);
+            assert_eq!(
+                code_rules_for(c.len, c.fnv ^ 1).count(),
+                0,
+                "{:016x}",
+                c.hash
+            );
+            assert_eq!(
+                code_rules_for(c.len, c.fnv).count(),
+                rules.len(),
+                "{:016x}",
+                c.hash
+            );
         }
     }
 
@@ -2506,15 +2819,35 @@ mod shadow_classifier_tests {
     fn shadow_classifier_thread_zero_is_chosen_from_every_lane_and_dead_waves_stay() {
         for c in &CLASSIFIERS {
             let text = patched_text(c);
-            let at = |o: usize| text.iter().find(|(off, _)| *off == o).map(|(_, t)| t.as_str());
+            let at = |o: usize| {
+                text.iter()
+                    .find(|(off, _)| *off == o)
+                    .map(|(_, t)| t.as_str())
+            };
             assert_eq!(at(c.wave_end), Some("s_nop 0x0000"), "{:016x}", c.hash);
             let clear = format!("s_cbranch_execz label_{:04X}", c.clear_done);
-            let select = ["s_or_saveexec_b64 s[0:1], -1", "v_cmp_eq_u32 vcc, 0, v0", "s_mov_b64 exec, vcc", &clear];
+            let select = [
+                "s_or_saveexec_b64 s[0:1], -1",
+                "v_cmp_eq_u32 vcc, 0, v0",
+                "s_mov_b64 exec, vcc",
+                &clear,
+            ];
             assert!(has_run(&text, &select), "{:016x}", c.hash);
             let sums = format!("s_cbranch_execz label_{:04X}", c.sums_skip);
-            let saved = if c.counts { "s_mov_b64 s[0:1], exec" } else { "s_mov_b64 s[4:5], exec" };
-            assert!(has_run(&text, &[saved, "s_mov_b64 exec, vcc", &sums]), "{:016x}", c.hash);
-            let masks = text.iter().filter(|(_, t)| t.contains("_saveexec_b64")).count();
+            let saved = if c.counts {
+                "s_mov_b64 s[0:1], exec"
+            } else {
+                "s_mov_b64 s[4:5], exec"
+            };
+            assert!(
+                has_run(&text, &[saved, "s_mov_b64 exec, vcc", &sums]),
+                "{:016x}",
+                c.hash
+            );
+            let masks = text
+                .iter()
+                .filter(|(_, t)| t.contains("_saveexec_b64"))
+                .count();
             assert_eq!(masks, 1, "{:016x}", c.hash);
         }
     }
@@ -2527,11 +2860,18 @@ mod shadow_classifier_tests {
         for c in &CLASSIFIERS {
             let text = patched_text(c);
             let end = format!("s_cbranch_execz label_{:04X}", c.endpgm);
-            let mark = text.iter().any(|(_, t)| t == "ds_write_b32 v4, v4 offset:3072")
+            let mark = text
+                .iter()
+                .any(|(_, t)| t == "ds_write_b32 v4, v4 offset:3072")
                 && text.iter().any(|(_, t)| t == "v_mov_b32 v4, 64");
             let gate = has_run(
                 &text,
-                &["ds_read_b32 v0, v1 offset:3040", "s_waitcnt lgkmcnt(0)", "v_cmpx_ne_u32 exec, 0, v0", &end],
+                &[
+                    "ds_read_b32 v0, v1 offset:3040",
+                    "s_waitcnt lgkmcnt(0)",
+                    "v_cmpx_ne_u32 exec, 0, v0",
+                    &end,
+                ],
             );
             assert_eq!((mark, gate), (c.counts, c.counts), "{:016x}", c.hash);
         }
@@ -2556,7 +2896,18 @@ mod wave5_tests {
 
     #[test]
     fn rr_rt_blend_parses_raw_caps_and_off() {
-        for off in [None, Some(""), Some("  "), Some("off"), Some("OFF"), Some("1"), Some("1.0"), Some("x"), Some("nan"), Some("inf")] {
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("off"),
+            Some("OFF"),
+            Some("1"),
+            Some("1.0"),
+            Some("x"),
+            Some("nan"),
+            Some("inf"),
+        ] {
             assert_eq!(parse_rr_rt_blend(off), None, "{off:?}");
         }
         for raw in ["0", "0.0", " raw ", "Bypass", "-3"] {
@@ -2569,31 +2920,67 @@ mod wave5_tests {
 
     #[test]
     fn rr_rt_blend_needs_ray_reconstruction_and_applies_to_the_temporal_resolve_alone() {
-        assert_eq!(rr_rt_blend_for(Some(0.5), false), None, "TAA: the title's denoiser as it is");
+        assert_eq!(
+            rr_rt_blend_for(Some(0.5), false),
+            None,
+            "TAA: the title's denoiser as it is"
+        );
         assert_eq!(rr_rt_blend_for(Some(0.5), true), Some(0.5));
         assert_eq!(rr_rt_blend_for(None, true), None);
         assert_eq!(RT_OPAQUE_TEMPORAL_RESOLVE, 0x7188_3e40_620a_567a);
         assert_eq!(RT_OPAQUE_SPATIAL_FILTER_STD, 0x6338_1c32_50b2_87fa);
         assert_eq!(RT_OPAQUE_SPATIAL_FILTER, 0xff6f_df23_ce0b_9048);
         if rt_opaque_enabled() {
-            assert_eq!(rt_temporal_blend_cap_for(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.25)), Some(0.25));
-            assert!(rt_spatial_filter_bypass_for(RT_OPAQUE_SPATIAL_FILTER, Some(0.0)));
-            assert!(rt_spatial_filter_bypass_for(RT_OPAQUE_SPATIAL_FILTER_STD, Some(0.0)));
+            assert_eq!(
+                rt_temporal_blend_cap_for(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.25)),
+                Some(0.25)
+            );
+            assert!(rt_spatial_filter_bypass_for(
+                RT_OPAQUE_SPATIAL_FILTER,
+                Some(0.0)
+            ));
+            assert!(rt_spatial_filter_bypass_for(
+                RT_OPAQUE_SPATIAL_FILTER_STD,
+                Some(0.0)
+            ));
         }
-        assert_eq!(rt_temporal_blend_cap_for(RT_OPAQUE_TEMPORAL_RESOLVE, None), None);
-        for h in [RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, SORT_RAY_TILES[0], 0] {
+        assert_eq!(
+            rt_temporal_blend_cap_for(RT_OPAQUE_TEMPORAL_RESOLVE, None),
+            None
+        );
+        for h in [
+            RT_OPAQUE_SPATIAL_FILTER,
+            RT_OPAQUE_SPATIAL_FILTER_STD,
+            SORT_RAY_TILES[0],
+            0,
+        ] {
             assert_eq!(rt_temporal_blend_cap_for(h, Some(0.0)), None, "{h:016x}");
         }
-        assert!(!rt_spatial_filter_bypass_for(RT_OPAQUE_SPATIAL_FILTER, Some(0.5)));
-        assert!(!rt_spatial_filter_bypass_for(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.0)));
+        assert!(!rt_spatial_filter_bypass_for(
+            RT_OPAQUE_SPATIAL_FILTER,
+            Some(0.5)
+        ));
+        assert!(!rt_spatial_filter_bypass_for(
+            RT_OPAQUE_TEMPORAL_RESOLVE,
+            Some(0.0)
+        ));
     }
 
     #[test]
     fn rr_rt_blend_excludes_the_temporal_resolves_replacement_only_when_set() {
         assert!(rr_rt_blend_excluded_hashes_for(None).is_empty());
-        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.5)), &["71883e40620a567a"]);
-        assert_eq!(rr_rt_blend_excluded_hashes_for(Some(0.0)), &["71883e40620a567a"]);
-        assert_eq!(RT_OPAQUE_HEX, ["71883e40620a567a", "63381c3250b287fa", "ff6fdf23ce0b9048"]);
+        assert_eq!(
+            rr_rt_blend_excluded_hashes_for(Some(0.5)),
+            &["71883e40620a567a"]
+        );
+        assert_eq!(
+            rr_rt_blend_excluded_hashes_for(Some(0.0)),
+            &["71883e40620a567a"]
+        );
+        assert_eq!(
+            RT_OPAQUE_HEX,
+            ["71883e40620a567a", "63381c3250b287fa", "ff6fdf23ce0b9048"]
+        );
     }
 
     fn digest(h: u64, cap: Option<f32>) -> Option<[u8; 32]> {
@@ -2603,14 +2990,26 @@ mod wave5_tests {
 
     #[test]
     fn rr_rt_blend_keys_only_the_temporal_resolve_and_each_cap_apart() {
-        for h in [RT_OPAQUE_SPATIAL_FILTER, RT_OPAQUE_SPATIAL_FILTER_STD, SORT_RAY_TILES[1], 0x8bbc_bda6_008e_aa37] {
+        for h in [
+            RT_OPAQUE_SPATIAL_FILTER,
+            RT_OPAQUE_SPATIAL_FILTER_STD,
+            SORT_RAY_TILES[1],
+            0x8bbc_bda6_008e_aa37,
+        ] {
             for cap in [None, Some(0.0), Some(0.5)] {
                 assert_eq!(digest(h, cap), None, "{h:016x} {cap:?}");
             }
         }
-        assert_eq!(digest(RT_OPAQUE_TEMPORAL_RESOLVE, None), None, "unset: the key stays as it was");
+        assert_eq!(
+            digest(RT_OPAQUE_TEMPORAL_RESOLVE, None),
+            None,
+            "unset: the key stays as it was"
+        );
         if rt_opaque_enabled() {
-            let (raw, half) = (digest(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.0)), digest(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.5)));
+            let (raw, half) = (
+                digest(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.0)),
+                digest(RT_OPAQUE_TEMPORAL_RESOLVE, Some(0.5)),
+            );
             assert!(raw.is_some() && half.is_some());
             assert_ne!(raw, half);
         }
@@ -2625,7 +3024,10 @@ mod wave5_tests {
             let _other = enter_lowering(lowering_of(h));
             assert!(current_lowering().decal_guarded_reciprocals.is_empty());
         }
-        assert_eq!(current_lowering().decal_guarded_reciprocals, decal.decal_guarded_reciprocals);
+        assert_eq!(
+            current_lowering().decal_guarded_reciprocals,
+            decal.decal_guarded_reciprocals
+        );
     }
 
     #[test]
@@ -2633,7 +3035,10 @@ mod wave5_tests {
         assert_eq!(CUBE_ARRAYS.len(), 6);
         for &(h, offset) in CUBE_ARRAYS {
             let _lamp = enter_lowering(lowering_of(h));
-            assert_eq!(current_lowering().cube_array_sample, cube_arrays_on().then_some(offset));
+            assert_eq!(
+                current_lowering().cube_array_sample,
+                cube_arrays_on().then_some(offset)
+            );
             assert_eq!(lowering_of(h ^ 1).cube_array_sample, None);
         }
         assert_eq!(current_lowering().cube_array_sample, None);
@@ -2650,7 +3055,10 @@ mod wave5_tests {
             let key = rules_for_tune(&container, h, None);
             if cube_arrays_on() {
                 assert_ne!(key, NO_RULES);
-                assert!(seen.insert(key), "distinct sample offsets must have distinct keys");
+                assert!(
+                    seen.insert(key),
+                    "distinct sample offsets must have distinct keys"
+                );
             } else {
                 assert_eq!(key, NO_RULES);
             }
@@ -2666,7 +3074,8 @@ mod wave5_tests {
         let container = Container::parse(&bytes).unwrap();
         let keys = |on| {
             TEST_ROAD_GRADIENTS.set(Some(on));
-            let keys = [ROAD_MATERIAL, ROAD_MATERIAL ^ 1].map(|h| rules_for_tune(&container, h, None));
+            let keys =
+                [ROAD_MATERIAL, ROAD_MATERIAL ^ 1].map(|h| rules_for_tune(&container, h, None));
             TEST_ROAD_GRADIENTS.set(None);
             keys
         };
@@ -2677,7 +3086,11 @@ mod wave5_tests {
 
     #[test]
     fn alpha_water_and_portal_tiling_take_console_branches() {
-        for h in [0xa14c_1da4_be7b_9837, 0x5e7c_d6d3_557a_6c35, 0xac11_be2c_8599_804e] {
+        for h in [
+            0xa14c_1da4_be7b_9837,
+            0x5e7c_d6d3_557a_6c35,
+            0xac11_be2c_8599_804e,
+        ] {
             assert_eq!(rule_of(h), Some(Rule::ConsoleBranches), "{h:016x}");
         }
     }
@@ -2685,9 +3098,12 @@ mod wave5_tests {
     #[test]
     fn all_reflection_ray_prepasses_keep_the_wave_and_guard_idle_lds_reads() {
         for h in [
-            0xfd83_93c7_f4e0_e3da, 0x7168_dd78_1ca7_efb9,
-            0xd2b1_69b8_2f67_ec5b, 0xedb8_e662_37fc_38e6,
-            0x0494_59e0_c78e_0d50, 0x1127_6d0c_8bbe_180a,
+            0xfd83_93c7_f4e0_e3da,
+            0x7168_dd78_1ca7_efb9,
+            0xd2b1_69b8_2f67_ec5b,
+            0xedb8_e662_37fc_38e6,
+            0x0494_59e0_c78e_0d50,
+            0x1127_6d0c_8bbe_180a,
         ] {
             assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
             assert!(idle_lds_reads_of(h) && stripped_gone_of(h), "{h:016x}");
@@ -2713,7 +3129,11 @@ mod wave5_tests {
         for h in [0x2da4_beb3_8650_9b77, 0x2f03_a2df_1050_3cef] {
             assert!(lowering_of(h).batch, "{h:016x}");
         }
-        let siblings = [0x1f1f_bd86_759b_3da2, 0x0f93_82de_7390_1605, 0x926c_46ba_b3b8_6bd6];
+        let siblings = [
+            0x1f1f_bd86_759b_3da2,
+            0x0f93_82de_7390_1605,
+            0x926c_46ba_b3b8_6bd6,
+        ];
         for h in SORT_RAY_TILES.into_iter().chain(siblings) {
             assert!(!lowering_of(h).batch, "{h:016x}");
         }
@@ -2752,8 +3172,14 @@ mod tuned_host_tests {
     #[test]
     fn tables_apply_only_on_nvidia_wave32() {
         assert!(tuned_host_from(true, true));
-        assert!(!tuned_host_from(true, false), "NVIDIA lowered for Wave64 (lane pairs)");
-        assert!(!tuned_host_from(false, true), "Intel Arc / RDNA forced to Wave32");
+        assert!(
+            !tuned_host_from(true, false),
+            "NVIDIA lowered for Wave64 (lane pairs)"
+        );
+        assert!(
+            !tuned_host_from(false, true),
+            "Intel Arc / RDNA forced to Wave32"
+        );
         assert!(!tuned_host_from(false, false), "AMD RDNA Wave64");
     }
 
@@ -2763,11 +3189,22 @@ mod tuned_host_tests {
             return; // an explicit override wins on any host
         }
         let _restore = Restore(TEST_TUNED_HOST.replace(Some(true)));
-        let profiled = super::PROFILES.first().map(|e| e.0).expect("PROFILES is not empty");
-        assert_ne!(opt_profile_of(profiled), OptProfile::Auto, "{profiled:016x}");
+        let profiled = super::PROFILES
+            .first()
+            .map(|e| e.0)
+            .expect("PROFILES is not empty");
+        assert_ne!(
+            opt_profile_of(profiled),
+            OptProfile::Auto,
+            "{profiled:016x}"
+        );
 
         TEST_TUNED_HOST.set(Some(false));
-        assert_eq!(opt_profile_of(profiled), OptProfile::Auto, "{profiled:016x}");
+        assert_eq!(
+            opt_profile_of(profiled),
+            OptProfile::Auto,
+            "{profiled:016x}"
+        );
         for e in super::LMB_PROFILES {
             assert_eq!(opt_profile_of(e.0), OptProfile::Auto, "{:016x}", e.0);
         }
@@ -2794,13 +3231,16 @@ mod rr_raw_tests {
     #[test]
     fn rr_raw_is_scoped_and_only_cull_keys_the_mask() {
         assert_eq!(RrRaw::default().keep, 0x444);
-        assert_eq!(RR_RAW, [
-            0xfd8393c7f4e0e3da,
-            0x049459e0c78e0d50,
-            0x11276d0c8bbe180a,
-            0x03e3e26783a5799b,
-            0xf0c91b4d2578f5bf,
-        ]);
+        assert_eq!(
+            RR_RAW,
+            [
+                0xfd8393c7f4e0e3da,
+                0x049459e0c78e0d50,
+                0x11276d0c8bbe180a,
+                0x03e3e26783a5799b,
+                0xf0c91b4d2578f5bf,
+            ]
+        );
         for h in RR_RAW {
             assert!(rr_raw(h));
             assert_eq!(raw_digest(h), NO_RULES, "raw tag on stock {h:016x}");
@@ -2809,7 +3249,9 @@ mod rr_raw_tests {
             assert!(!keys.contains(&NO_RULES));
             assert_eq!(keyed(0xf444), keys[0]);
             assert_eq!(
-                keys.into_iter().collect::<std::collections::BTreeSet<_>>().len(),
+                keys.into_iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
                 if h == raw_sites::CULL { 5 } else { 1 }
             );
             assert_eq!(raw_digest(h), NO_RULES);
@@ -2847,7 +3289,11 @@ mod rr_raw_tests {
         {
             assert_eq!(raw_digest(h), NO_RULES);
             for keep in [0x444, 0x744, 0x440] {
-                assert_eq!(with_rr_raw(RrRaw { keep }, || raw_digest(h)), NO_RULES, "{h:016x}");
+                assert_eq!(
+                    with_rr_raw(RrRaw { keep }, || raw_digest(h)),
+                    NO_RULES,
+                    "{h:016x}"
+                );
             }
         }
     }

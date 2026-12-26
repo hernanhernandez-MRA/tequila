@@ -143,8 +143,7 @@ fn the_cache_has_sixteen_entries_a_column() {
         (
             TR1_WATER,
             &[
-                0x210, 0x2b4, 0x388, 0x688, 0x838, 0x8a0, 0x978, 0xa50, 0xad0, 0xb38, 0xc10,
-                0xce8,
+                0x210, 0x2b4, 0x388, 0x688, 0x838, 0x8a0, 0x978, 0xa50, 0xad0, 0xb38, 0xc10, 0xce8,
             ][..],
         ),
     ] {
@@ -358,9 +357,25 @@ fn text_at(at: usize, words: &[u32]) -> Vec<String> {
 
 #[test]
 fn the_stores_shift_by_s90() {
-    for (fnv, inv_x, inv_y, gather_at, v15_at, skip_at, store4_at, store4_lbl, v15_src, v8_reg, v23_reg) in [
-        (STD, "s58", "s59", 0x254, 0x13ac, 0x13bc, 0x14a4, "0x1488", "v7", "v8", "v23"),
-        (FULL, "s70", "s71", 0x260, 0x363c, 0x364c, 0x3734, "0x3718", "v10", "v11", "v19"),
+    for (
+        fnv,
+        inv_x,
+        inv_y,
+        gather_at,
+        v15_at,
+        skip_at,
+        store4_at,
+        store4_lbl,
+        v15_src,
+        v8_reg,
+        v23_reg,
+    ) in [
+        (
+            STD, "s58", "s59", 0x254, 0x13ac, 0x13bc, 0x14a4, "0x1488", "v7", "v8", "v23",
+        ),
+        (
+            FULL, "s70", "s71", 0x260, 0x363c, 0x364c, 0x3734, "0x3718", "v10", "v11", "v19",
+        ),
     ] {
         assert_eq!(text(filter_rule(fnv, 0xcc).words), ["s_sub_i32 s90, 2, s6"]);
         assert_eq!(
@@ -450,8 +465,18 @@ fn a_texel_is_stored_at_its_pixels() {
                     }
                 }
                 lane.run(&skip[0]); // s_cmp_eq_u32 s90, 0
-                assert_eq!(lane.scc, s6 == 2, "full-res must skip neighbour stores 1..3");
-                for (x, y) in [(0u32, 0u32), (1, 0), (257, 129), (1327, 551), (w - 1, h - 1)] {
+                assert_eq!(
+                    lane.scc,
+                    s6 == 2,
+                    "full-res must skip neighbour stores 1..3"
+                );
+                for (x, y) in [
+                    (0u32, 0u32),
+                    (1, 0),
+                    (257, 129),
+                    (1327, 551),
+                    (w - 1, h - 1),
+                ] {
                     lane.r.insert("v0".to_owned(), x);
                     lane.r.insert("v1".to_owned(), y);
                     for inst in &store4 {
@@ -567,7 +592,13 @@ impl Lane {
             "s_lshr_b32" => a.unwrap() >> b.unwrap(),
             "s_lshl_b32" => a.unwrap() << b.unwrap(),
             "s_and_b32" | "v_and_b32" => a.unwrap() & b.unwrap(),
-            "s_cselect_b32" => if self.scc { a.unwrap() } else { b.unwrap() },
+            "s_cselect_b32" => {
+                if self.scc {
+                    a.unwrap()
+                } else {
+                    b.unwrap()
+                }
+            }
             // dst = b << a, dst = b >> a
             "v_lshlrev_b32" => b.unwrap() << a.unwrap(),
             "v_lshrrev_b32" => b.unwrap() >> a.unwrap(),

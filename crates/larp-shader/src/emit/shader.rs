@@ -75,8 +75,17 @@ impl super::HostShader {
             // `constant_reads` names a view by its dword in the table: eight
             // a 32-byte entry (`lower::Lower::promoted_cbv_reg`).
             let dword = entry.checked_mul(8)?;
-            let &(_, _, end, computed) = self.constant_reads.iter().find(|r| (r.0, r.1) == (slot, dword))?;
-            (computed > 0 || end > ROOT_CBV_BYTES).then_some(UnboundedRootCbv { b_reg, slot, entry, end, computed })
+            let &(_, _, end, computed) = self
+                .constant_reads
+                .iter()
+                .find(|r| (r.0, r.1) == (slot, dword))?;
+            (computed > 0 || end > ROOT_CBV_BYTES).then_some(UnboundedRootCbv {
+                b_reg,
+                slot,
+                entry,
+                end,
+                computed,
+            })
         })
     }
 }
@@ -224,7 +233,8 @@ const LOOP_REPORT_MARK: u32 = 0x4c4f_4f50;
 /// The program and loop offset of a loop report entry, if it is whole
 /// ([`loop_report_entry`]).
 pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
-    (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK).then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
+    (d[3] == d[0] ^ d[1] ^ d[2] ^ LOOP_REPORT_MARK)
+        .then(|| (u64::from(d[0]) << 32 | u64::from(d[1]), d[2]))
 }
 
 /// Buckets of the mesh count report's buffer ([`mesh_report_slot`]): a
@@ -521,7 +531,11 @@ impl Shader {
     /// the card until the title's watchdog ended the run).
     pub fn host_threads(&self) -> Option<[u32; 3]> {
         let t = self.threads?;
-        Some(if self.flat_group() { [t.iter().product(), 1, 1] } else { t })
+        Some(if self.flat_group() {
+            [t.iter().product(), 1, 1]
+        } else {
+            t
+        })
     }
 
     pub fn new(pixel: bool) -> Self {
@@ -644,7 +658,14 @@ impl Shader {
             return index;
         }
         let last = self.m.i32(limit);
-        self.op(block, "binary.i32", Attr::ReadNone, self.t.i32, 40, &[index, last])
+        self.op(
+            block,
+            "binary.i32",
+            Attr::ReadNone,
+            self.t.i32,
+            40,
+            &[index, last],
+        )
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
@@ -676,17 +697,31 @@ impl Shader {
             // the first coordinate.
             139 | 140 | 68 | 69 | 79 | 78 => {
                 let at = if opcode == 78 { 2 } else { 1 };
-                let most = if matches!(opcode, 68 | 69) { 0x07ff_ffff } else { 0x7fff_ffc0 };
+                let most = if matches!(opcode, 68 | 69) {
+                    0x07ff_ffff
+                } else {
+                    0x7fff_ffc0
+                };
                 let i32t = self.t.i32;
                 if args.len() > at && self.m.type_of(args[at]) == i32t {
                     // The host metadata passes match and move the complete
                     // clamped load (t252..t255), and the vectorizer budgets
                     // its span in instructions. Leave these for late folding.
-                    let metadata = opcode == 139 && self.root_srvs.iter()
-                        .any(|&(slot, h)| slot >= SLOT_TABLES && h == args[0]);
+                    let metadata = opcode == 139
+                        && self
+                            .root_srvs
+                            .iter()
+                            .any(|&(slot, h)| slot >= SLOT_TABLES && h == args[0]);
                     let v = if metadata {
                         let last = self.m.i32(most);
-                        self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[args[at], last])
+                        self.op(
+                            block,
+                            "binary.i32",
+                            Attr::ReadNone,
+                            i32t,
+                            40,
+                            &[args[at], last],
+                        )
                     } else {
                         self.bounded_index(block, args[at], most)
                     };
@@ -860,7 +895,11 @@ impl Shader {
 
     /// The handle of promoted table sampler `s<reg>` in [`PROMOTED_TABLE_SRV_SPACE`].
     pub fn table_sampler_handle(&mut self, reg: u8, cmp: bool) -> V {
-        if let Some(&(_, _, h)) = self.table_samplers.iter().find(|r| r.0 == reg && r.1 == cmp) {
+        if let Some(&(_, _, h)) = self
+            .table_samplers
+            .iter()
+            .find(|r| r.0 == reg && r.1 == cmp)
+        {
             return h;
         }
         let r = self.m.i32(u32::from(reg));
@@ -1024,7 +1063,14 @@ impl Shader {
         {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
-            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
+            self.op(
+                block,
+                "waveReadLaneFirst.i32",
+                Attr::NoUnwind,
+                i32t,
+                118,
+                &[index],
+            )
         } else {
             index
         };
@@ -1060,7 +1106,11 @@ impl Shader {
             props.0
         };
         // (bit 14: globally coherent)
-        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
+        let props0 = if self.coherent_views && props0 & 0x1000 != 0 {
+            props0 | 0x4000
+        } else {
+            props0
+        };
         self.annotate(block, h, props0, props.1)
     }
 
@@ -1072,7 +1122,14 @@ impl Shader {
         let (entry, d) = loop_report_entry(hash, offset);
         let slot = self.m.i32(loop_report_slot());
         let (s, n) = (self.m.bool(false), self.m.bool(false));
-        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        let h = self.op(
+            block,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            self.t.handle,
+            218,
+            &[slot, s, n],
+        );
         // (a raw buffer, writable)
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
@@ -1081,7 +1138,14 @@ impl Shader {
         let [d0, d1, d2, d3] = d.map(|x| self.m.i32(x));
         let (all, align) = (self.m.i8(15), self.m.i32(4));
         let void = self.t.void;
-        self.op(block, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[h, at, undef, d0, d1, d2, d3, all, align]);
+        self.op(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[h, at, undef, d0, d1, d2, d3, all, align],
+        );
     }
 
     /// The mesh count report's buffer ([`mesh_report_slot`]) as a writable
@@ -1089,7 +1153,14 @@ impl Shader {
     pub fn mesh_report_handle(&mut self, block: usize) -> V {
         let slot = self.m.i32(mesh_report_slot());
         let (s, n) = (self.m.bool(false), self.m.bool(false));
-        let h = self.op(block, "createHandleFromHeap", Attr::ReadNone, self.t.handle, 218, &[slot, s, n]);
+        let h = self.op(
+            block,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            self.t.handle,
+            218,
+            &[slot, s, n],
+        );
         // (a raw buffer, writable)
         let h = self.annotate(block, h, 11 | 0x1000, 0);
         self.flags |= flags::RESOURCE_HEAP | flags::RAW_BUFFERS;
@@ -1106,7 +1177,12 @@ impl Shader {
         self.inputs[position].usage |= 0b11;
         let one = self.m.i32(1);
         let parity = |s: &mut Self, col: u8| {
-            let args = [s.m.i32(position as u32), s.m.i32(0), s.m.i8(col), s.m.undef(s.t.i32)];
+            let args = [
+                s.m.i32(position as u32),
+                s.m.i32(0),
+                s.m.i8(col),
+                s.m.undef(s.t.i32),
+            ];
             let f = s.op(block, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
             let i = s.m.cast(block, Cast::FpToUi, f, s.t.i32);
             s.m.bin(block, Bin::And, i, one)
@@ -1147,7 +1223,9 @@ impl Shader {
             for i in 0..self.inputs.len() {
                 let e = &self.inputs[i];
                 if e.usage == 0 && e.kind == 0 && e.row.is_some() {
-                    let mode = self.inputs.iter()
+                    let mode = self
+                        .inputs
+                        .iter()
                         .find(|other| other.row == e.row && other.usage != 0)
                         .or_else(|| self.inputs.iter().find(|other| other.row == e.row))
                         .map(|other| other.interp);
@@ -1224,7 +1302,8 @@ impl Shader {
                 )
                 && passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD) != 0
             {
-                self.m.optimise(passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD));
+                self.m
+                    .optimise(passes & (super::bitcode::opt::DEAD | super::bitcode::opt::FOLD));
             }
             if passes & super::bitcode::opt::DEAD != 0
                 && (self.threads.is_some() || self.mesh.is_some())
@@ -1245,7 +1324,9 @@ impl Shader {
                     self.m.drop_dead();
                 }
             }
-            if self.pixel && super::lower::host_nvidia() && super::host_uses_wave32()
+            if self.pixel
+                && super::lower::host_nvidia()
+                && super::host_uses_wave32()
                 && passes & super::bitcode::opt::REUSE != 0
                 && super::bitcode::d2::d2_opt()
                 && !super::lower::in_lane_pairs()
@@ -1253,7 +1334,8 @@ impl Shader {
                 self.m.share_texture_handles(view_heap_limit());
             }
             static METADATA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1")) {
+            if *METADATA.get_or_init(|| std::env::var("LARP_PASS_METADATA").is_ok_and(|v| v == "1"))
+            {
                 self.m.report_pass(self.lds_dwords * 4);
             }
             let used = self.m.usage();
@@ -1386,7 +1468,10 @@ impl Shader {
                     let id = list.len() as u32;
                     let rtas = super::sites::is_rtas_slot(slot);
                     let (u, shape, extra) = if rtas {
-                        let ty = self.m.named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                        let ty = self.m.named_struct(
+                            "struct.RaytracingAccelerationStructure",
+                            vec![self.t.i32],
+                        );
                         let p = self.m.ptr(ty);
                         let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
                         (self.m.undef(p), 16, Some(self.m.md_node(extra)))
@@ -1417,7 +1502,11 @@ impl Shader {
                     let (u, extra, psv_kind) = if shape == 11 {
                         (raw_u, None, 4u32)
                     } else {
-                        let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
+                        let elem = if comp_type == 5 {
+                            self.t.i32
+                        } else {
+                            self.t.f32
+                        };
                         let vec4 = self.m.vector(4, elem);
                         let cname = match (shape, comp_type) {
                             (1, 5) => "class.Texture1D<vector<uint, 4> >",
@@ -1478,7 +1567,11 @@ impl Shader {
                         let p = self.m.ptr(ty);
                         (self.m.undef(p), None, 7u32)
                     } else {
-                        let elem = if comp_type == 5 { self.t.i32 } else { self.t.f32 };
+                        let elem = if comp_type == 5 {
+                            self.t.i32
+                        } else {
+                            self.t.f32
+                        };
                         let vec4 = self.m.vector(4, elem);
                         let cname = match (shape, comp_type) {
                             (1, 5) => "class.RWTexture1D<vector<uint, 4> >",
@@ -1845,7 +1938,10 @@ impl Shader {
             && !used.discard
             && !used.uav_writes
             && !used.rovs
-            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+            && !self
+                .outputs
+                .iter()
+                .any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
     }
 
     /// Adds user-data dword `index`, the host's zero, to the row of every read of a promoted
@@ -1855,7 +1951,14 @@ impl Shader {
         let before = self.m.body_len(block);
         let h = self.user_data_handle();
         let row = self.m.i32(index / 4);
-        let r = self.op(block, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.t.cbuf_ret, 59, &[h, row]);
+        let r = self.op(
+            block,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.t.cbuf_ret,
+            59,
+            &[h, row],
+        );
         let zero = self.m.extract(block, r, index % 4);
         self.m.hide_promoted_rows(block, before, zero);
     }
@@ -1985,7 +2088,8 @@ mod tests {
         params.extend(args.iter().map(|&a| s.m.type_of(a)));
         let fty = s.m.func_ty(ret, params);
         s.m.ptr(fty);
-        let f = s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
+        let f =
+            s.m.function(&format!("dx.op.{name}"), fty, Some(attr), false);
         let mut all = vec![s.m.i32(opcode)];
         all.extend(args);
         s.m.call(block, f, all)
@@ -2009,23 +2113,61 @@ mod tests {
         for step in 0..16u32 {
             let off = s.m.i32(step * 4);
             let loaded = if use_fast {
-                s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
+                s.op(
+                    b,
+                    "rawBufferLoad.i32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    139,
+                    &[h_srv, off, undef, mask, four],
+                )
             } else {
-                slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h_srv, off, undef, mask, four])
+                slow_op(
+                    &mut s,
+                    b,
+                    "rawBufferLoad.i32",
+                    Attr::ReadOnly,
+                    res_ret,
+                    139,
+                    &[h_srv, off, undef, mask, four],
+                )
             };
             let v0 = s.m.extract(b, loaded, 0);
             let sum = if use_fast {
                 s.op(b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
             } else {
-                slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[v0, acc])
+                slow_op(
+                    &mut s,
+                    b,
+                    "binary.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    40,
+                    &[v0, acc],
+                )
             };
             acc = s.m.bin(b, Bin::Add, sum, one);
         }
         let store_off = s.m.i32(64);
         if use_fast {
-            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                voidt,
+                140,
+                &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four],
+            );
         } else {
-            slow_op(&mut s, b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four]);
+            slow_op(
+                &mut s,
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                voidt,
+                140,
+                &[h_uav, store_off, undef, acc, acc, acc, acc, mask, four],
+            );
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
@@ -2068,7 +2210,11 @@ mod tests {
 
     #[test]
     fn early_depth_recover_rejects_discard_uav_rov_depth_export_and_quad_mask() {
-        let check = |pixel: bool, quad_mask: bool, configure: fn(&mut Shader, usize), extra_kind: Option<u8>| -> bool {
+        let check = |pixel: bool,
+                     quad_mask: bool,
+                     configure: fn(&mut Shader, usize),
+                     extra_kind: Option<u8>|
+         -> bool {
             let mut s = Shader::new(pixel);
             s.quad_mask = quad_mask;
             let b = s.entry;
@@ -2139,7 +2285,14 @@ mod tests {
                 let mask = s.m.i8(1);
                 let four = s.m.i32(4);
                 let voidt = s.t.void;
-                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h, zero, undef, zero, zero, zero, zero, mask, four]);
+                s.op(
+                    b,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    voidt,
+                    140,
+                    &[h, zero, undef, zero, zero, zero, zero, mask, four],
+                );
             },
             None,
         ));
@@ -2150,7 +2303,10 @@ mod tests {
         assert!(!rov_s.can_recover_early_depth(&rov_used));
         // Depth / depth-GE / depth-LE / coverage / stencil-ref exports reject EARLY_DEPTH.
         for kind in [14u8, 17, 18, 19, 20] {
-            assert!(!check(true, false, |_, _| {}, Some(kind)), "kind {kind} must reject EARLY_DEPTH");
+            assert!(
+                !check(true, false, |_, _| {}, Some(kind)),
+                "kind {kind} must reject EARLY_DEPTH"
+            );
         }
     }
 }
@@ -2172,15 +2328,25 @@ mod unbounded_cbv_tests {
     }
 
     const fn s_lshl_b32(sdst: u8, src0: u8, shift_inline: u8) -> u32 {
-        0x8000_0000 | 0x1E << 23 | (sdst as u32) << 16 | ((128 + shift_inline) as u32) << 8 | src0 as u32
+        0x8000_0000
+            | 0x1E << 23
+            | (sdst as u32) << 16
+            | ((128 + shift_inline) as u32) << 8
+            | src0 as u32
     }
 
     const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
-        [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
     }
 
     const fn s_buffer_load_dword(dst: u8, srsrc: u8, soffset: u8, offset: u32) -> [u32; 2] {
-        [0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | (srsrc as u32 >> 1), (soffset as u32) << 25 | (offset & 0x1F_FFFF)]
+        [
+            0x3D << 26 | 0x08 << 18 | (dst as u32) << 6 | (srsrc as u32 >> 1),
+            (soffset as u32) << 25 | (offset & 0x1F_FFFF),
+        ]
     }
 
     const fn v_mov_b32(vdst: u8, src0: u16) -> u32 {
@@ -2188,7 +2354,10 @@ mod unbounded_cbv_tests {
     }
 
     const fn buffer_store_dword(vdata: u8, srsrc: u8) -> [u32; 2] {
-        [0x38 << 26 | 0x1C << 18, 0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8]
+        [
+            0x38 << 26 | 0x1C << 18,
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
     }
 
     /// A compute program that reads one dword of the constant view at entry 0
@@ -2237,12 +2406,24 @@ mod unbounded_cbv_tests {
                 param(RootType::Table, 1, 4, 1),
                 param(RootType::Table, 1, 6, 2),
             ],
-            used: vec![table(ResourceType::Uav, 4, 1), table(ResourceType::Cbv, 6, 2)],
-            io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+            used: vec![
+                table(ResourceType::Uav, 4, 1),
+                table(ResourceType::Cbv, 6, 2),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: [1, 1, 1],
+            }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
         super::super::translate_structured(&c, &native, &p).expect("translate")
     }
 
@@ -2260,7 +2441,11 @@ mod unbounded_cbv_tests {
             host.promoted_cbvs
         );
         assert_eq!(host.unbounded_promoted_cbv(), None);
-        let read = host.constant_reads.iter().find(|r| (r.0, r.1) == (2, 0)).expect("the view's reads");
+        let read = host
+            .constant_reads
+            .iter()
+            .find(|r| (r.0, r.1) == (2, 0))
+            .expect("the view's reads");
         assert!(read.3 > 0, "{read:?}");
     }
 
@@ -2271,7 +2456,14 @@ mod unbounded_cbv_tests {
         let host = constant_read(false, 16);
         assert_eq!(host.unbounded_promoted_cbv(), None);
         if !host.promoted_cbvs.is_empty() {
-            assert!(host.constant_reads.iter().any(|&(slot, dword, end, computed)| (slot, dword, computed) == (2, 0, 0) && end >= 20));
+            assert!(
+                host.constant_reads
+                    .iter()
+                    .any(
+                        |&(slot, dword, end, computed)| (slot, dword, computed) == (2, 0, 0)
+                            && end >= 20
+                    )
+            );
         }
         // Unpromoted, the same computed read goes through the table's bounded raw view.
         let lean = crate::emit::with_promote_cbvs_disabled(|| constant_read(true, 0));
@@ -2309,17 +2501,43 @@ mod unbounded_cbv_tests {
     #[test]
     fn only_promoted_views_read_past_any_bound_are_named() {
         // Entry 3 of table 2 is the view at dword 24.
-        let unbounded = UnboundedRootCbv { b_reg: 129, slot: 2, entry: 3, end: 64, computed: 2 };
-        assert_eq!(host(&[(128, 2, 0), (129, 2, 3)], &[(2, 0, 256, 0), (2, 24, 64, 2)]).unbounded_promoted_cbv(), Some(unbounded));
+        let unbounded = UnboundedRootCbv {
+            b_reg: 129,
+            slot: 2,
+            entry: 3,
+            end: 64,
+            computed: 2,
+        };
+        assert_eq!(
+            host(
+                &[(128, 2, 0), (129, 2, 3)],
+                &[(2, 0, 256, 0), (2, 24, 64, 2)]
+            )
+            .unbounded_promoted_cbv(),
+            Some(unbounded)
+        );
         // Fixed reads inside the root view's window: bounded by the binding.
-        assert_eq!(host(&[(128, 2, 3)], &[(2, 24, ROOT_CBV_BYTES, 0)]).unbounded_promoted_cbv(), None);
+        assert_eq!(
+            host(&[(128, 2, 3)], &[(2, 24, ROOT_CBV_BYTES, 0)]).unbounded_promoted_cbv(),
+            None
+        );
         // Past the window no CBV reaches.
-        assert!(host(&[(128, 2, 3)], &[(2, 24, ROOT_CBV_BYTES + 16, 0)]).unbounded_promoted_cbv().is_some());
+        assert!(
+            host(&[(128, 2, 3)], &[(2, 24, ROOT_CBV_BYTES + 16, 0)])
+                .unbounded_promoted_cbv()
+                .is_some()
+        );
         // A computed read of a view left in its table (bounded by its raw view), or
         // of the same entry of another table, names nothing.
-        assert_eq!(host(&[(128, 2, 3)], &[(2, 32, 16, 5), (1, 24, 16, 5)]).unbounded_promoted_cbv(), None);
+        assert_eq!(
+            host(&[(128, 2, 3)], &[(2, 32, 16, 5), (1, 24, 16, 5)]).unbounded_promoted_cbv(),
+            None
+        );
         // The entry, not the dword: entry 24 is dword 192.
-        assert_eq!(host(&[(128, 2, 24)], &[(2, 24, 16, 5)]).unbounded_promoted_cbv(), None);
+        assert_eq!(
+            host(&[(128, 2, 24)], &[(2, 24, 16, 5)]).unbounded_promoted_cbv(),
+            None
+        );
         assert_eq!(host(&[], &[(2, 24, 16, 5)]).unbounded_promoted_cbv(), None);
     }
 
@@ -2388,7 +2606,14 @@ mod unbounded_cbv_tests {
             let mask = s.m.i8(1);
             let align = s.m.i32(4);
             let off_v = s.m.i32(off);
-            let _ = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h, off_v, undef, mask, align]);
+            let _ = s.op(
+                b,
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, off_v, undef, mask, align],
+            );
             let s_idx = s.m.i32(sampler_idx);
             let _ = s.heap_handle(b, s_idx, true, false, (14, 0));
             s.m.terminate(b, crate::emit::bitcode::Term::Ret);
@@ -2404,7 +2629,14 @@ mod unbounded_cbv_tests {
             let align = s.m.i32(4);
             let dyn_ptr = s.m.global("dyn_off", s.t.i32, 3);
             let dyn_off = s.m.load(b, dyn_ptr);
-            let _ = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h, dyn_off, undef, mask, align]);
+            let _ = s.op(
+                b,
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                s.t.res_ret,
+                139,
+                &[h, dyn_off, undef, mask, align],
+            );
             let _ = s.heap_handle(b, dyn_off, true, false, (14, 0));
             s.m.terminate(b, crate::emit::bitcode::Term::Ret);
             s.m.write()
@@ -2412,6 +2644,10 @@ mod unbounded_cbv_tests {
 
         assert_eq!(count_binary_i32(&make_const_shader(16, 5)), 0);
         assert_eq!(count_binary_i32(&make_const_shader(0xFFFF_0000, 4096)), 0);
-        assert_eq!(count_binary_i32(&make_dyn_shader()), 2, "dynamic offset and sampler index keep UMin clamps");
+        assert_eq!(
+            count_binary_i32(&make_dyn_shader()),
+            2,
+            "dynamic offset and sampler index keep UMin clamps"
+        );
     }
 }

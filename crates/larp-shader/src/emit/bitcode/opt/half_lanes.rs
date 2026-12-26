@@ -1,4 +1,4 @@
-﻿//! `LARP_HALF_LANES` (on unless `0`, `off` or `false`): packed `f16x2` joins
+//! `LARP_HALF_LANES` (on unless `0`, `off` or `false`): packed `f16x2` joins
 //! split into one join per 16-bit lane.
 //!
 //! The lowering keeps a pair of console halves in one `i32` register: it
@@ -212,7 +212,13 @@ fn lane_of(m: &Module, v: V, lane: u8, is_join: &[Kind], depth: u8) -> Option<La
             match is_join[i as usize] {
                 Kind::Join => return Some(Lane::Join(i, lane)),
                 // Already one lane: zero-high by every path.
-                Kind::Lane => return Some(if lane == 0 { Lane::Word(v) } else { Lane::Bits(0) }),
+                Kind::Lane => {
+                    return Some(if lane == 0 {
+                        Lane::Word(v)
+                    } else {
+                        Lane::Bits(0)
+                    });
+                }
                 Kind::Other => {}
             }
             if lane == 1 && zero_high(m, v) {
@@ -319,21 +325,34 @@ fn sink_of(m: &Module, u: u32, is_join: &[Kind]) -> Option<Sink> {
                 (None, Some(j)) => (j, a),
                 _ => return None,
             };
-            let Some((32, k)) = m.int_k(k) else { return None };
+            let Some((32, k)) = m.int_k(k) else {
+                return None;
+            };
             match k {
                 0xFFFF => (j, 0, SinkKind::Low),
                 k if k < 0xFFFF => (j, 0, SinkKind::Mask),
                 _ => return None,
             }
         }
-        Op::Bin(Bin::LShr, a, s) if m.int_k(s) == Some((32, 16)) => (join_of(a)?, 1, SinkKind::High),
+        Op::Bin(Bin::LShr, a, s) if m.int_k(s) == Some((32, 16)) => {
+            (join_of(a)?, 1, SinkKind::High)
+        }
         Op::Cast(Cast::Trunc, a) if m.int_bits(inst.ty).is_some_and(|b| b <= 16) => {
             (join_of(a)?, 0, SinkKind::Trunc)
         }
-        Op::Call(..) => (join_of(unary_call_arg(m, u, WIDEN, WIDEN_OPCODE)?)?, 0, SinkKind::Widen),
+        Op::Call(..) => (
+            join_of(unary_call_arg(m, u, WIDEN, WIDEN_OPCODE)?)?,
+            0,
+            SinkKind::Widen,
+        ),
         _ => return None,
     };
-    Some(Sink { user: u, join, lane, kind })
+    Some(Sink {
+        user: u,
+        join,
+        lane,
+        kind,
+    })
 }
 
 /// The lane `s` extracts reaches `legacyF16ToF32` (as is, or masked to its low half).
@@ -364,7 +383,10 @@ fn is_lane_plumbing(m: &Module, i: u32) -> bool {
     m.int_bits(inst.ty) == Some(32)
         && matches!(
             inst.op,
-            Op::Bin(Bin::And | Bin::Or | Bin::Xor | Bin::Add | Bin::Shl | Bin::LShr, ..)
+            Op::Bin(
+                Bin::And | Bin::Or | Bin::Xor | Bin::Add | Bin::Shl | Bin::LShr,
+                ..
+            )
         )
 }
 
@@ -491,7 +513,12 @@ impl Module {
                 }
                 let blocked = inputs.is_empty() || inputs.iter().any(Option::is_none);
                 slot[join as usize][usize::from(lane)] = Some(pairs.len());
-                pairs.push(LanePair { join, lane, inputs, blocked });
+                pairs.push(LanePair {
+                    join,
+                    lane,
+                    inputs,
+                    blocked,
+                });
             }
             // A join taken apart needs every lane its extracts read.
             stack = sinks
@@ -504,7 +531,11 @@ impl Module {
                 .collect();
         }
 
-        let uses = Uses { users: &users, term_use: &term_use, sink_join: &sink_join };
+        let uses = Uses {
+            users: &users,
+            term_use: &term_use,
+            sink_join: &sink_join,
+        };
         let mut folded = vec![false; n];
         loop {
             let mut changed = false;
@@ -513,7 +544,9 @@ impl Module {
                     continue;
                 }
                 let needs_blocked = pairs[p].inputs.iter().flatten().any(|l| match *l {
-                    Lane::Join(q, ql) => slot[q as usize][usize::from(ql)].is_none_or(|d| pairs[d].blocked),
+                    Lane::Join(q, ql) => {
+                        slot[q as usize][usize::from(ql)].is_none_or(|d| pairs[d].blocked)
+                    }
                     _ => false,
                 });
                 let sibling_blocked = slot[pairs[p].join as usize]
@@ -526,7 +559,8 @@ impl Module {
                 }
             }
             for (j, f) in folded.iter_mut().enumerate() {
-                *f = slot[j].iter().any(Option::is_some) && slot[j].iter().flatten().all(|&p| !pairs[p].blocked);
+                *f = slot[j].iter().any(Option::is_some)
+                    && slot[j].iter().flatten().all(|&p| !pairs[p].blocked);
             }
             for j in 0..n {
                 if folded[j] && !join_dies(self, j as u32, &uses, &folded) {
@@ -547,31 +581,48 @@ impl Module {
         // One zero-high `i32` join per lane, beside the packed one.
         let mut twin = vec![[None::<u32>; 2]; n];
         for p in pairs.iter().filter(|p| folded[p.join as usize]) {
-            let Some(b) = home[p.join as usize] else { continue };
+            let Some(b) = home[p.join as usize] else {
+                continue;
+            };
             let id = self.insts.len() as u32;
             let (op, list) = match self.insts[p.join as usize].op {
                 Op::Phi(_) => (Op::Phi(Vec::new()), &mut self.blocks[b].phis),
-                Op::Select(c, ..) => (Op::Select(c, V::Inst(id), V::Inst(id)), &mut self.blocks[b].body),
+                Op::Select(c, ..) => (
+                    Op::Select(c, V::Inst(id), V::Inst(id)),
+                    &mut self.blocks[b].body,
+                ),
                 _ => continue,
             };
-            let Some(at) = list.iter().position(|&x| x == p.join) else { continue };
+            let Some(at) = list.iter().position(|&x| x == p.join) else {
+                continue;
+            };
             list.insert(at + 1, id);
             self.insts.push(Inst { ty: i32t, op });
             twin[p.join as usize][usize::from(p.lane)] = Some(id);
         }
         for p in pairs.iter().filter(|p| folded[p.join as usize]) {
-            let Some(id) = twin[p.join as usize][usize::from(p.lane)] else { continue };
+            let Some(id) = twin[p.join as usize][usize::from(p.lane)] else {
+                continue;
+            };
             let lanes: Vec<V> = p
                 .inputs
                 .iter()
                 .map(|l| match l.expect("a folded lane is known") {
                     Lane::Word(w) => w,
                     Lane::Bits(bits) => self.i32(u32::from(bits)),
-                    Lane::Join(q, ql) => V::Inst(twin[q as usize][usize::from(ql)].expect("a folded twin")),
+                    Lane::Join(q, ql) => {
+                        V::Inst(twin[q as usize][usize::from(ql)].expect("a folded twin"))
+                    }
                 })
                 .collect();
             let op = match &self.insts[p.join as usize].op {
-                Op::Phi(incoming) => Op::Phi(incoming.iter().zip(&lanes).map(|(&(_, b), &v)| (v, b)).collect()),
+                Op::Phi(incoming) => Op::Phi(
+                    incoming
+                        .iter()
+                        .zip(&lanes)
+                        .map(|(&(_, b), &v)| (v, b))
+                        .collect(),
+                ),
                 &Op::Select(c, ..) => Op::Select(c, lanes[0], lanes[1]),
                 _ => unreachable!("a join is a phi or a select"),
             };
@@ -582,7 +633,9 @@ impl Module {
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut dead_roots: Vec<u32> = Vec::new();
         for s in sinks.iter().filter(|s| folded[s.join as usize]) {
-            let Some(lane) = twin[s.join as usize][usize::from(s.lane)] else { continue };
+            let Some(lane) = twin[s.join as usize][usize::from(s.lane)] else {
+                continue;
+            };
             let lane = V::Inst(lane);
             let join = V::Inst(s.join);
             match s.kind {
@@ -591,7 +644,9 @@ impl Module {
                     dead_roots.push(s.user);
                 }
                 SinkKind::Mask | SinkKind::Trunc | SinkKind::Widen => {
-                    map_operands(&mut self.insts[s.user as usize].op, |v| if v == join { lane } else { v });
+                    map_operands(&mut self.insts[s.user as usize].op, |v| {
+                        if v == join { lane } else { v }
+                    });
                 }
             }
         }
@@ -602,7 +657,11 @@ impl Module {
         for b in 0..self.blocks.len() {
             for k in 0..self.blocks[b].phis.len() + self.blocks[b].body.len() {
                 let blk = &self.blocks[b];
-                let i = if k < blk.phis.len() { blk.phis[k] } else { blk.body[k - blk.phis.len()] };
+                let i = if k < blk.phis.len() {
+                    blk.phis[k]
+                } else {
+                    blk.body[k - blk.phis.len()]
+                };
                 map_operands(&mut self.insts[i as usize].op, resolve);
             }
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
@@ -623,7 +682,12 @@ impl Module {
 /// sweep, so a dead loop-carried join and its packing go together).
 fn drop_unused_packing(m: &mut Module, roots: &[u32]) {
     let n = m.insts.len();
-    let pure = |op: &Op| matches!(op, Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Phi(_));
+    let pure = |op: &Op| {
+        matches!(
+            op,
+            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Phi(_)
+        )
+    };
     let mut placed = vec![false; n];
     for blk in &m.blocks {
         for &i in blk.phis.iter().chain(&blk.body) {
@@ -804,7 +868,9 @@ mod tests {
                 .phis
                 .iter()
                 .map(|&p| {
-                    let Op::Phi(inc) = &m.insts[p as usize].op else { unreachable!() };
+                    let Op::Phi(inc) = &m.insts[p as usize].op else {
+                        unreachable!()
+                    };
                     let &(v, _) = inc.iter().find(|x| x.1 == from).expect("an incoming edge");
                     (p, get(&val, v))
                 })
@@ -845,11 +911,18 @@ mod tests {
                         })
                     }
                     &Op::Select(c, t, f) => {
-                        if get(&val, c) != 0 { get(&val, t) } else { get(&val, f) }
+                        if get(&val, c) != 0 {
+                            get(&val, t)
+                        } else {
+                            get(&val, f)
+                        }
                     }
                     Op::Load(_) => {
                         loads += 1;
-                        u64::from(seed.wrapping_mul(0x9E37_79B9).wrapping_add(loads.wrapping_mul(0x85EB_CA6B)))
+                        u64::from(
+                            seed.wrapping_mul(0x9E37_79B9)
+                                .wrapping_add(loads.wrapping_mul(0x85EB_CA6B)),
+                        )
                     }
                     &Op::Store(_, x) => {
                         out.push(get(&val, x) as u32);
@@ -860,7 +933,9 @@ mod tests {
                         match m.funcs[*f as usize].name.as_str() {
                             NARROW => u64::from(x.wrapping_mul(0x2545_F491) >> 16),
                             // The widening reads the low half only.
-                            WIDEN => u64::from((x & 0xFFFF).wrapping_mul(0x0001_0003) ^ 0x8000_0000),
+                            WIDEN => {
+                                u64::from((x & 0xFFFF).wrapping_mul(0x0001_0003) ^ 0x8000_0000)
+                            }
                             name => panic!("{name}"),
                         }
                     }
@@ -870,7 +945,9 @@ mod tests {
             }
             match m.blocks[b].term {
                 Some(Term::Br(t)) => (from, b) = (b, t),
-                Some(Term::CondBr(c, t, f)) => (from, b) = (b, if get(&val, c) != 0 { t } else { f }),
+                Some(Term::CondBr(c, t, f)) => {
+                    (from, b) = (b, if get(&val, c) != 0 { t } else { f })
+                }
                 _ => return out,
             }
         }
@@ -895,7 +972,9 @@ mod tests {
                 });
             }
             for &p in &blk.phis {
-                let Op::Phi(inc) = &m.insts[p as usize].op else { panic!("%{p} in phis is no phi") };
+                let Op::Phi(inc) = &m.insts[p as usize].op else {
+                    panic!("%{p} in phis is no phi")
+                };
                 let mut froms: Vec<usize> = inc.iter().map(|x| x.1).collect();
                 froms.sort_unstable();
                 let mut preds: Vec<usize> = (0..m.blocks.len())
@@ -926,7 +1005,10 @@ mod tests {
         // The packing in both arms is gone; each widening reads a lane phi.
         for arm in [1, 2] {
             assert!(
-                !m.blocks[arm].body.iter().any(|&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or | Bin::Shl, ..))),
+                !m.blocks[arm]
+                    .body
+                    .iter()
+                    .any(|&i| matches!(m.insts[i as usize].op, Op::Bin(Bin::Or | Bin::Shl, ..))),
                 "packing left in block {arm}"
             );
         }
@@ -951,11 +1033,22 @@ mod tests {
     fn leaves_joins_that_are_not_f16x2_or_do_not_die() {
         for (extra, float_use) in [(false, true), (true, false)] {
             let (mut m, _) = diamond(extra, float_use);
-            let before: Vec<(Vec<u32>, Vec<u32>)> = m.blocks.iter().map(|b| (b.phis.clone(), b.body.clone())).collect();
+            let before: Vec<(Vec<u32>, Vec<u32>)> = m
+                .blocks
+                .iter()
+                .map(|b| (b.phis.clone(), b.body.clone()))
+                .collect();
             let insts = m.insts.len();
-            assert!(!m.split_f16x2_joins(), "extra {extra} float_use {float_use}");
+            assert!(
+                !m.split_f16x2_joins(),
+                "extra {extra} float_use {float_use}"
+            );
             assert_eq!(m.insts.len(), insts);
-            let after: Vec<(Vec<u32>, Vec<u32>)> = m.blocks.iter().map(|b| (b.phis.clone(), b.body.clone())).collect();
+            let after: Vec<(Vec<u32>, Vec<u32>)> = m
+                .blocks
+                .iter()
+                .map(|b| (b.phis.clone(), b.body.clone()))
+                .collect();
             assert_eq!(before, after);
         }
     }
@@ -987,7 +1080,13 @@ mod tests {
         let insts = m.insts.len();
         assert!(!m.split_f16x2_joins());
         assert_eq!(m.insts.len(), insts);
-        assert_eq!(m.blocks[join].phis, [match p { V::Inst(p) => p, _ => unreachable!() }]);
+        assert_eq!(
+            m.blocks[join].phis,
+            [match p {
+                V::Inst(p) => p,
+                _ => unreachable!(),
+            }]
+        );
     }
 
     #[test]
@@ -1037,7 +1136,11 @@ mod tests {
         assert_well_formed(&m);
         // The counter phi plus two lane phis; no packed select is left.
         assert_eq!(phis_in(&m, head), 3);
-        let selects = m.blocks[2].body.iter().filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..))).count();
+        let selects = m.blocks[2]
+            .body
+            .iter()
+            .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+            .count();
         assert_eq!(selects, 2);
         for seed in 0..64 {
             assert_eq!(run(&original, seed), run(&m, seed), "seed {seed}");
@@ -1061,17 +1164,32 @@ mod tests {
         let x = m.load(b, mem);
         let is_join = vec![Kind::Other; 64];
         let k = m.i32(0xABCD_1234);
-        assert_eq!(lane_of(&m, k, 0, &is_join, LANE_DEPTH), Some(Lane::Bits(0x1234)));
-        assert_eq!(lane_of(&m, k, 1, &is_join, LANE_DEPTH), Some(Lane::Bits(0xABCD)));
+        assert_eq!(
+            lane_of(&m, k, 0, &is_join, LANE_DEPTH),
+            Some(Lane::Bits(0x1234))
+        );
+        assert_eq!(
+            lane_of(&m, k, 1, &is_join, LANE_DEPTH),
+            Some(Lane::Bits(0xABCD))
+        );
         let undef = m.undef(i32t);
-        assert_eq!(lane_of(&m, undef, 1, &is_join, LANE_DEPTH), Some(Lane::Bits(0)));
+        assert_eq!(
+            lane_of(&m, undef, 1, &is_join, LANE_DEPTH),
+            Some(Lane::Bits(0))
+        );
         // A loaded word: neither lane is known.
         assert_eq!(lane_of(&m, x, 0, &is_join, LANE_DEPTH), None);
         assert_eq!(lane_of(&m, x, 1, &is_join, LANE_DEPTH), None);
         let mask = m.i32(0xFFFF);
         let low = m.bin(b, Bin::And, x, mask);
-        assert_eq!(lane_of(&m, low, 0, &is_join, LANE_DEPTH), Some(Lane::Word(low)));
-        assert_eq!(lane_of(&m, low, 1, &is_join, LANE_DEPTH), Some(Lane::Bits(0)));
+        assert_eq!(
+            lane_of(&m, low, 0, &is_join, LANE_DEPTH),
+            Some(Lane::Word(low))
+        );
+        assert_eq!(
+            lane_of(&m, low, 1, &is_join, LANE_DEPTH),
+            Some(Lane::Bits(0))
+        );
         // An add that can carry into lane 1 is not split.
         let sum = m.bin(b, Bin::Add, low, low);
         assert_eq!(lane_of(&m, sum, 1, &is_join, LANE_DEPTH), None);

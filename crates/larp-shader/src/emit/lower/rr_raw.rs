@@ -505,27 +505,25 @@ mod tests {
             ),
         ];
         crate::with_translation_setting(&TEST_HOST_WAVE32, Some(true), || {
-            {
-                for (h, offsets) in sites {
-                    let bytes = std::fs::read(dir.join(format!("{h:016x}.dxbc"))).unwrap();
-                    let stock = translate(&bytes).unwrap();
-                    let restored = |list| {
-                        crate::with_translation_setting(&RESTORE, list, || {
-                            translate_rr_raw(&bytes, RrRaw { keep: 0x744 })
-                        })
-                    };
-                    let same = |s: &crate::emit::HostShader| s.dxil == stock.dxil;
-                    assert!(
-                        same(&restored(offsets).unwrap()),
-                        "unrelated edit in {h:016x}"
-                    );
-                    assert!(!same(&restored(&[]).unwrap()), "no change in {h:016x}");
-                    if h == MATERIAL {
-                        let shifted: &'static [usize] = &[
-                            0x3350, 0x3408, 0x34b8, 0x3730, 0x37dc, 0x3a68, 0x3b14, 0x3bc4,
-                        ];
-                        assert!(restored(shifted).is_err(), "missed material compare");
-                    }
+            for (h, offsets) in sites {
+                let bytes = std::fs::read(dir.join(format!("{h:016x}.dxbc"))).unwrap();
+                let stock = translate(&bytes).unwrap();
+                let restored = |list| {
+                    crate::with_translation_setting(&RESTORE, list, || {
+                        translate_rr_raw(&bytes, RrRaw { keep: 0x744 })
+                    })
+                };
+                let same = |s: &crate::emit::HostShader| s.dxil == stock.dxil;
+                assert!(
+                    same(&restored(offsets).unwrap()),
+                    "unrelated edit in {h:016x}"
+                );
+                assert!(!same(&restored(&[]).unwrap()), "no change in {h:016x}");
+                if h == MATERIAL {
+                    let shifted: &'static [usize] = &[
+                        0x3350, 0x3408, 0x34b8, 0x3730, 0x37dc, 0x3a68, 0x3b14, 0x3bc4,
+                    ];
+                    assert!(restored(shifted).is_err(), "missed material compare");
                 }
             }
         });

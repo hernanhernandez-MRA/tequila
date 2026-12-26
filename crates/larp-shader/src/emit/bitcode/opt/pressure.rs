@@ -40,7 +40,11 @@ pub(super) fn cliff_cap(regs: u8, ctx: &OptContext) -> Option<usize> {
     // Pixel scheduling has no CTA limit and retains its 32-register headroom.
     let resident = |n: u8| {
         let groups = partition_warps(usize::from(n)) / warps as usize;
-        if ctx.is_compute { groups.min(24) } else { groups }
+        if ctx.is_compute {
+            groups.min(24)
+        } else {
+            groups
+        }
     };
     if (ctx.is_compute || target != 32) && resident(target) <= resident(regs) {
         return None;
@@ -277,7 +281,8 @@ impl Pressure {
                         *o |= i;
                     }
                 }
-                for ((i, &o), &other) in live_in[row(b)].iter_mut().zip(&*out).zip(&others[row(b)]) {
+                for ((i, &o), &other) in live_in[row(b)].iter_mut().zip(&*out).zip(&others[row(b)])
+                {
                     let now = *i | (o & other);
                     changed |= now != *i;
                     *i = now;
@@ -394,7 +399,11 @@ impl Pressure {
         }
         let peak = *peaks.iter().max().unwrap();
         let members = |b: usize| set_bits(&live_in[row(b)]).map(|at| crossing[at]).collect();
-        let live_in = if places { (0..n).map(members).collect() } else { Vec::new() };
+        let live_in = if places {
+            (0..n).map(members).collect()
+        } else {
+            Vec::new()
+        };
         Some(Self {
             tree,
             defs,
@@ -598,13 +607,26 @@ fn ada_only_budgets_cliffs_that_fit_more_groups() {
 
 #[test]
 fn ada_partitions_and_complete_compute_groups_gate_sink_trials() {
-    for (regs, warps) in [(40, 48), (48, 40), (56, 36), (64, 32), (72, 28), (80, 24), (96, 20)] {
+    for (regs, warps) in [
+        (40, 48),
+        (48, 40),
+        (56, 36),
+        (64, 32),
+        (72, 28),
+        (80, 24),
+        (96, 20),
+    ] {
         assert_eq!(partition_warps(regs), warps);
         assert!(!keeps_occupancy(regs * HALF_REG, regs * HALF_REG + 1));
     }
     // 88 and 96 both fit five warps per scheduler.
     assert!(keeps_occupancy(88 * HALF_REG, 96 * HALF_REG));
-    let mut ctx = OptContext { host_wave: 32, is_compute: true, threads: Some([32, 1, 1]), ..Default::default() };
+    let mut ctx = OptContext {
+        host_wave: 32,
+        is_compute: true,
+        threads: Some([32, 1, 1]),
+        ..Default::default()
+    };
     for regs in [33, 41, 49, 57, 65, 73] {
         assert_eq!(cliff_cap(regs, &ctx), None);
     }
@@ -731,7 +753,9 @@ fn liveness_is_what_a_walk_back_from_each_read_finds() {
                 read(v, b, block.body.len());
             }
             for &i in &block.phis {
-                let Op::Phi(incoming) = &m.insts[i as usize].op else { unreachable!() };
+                let Op::Phi(incoming) = &m.insts[i as usize].op else {
+                    unreachable!()
+                };
                 for &(v, from) in incoming.iter().filter(|(_, from)| reached(*from)) {
                     read(v, from, m.blocks[from].body.len());
                 }
@@ -756,10 +780,21 @@ fn liveness_is_what_a_walk_back_from_each_read_finds() {
             let body = &m.blocks[b].body;
             for point in 0..=body.len() {
                 let mut live = live_out[b].clone();
-                live.extend(reads.iter().filter(|r| r.1 == b && r.2 >= point).map(|r| r.0));
+                live.extend(
+                    reads
+                        .iter()
+                        .filter(|r| r.1 == b && r.2 >= point)
+                        .map(|r| r.0),
+                );
                 live.retain(|i| !body[point..].contains(i));
-                let sum: usize = live.iter().map(|&i| weight(&m, m.insts[i as usize].ty)).sum();
-                assert_eq!(p.points[b][point], sum, "seed {seed}, block {b}, point {point}");
+                let sum: usize = live
+                    .iter()
+                    .map(|&i| weight(&m, m.insts[i as usize].ty))
+                    .sum();
+                assert_eq!(
+                    p.points[b][point], sum,
+                    "seed {seed}, block {b}, point {point}"
+                );
                 (most, values) = (most.max(sum), values.max(live.len()));
             }
         }

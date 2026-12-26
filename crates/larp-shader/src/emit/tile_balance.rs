@@ -1,4 +1,4 @@
-﻿//! `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`) with its tile loop
+//! `CS_ShadowTileBalanceRTCost` (`7b2c3c1db2298f44`) with its tile loop
 //! bounded as the console's array bounds it (`LARP_TILE_BALANCE_CLAMP`, on
 //! unless `0`, `off` or `false`).
 //!
@@ -88,9 +88,8 @@ fn code_matches(native: &NativeProgram) -> bool {
 /// `true` if the code was rewritten.
 #[allow(dead_code)] // wired by the coordinator into `emit::native_program`
 pub(crate) fn apply(container: &[u8], native: &mut NativeProgram) -> bool {
-    let found = clamp_on()
-        && code_matches(native)
-        && blake3::hash(container).to_hex()[..16] == *PROGRAM;
+    let found =
+        clamp_on() && code_matches(native) && blake3::hash(container).to_hex()[..16] == *PROGRAM;
     if found {
         clamp(&mut native.code);
     }
@@ -115,14 +114,26 @@ mod tests {
 
     fn names_at(code: &[u8]) -> (Option<&'static str>, Option<&'static str>) {
         let insts = gfx10::decode(code).unwrap();
-        let at = |offset| insts.iter().find(|i| i.offset == offset).and_then(gfx10::Instruction::name);
+        let at = |offset| {
+            insts
+                .iter()
+                .find(|i| i.offset == offset)
+                .and_then(gfx10::Instruction::name)
+        };
         (at(ENTRY_TEST), at(SPARE))
     }
 
     /// `s_nop` filler ending in `s_endpgm`, with the two words in place.
     fn program() -> NativeProgram {
         let mut code: Vec<u8> = (0..CODE_BYTES / 4)
-            .flat_map(|i| if i == CODE_BYTES / 4 - 1 { 0xbf81_0000u32 } else { 0xbf80_0000 }.to_le_bytes())
+            .flat_map(|i| {
+                if i == CODE_BYTES / 4 - 1 {
+                    0xbf81_0000u32
+                } else {
+                    0xbf80_0000
+                }
+                .to_le_bytes()
+            })
             .collect();
         code[ENTRY_TEST..ENTRY_TEST + 4].copy_from_slice(&ENTRY_TEST_WORD.to_le_bytes());
         code[SPARE..SPARE + 4].copy_from_slice(&SPARE_WORD.to_le_bytes());
@@ -132,7 +143,10 @@ mod tests {
             vgprs: 80,
             layout: Vec::new(),
             used: Vec::new(),
-            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [8, 6, 1] }),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [8, 6, 1],
+            }),
             code,
         }
     }
@@ -142,11 +156,20 @@ mod tests {
         let mut native = program();
         let code = native.code.clone();
         assert!(code_matches(&native));
-        assert!(!with_clamp(true, || apply(b"another container", &mut native)));
+        assert!(!with_clamp(true, || apply(
+            b"another container",
+            &mut native
+        )));
         assert_eq!(native.code, code);
         clamp(&mut native.code);
-        assert_eq!(names_at(&native.code), (Some("v_min_u32"), Some("v_cmp_gt_u32")));
-        assert_eq!(native.code[SPARE..SPARE + 4], code[ENTRY_TEST..ENTRY_TEST + 4]);
+        assert_eq!(
+            names_at(&native.code),
+            (Some("v_min_u32"), Some("v_cmp_gt_u32"))
+        );
+        assert_eq!(
+            native.code[SPARE..SPARE + 4],
+            code[ENTRY_TEST..ENTRY_TEST + 4]
+        );
         // Nothing else moved: same size, every other byte identical.
         assert_eq!(native.code.len(), code.len());
         for (at, (a, b)) in native.code.iter().zip(&code).enumerate() {
@@ -164,8 +187,12 @@ mod tests {
         let old = gfx10::decode(&before).unwrap();
         let new = gfx10::decode(&after).unwrap();
         assert_eq!(
-            old.iter().map(|i| (i.offset, i.words.len())).collect::<Vec<_>>(),
-            new.iter().map(|i| (i.offset, i.words.len())).collect::<Vec<_>>()
+            old.iter()
+                .map(|i| (i.offset, i.words.len()))
+                .collect::<Vec<_>>(),
+            new.iter()
+                .map(|i| (i.offset, i.words.len()))
+                .collect::<Vec<_>>()
         );
         let min = new.iter().find(|i| i.offset == ENTRY_TEST).unwrap();
         assert_eq!(min.words, [CLAMP_WORD]);
@@ -202,7 +229,10 @@ mod tests {
     fn switch_off_leaves_the_program() {
         let mut native = program();
         let code = native.code.clone();
-        assert!(!with_clamp(false, || apply(b"another container", &mut native)));
+        assert!(!with_clamp(false, || apply(
+            b"another container",
+            &mut native
+        )));
         assert_eq!(native.code, code);
     }
 }

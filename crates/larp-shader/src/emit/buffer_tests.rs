@@ -386,7 +386,7 @@ fn single_returning_lds_counter_atomic_keeps_two_host_waves() {
 /// wave reductions behind it. Adapted from larp-more-better v0.6.3's `lane_loop_exit_tests`
 /// (GPL-3.0-or-later).
 mod lane_loop_exit_tests {
-    use super::super::{lower, HostShader};
+    use super::super::{HostShader, lower};
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -424,8 +424,22 @@ mod lane_loop_exit_tests {
             wave64: false,
             vgprs: 8,
             layout: vec![
-                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
-                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
             ],
             used: vec![UsedResource {
                 kind: ResourceType::Uav,
@@ -437,7 +451,10 @@ mod lane_loop_exit_tests {
                 user_data: 4,
                 slot: 1,
             }],
-            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 7 | 1 << 15, threads: [32, 1, 1] }),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1 | 1 << 7 | 1 << 15,
+                threads: [32, 1, 1],
+            }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         }
     }
@@ -464,7 +481,10 @@ mod lane_loop_exit_tests {
     }
 
     fn block_with(p: &ir::Program, name: &str) -> usize {
-        p.blocks.iter().position(|b| b.insts.iter().any(|i| i.name() == name)).unwrap_or_else(|| panic!("no {name}"))
+        p.blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i.name() == name))
+            .unwrap_or_else(|| panic!("no {name}"))
     }
 
     fn rpo(p: &ir::Program) -> Vec<usize> {
@@ -480,8 +500,11 @@ mod lane_loop_exit_tests {
         let native = program(&jump_latched_loop());
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
         let st = structure::structure(&p).expect("structure");
-        let (test, latch, out) =
-            (block_with(&p, "s_cbranch_execz"), block_with(&p, "v_add_nc_u32"), block_with(&p, "buffer_store_dword"));
+        let (test, latch, out) = (
+            block_with(&p, "s_cbranch_execz"),
+            block_with(&p, "v_add_nc_u32"),
+            block_with(&p, "buffer_store_dword"),
+        );
         let rpo = rpo(&p);
         let header = (0..p.blocks.len())
             .find(|&h| p.blocks[h].preds.contains(&latch) && rpo[h] <= rpo[latch])
@@ -505,14 +528,27 @@ mod lane_loop_exit_tests {
         let native = program(&jump_latched_loop());
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
         let st = structure::structure(&p).expect("structure");
-        let (test, latch, out) =
-            (block_with(&p, "s_cbranch_execz"), block_with(&p, "v_add_nc_u32"), block_with(&p, "buffer_store_dword"));
-        let rpo: Vec<usize> = rpo(&p).into_iter().map(|n| if n == usize::MAX { n } else { 2 * n + 2 }).collect();
+        let (test, latch, out) = (
+            block_with(&p, "s_cbranch_execz"),
+            block_with(&p, "v_add_nc_u32"),
+            block_with(&p, "buffer_store_dword"),
+        );
+        let rpo: Vec<usize> = rpo(&p)
+            .into_iter()
+            .map(|n| if n == usize::MAX { n } else { 2 * n + 2 })
+            .collect();
         let header = (0..p.blocks.len())
             .find(|&h| p.blocks[h].preds.contains(&latch) && rpo[h] <= rpo[latch])
             .expect("header");
         assert!(matches!(st.exits[latch], structure::LaneExit::Jump(t) if t == header));
-        LaneLoop { st, rpo, header, test, latch, out }
+        LaneLoop {
+            st,
+            rpo,
+            header,
+            test,
+            latch,
+            out,
+        }
     }
 
     fn add_block(l: &mut LaneLoop, exit: structure::LaneExit, rpo: usize) -> usize {
@@ -524,7 +560,9 @@ mod lane_loop_exit_tests {
     fn retarget(exit: &mut structure::LaneExit, from: usize, to: usize) {
         match exit {
             structure::LaneExit::Jump(t) if *t == from => *t = to,
-            structure::LaneExit::Branch { taken, not_taken, .. } => {
+            structure::LaneExit::Branch {
+                taken, not_taken, ..
+            } => {
                 for t in [taken, not_taken] {
                     if *t == from {
                         *t = to;
@@ -537,10 +575,19 @@ mod lane_loop_exit_tests {
 
     fn loop_with_a_body_block(second_exit: bool) -> (LaneLoop, usize) {
         let mut l = lane_loop();
-        let structure::LaneExit::Branch { taken, not_taken, .. } = l.st.exits[l.test] else { panic!("test exit") };
+        let structure::LaneExit::Branch {
+            taken, not_taken, ..
+        } = l.st.exits[l.test]
+        else {
+            panic!("test exit")
+        };
         let inside = if taken == l.out { not_taken } else { taken };
         let exit = if second_exit {
-            structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: inside, not_taken: l.out }
+            structure::LaneExit::Branch {
+                when: structure::Bool::TRUE,
+                taken: inside,
+                not_taken: l.out,
+            }
         } else {
             structure::LaneExit::Jump(inside)
         };
@@ -554,7 +601,11 @@ mod lane_loop_exit_tests {
         let mut l = lane_loop();
         let old = l.header;
         let exit = if bypass {
-            structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: old, not_taken: l.latch }
+            structure::LaneExit::Branch {
+                when: structure::Bool::TRUE,
+                taken: old,
+                not_taken: l.latch,
+            }
         } else {
             structure::LaneExit::Jump(old)
         };
@@ -572,10 +623,18 @@ mod lane_loop_exit_tests {
     fn a_loop_with_a_second_exit_keeps_its_latch_guard() {
         let (plain, _) = loop_with_a_body_block(false);
         let folds = lower::guard_exits(&plain.st, &plain.rpo, &[plain.header]);
-        assert_eq!(folds.get(&plain.test), Some(&(plain.header, plain.out)), "{folds:?}");
+        assert_eq!(
+            folds.get(&plain.test),
+            Some(&(plain.header, plain.out)),
+            "{folds:?}"
+        );
         let (two_exits, body) = loop_with_a_body_block(true);
-        assert!(matches!(two_exits.st.exits[two_exits.latch], structure::LaneExit::Jump(t) if t == two_exits.header));
-        assert!(matches!(two_exits.st.exits[body], structure::LaneExit::Branch { not_taken, .. } if not_taken == two_exits.out));
+        assert!(
+            matches!(two_exits.st.exits[two_exits.latch], structure::LaneExit::Jump(t) if t == two_exits.header)
+        );
+        assert!(
+            matches!(two_exits.st.exits[body], structure::LaneExit::Branch { not_taken, .. } if not_taken == two_exits.out)
+        );
         assert!(lower::guard_exits(&two_exits.st, &two_exits.rpo, &[two_exits.header]).is_empty());
     }
 
@@ -583,10 +642,16 @@ mod lane_loop_exit_tests {
     fn a_loop_whose_latch_is_reachable_around_its_test_keeps_its_latch_guard() {
         let (through_test, _) = loop_with_a_new_header(false);
         let folds = lower::guard_exits(&through_test.st, &through_test.rpo, &[through_test.header]);
-        assert_eq!(folds.get(&through_test.test), Some(&(through_test.header, through_test.out)), "{folds:?}");
+        assert_eq!(
+            folds.get(&through_test.test),
+            Some(&(through_test.header, through_test.out)),
+            "{folds:?}"
+        );
         let (around_test, header) = loop_with_a_new_header(true);
         assert_ne!(header, around_test.test);
-        assert!(matches!(around_test.st.exits[around_test.latch], structure::LaneExit::Jump(t) if t == header));
+        assert!(
+            matches!(around_test.st.exits[around_test.latch], structure::LaneExit::Jump(t) if t == header)
+        );
         assert!(lower::guard_exits(&around_test.st, &around_test.rpo, &[header]).is_empty());
     }
 
@@ -594,20 +659,40 @@ mod lane_loop_exit_tests {
     fn a_loop_latched_by_a_branch_keeps_its_latch_guard() {
         let l = lane_loop();
         let mut branch_latched = l.st.clone();
-        branch_latched.exits[l.latch] =
-            structure::LaneExit::Branch { taken: l.header, not_taken: l.out, when: structure::Bool::TRUE };
+        branch_latched.exits[l.latch] = structure::LaneExit::Branch {
+            taken: l.header,
+            not_taken: l.out,
+            when: structure::Bool::TRUE,
+        };
         assert!(lower::guard_exits(&branch_latched, &l.rpo, &[l.header]).is_empty());
     }
 
     #[test]
     fn a_loop_ending_the_program_inside_keeps_its_latch_guard() {
         let mut l = lane_loop();
-        let structure::LaneExit::Branch { taken, not_taken, .. } = l.st.exits[l.test] else { panic!("test exit") };
+        let structure::LaneExit::Branch {
+            taken, not_taken, ..
+        } = l.st.exits[l.test]
+        else {
+            panic!("test exit")
+        };
         let inside = if taken == l.out { not_taken } else { taken };
         let at = l.rpo[inside] - 1;
-        let body = add_block(&mut l, structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: inside, not_taken: 0 }, at);
+        let body = add_block(
+            &mut l,
+            structure::LaneExit::Branch {
+                when: structure::Bool::TRUE,
+                taken: inside,
+                not_taken: 0,
+            },
+            at,
+        );
         let end = add_block(&mut l, structure::LaneExit::End, at + 1);
-        l.st.exits[body] = structure::LaneExit::Branch { when: structure::Bool::TRUE, taken: inside, not_taken: end };
+        l.st.exits[body] = structure::LaneExit::Branch {
+            when: structure::Bool::TRUE,
+            taken: inside,
+            not_taken: end,
+        };
         retarget(&mut l.st.exits[l.test], inside, body);
         assert!(lower::guard_exits(&l.st, &l.rpo, &[l.header]).is_empty());
     }
@@ -619,8 +704,17 @@ mod lane_loop_exit_tests {
         let io = io::raise(&p, &native).expect("IO");
         let derived = lower::group_derived(&p, &io);
         let address = |name: &str| {
-            let inst = p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.name() == name).expect(name);
-            let crate::gfx10::Fields::Ds { addr: Some(crate::gfx10::Operand::Vector { reg, .. }), .. } = &inst.fields else {
+            let inst = p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.name() == name)
+                .expect(name);
+            let crate::gfx10::Fields::Ds {
+                addr: Some(crate::gfx10::Operand::Vector { reg, .. }),
+                ..
+            } = &inst.fields
+            else {
                 panic!("{name} address")
             };
             inst.read(ir::Reg::V(*reg)).expect("address value")
@@ -705,7 +799,10 @@ mod lane_loop_exit_tests {
             vgprs: 16,
             layout: program(&[]).layout,
             used: program(&[]).used,
-            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [64, 1, 1],
+            }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let was = lower::TEST_HOST_WAVE32.replace(Some(true));
@@ -714,7 +811,13 @@ mod lane_loop_exit_tests {
             let st = structure::structure(&p)?;
             let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
             let io = io::raise(&p, &native)?;
-            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+            let c = crate::dxbc::Container {
+                digest: [0; 16],
+                version: (0, 0),
+                size: 0,
+                parts: Vec::new(),
+                raw: &[],
+            };
             super::super::emit(&c, &native, &p, &st, &io, &res)
         })();
         lower::TEST_HOST_WAVE32.set(was);
@@ -722,8 +825,10 @@ mod lane_loop_exit_tests {
     }
 
     fn ops(dxil: &[u8]) -> Vec<String> {
-        let mut names: Vec<String> =
-            lower::int_image_load_tests::dxil_names(dxil).into_iter().filter(|n| n.starts_with("dx.op.")).collect();
+        let mut names: Vec<String> = lower::int_image_load_tests::dxil_names(dxil)
+            .into_iter()
+            .filter(|n| n.starts_with("dx.op."))
+            .collect();
         names.sort();
         names.dedup();
         names
@@ -755,7 +860,10 @@ mod lane_loop_exit_tests {
             !found.iter().any(|o| o.starts_with("dx.op.waveActiveOp") || o.starts_with("dx.op.wavePrefixOp")),
             "{found:?}"
         );
-        assert!(found.iter().any(|o| o.starts_with("dx.op.barrier")), "{found:?}");
+        assert!(
+            found.iter().any(|o| o.starts_with("dx.op.barrier")),
+            "{found:?}"
+        );
         assert!(stats.0 > 0, "{stats:?}");
         // the loop's limit is taken at its exit test: a lane it stops runs on to the barriers
         assert_eq!(stats.1, 1, "{stats:?}");
@@ -765,7 +873,10 @@ mod lane_loop_exit_tests {
     fn a_wave_sum_with_no_lane_loop_before_it_keeps_the_hosts_wave_operation() {
         // zero regression: only behind a loop each lane leaves on its own
         let (found, stats) = summed(false, true);
-        assert!(found.iter().any(|o| o.starts_with("dx.op.waveActiveOp")), "{found:?}");
+        assert!(
+            found.iter().any(|o| o.starts_with("dx.op.waveActiveOp")),
+            "{found:?}"
+        );
         assert_eq!(stats, (0, 0));
     }
 

@@ -60,8 +60,14 @@ pub(crate) fn lighting_gates_enabled() -> bool {
         // Explicit `LARP_LIGHTING_GATES=0`/`off`/`false` disables all gating.
         // Default on when `LARP_LIGHTING_GATES` is unset or `1`/`on`, or when
         // `LARP_WAVE_FAST_SKIP` is enabled.
-        match std::env::var("LARP_LIGHTING_GATES").ok().as_deref().map(str::trim) {
-            Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => {
+        match std::env::var("LARP_LIGHTING_GATES")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
+            Some(v)
+                if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") =>
+            {
                 false
             }
             Some(_) => true,
@@ -87,7 +93,9 @@ pub(crate) fn pixel_wave_skip_enabled() -> bool {
             .ok()
             .as_deref()
             .map(str::trim)
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+            .is_some_and(|v| {
+                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+            })
     })
 }
 
@@ -109,7 +117,9 @@ impl Module {
         let allow_wave_skip = wave_fast_skip_enabled() && !self.pixel_stage;
         let allow_loops = loop_lighting_gates_enabled();
         let uniform_strict = self.wave_uniform_mode() == (true, true)
-            && (wave_stage || *PIXEL_UNIFORM.get_or_init(|| crate::emit::lower::env_switch_on("LARP_PS_UNIFORM_SKIP")));
+            && (wave_stage
+                || *PIXEL_UNIFORM
+                    .get_or_init(|| crate::emit::lower::env_switch_on("LARP_PS_UNIFORM_SKIP")));
         if !uniform_strict && !allow_wave_skip {
             return;
         }
@@ -158,7 +168,8 @@ impl Module {
             let mut best: Option<(u32, Gate)> = None;
             let mut start = 0;
             while start < body.len() {
-                let Op::Select(cond @ V::Inst(_), _, _) = self.insts[body[start] as usize].op else {
+                let Op::Select(cond @ V::Inst(_), _, _) = self.insts[body[start] as usize].op
+                else {
                     start += 1;
                     continue;
                 };
@@ -258,10 +269,7 @@ impl Module {
                 }
                 if matches!(
                     name,
-                    "dx.op.dot2.f32"
-                        | "dx.op.dot3.f32"
-                        | "dx.op.dot4.f32"
-                        | "dx.op.tertiary.f32"
+                    "dx.op.dot2.f32" | "dx.op.dot3.f32" | "dx.op.dot4.f32" | "dx.op.tertiary.f32"
                 ) {
                     return Some((2, false, false));
                 }
@@ -271,7 +279,9 @@ impl Module {
                     // (DerivCoarseX/Y, DerivFineX/Y); never hoist across control flow.
                     // In pixel stages only plain lane-local math (6..=29) is speculated: anything
                     // else may read neighbours (derivatives) or differ for helper lanes.
-                    if matches!(code, Some(83..=86)) || (self.pixel_stage && !matches!(code, Some(6..=29))) {
+                    if matches!(code, Some(83..=86))
+                        || (self.pixel_stage && !matches!(code, Some(6..=29)))
+                    {
                         return None;
                     }
                     let cost = if matches!(code, Some(12..=25)) { 2 } else { 1 };
@@ -455,7 +465,11 @@ impl Module {
                 self.insts[id as usize].op = Op::Phi(vec![(V::Inst(arm_sel_id), arm), (bypass, b)]);
             }
         } else {
-            let (yes, no) = if gate.take_true { (arm, join) } else { (join, arm) };
+            let (yes, no) = if gate.take_true {
+                (arm, join)
+            } else {
+                (join, arm)
+            };
             self.blocks[b].term = Some(Term::CondBr(gate.condition, yes, no));
             for &id in &selects {
                 let Op::Select(_, t, f) = self.insts[id as usize].op else {
@@ -480,11 +494,28 @@ mod tests {
         shader.m.pixel_stage = true;
         let input = shader.m.f32(1.0f32.to_bits());
         for code in 83..=86 {
-            let V::Inst(id) = shader.op(shader.entry, "unary.f32", Attr::ReadNone, shader.t.f32, code, &[input]) else {
+            let V::Inst(id) = shader.op(
+                shader.entry,
+                "unary.f32",
+                Attr::ReadNone,
+                shader.t.f32,
+                code,
+                &[input],
+            ) else {
                 unreachable!()
             };
-            assert!(shader.m.safe_speculative_op(id, &shader.m.effects()).is_none());
-            assert!(!shader.m.wave_uniformity_impl(false, true).at(V::Inst(id), shader.entry));
+            assert!(
+                shader
+                    .m
+                    .safe_speculative_op(id, &shader.m.effects())
+                    .is_none()
+            );
+            assert!(
+                !shader
+                    .m
+                    .wave_uniformity_impl(false, true)
+                    .at(V::Inst(id), shader.entry)
+            );
         }
     }
 
@@ -497,11 +528,32 @@ mod tests {
             shader.m.wave_uniform = Some((true, true));
             let zero = shader.m.i32(0);
             let handle = shader.user_data_handle();
-            let row = shader.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, shader.t.cbuf_ret, 59, &[handle, zero]);
+            let row = shader.op(
+                entry,
+                "cbufferLoadLegacy.i32",
+                Attr::ReadOnly,
+                shader.t.cbuf_ret,
+                59,
+                &[handle, zero],
+            );
             let flag = match source {
                 "cbuffer" => shader.m.extract(entry, row, 0),
-                "wave" => shader.op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, shader.t.i32, 118, &[zero]),
-                _ => shader.op(entry, "loadInput.i32", Attr::ReadNone, shader.t.i32, 4, &[zero, zero]),
+                "wave" => shader.op(
+                    entry,
+                    "waveReadLaneFirst.i32",
+                    Attr::NoUnwind,
+                    shader.t.i32,
+                    118,
+                    &[zero],
+                ),
+                _ => shader.op(
+                    entry,
+                    "loadInput.i32",
+                    Attr::ReadNone,
+                    shader.t.i32,
+                    4,
+                    &[zero, zero],
+                ),
             };
             let cond = shader.m.cmp(entry, pred::NE, flag, zero);
             let one = shader.m.f32(1.0f32.to_bits());
@@ -514,10 +566,21 @@ mod tests {
             shader.m.store(entry, out, selected);
             shader.m.terminate(entry, Term::Ret);
             shader.m.guard_material_work_with(true, false, true);
-            assert_eq!(shader.m.blocks.len(), if source == "cbuffer" { 3 } else { 1 });
-            assert!(!shader.m.funcs.iter().any(|func| func.name == "dx.op.waveAnyTrue"));
+            assert_eq!(
+                shader.m.blocks.len(),
+                if source == "cbuffer" { 3 } else { 1 }
+            );
+            assert!(
+                !shader
+                    .m
+                    .funcs
+                    .iter()
+                    .any(|func| func.name == "dx.op.waveAnyTrue")
+            );
             if source == "cbuffer" {
-                assert!(matches!(shader.m.blocks[entry].term, Some(Term::CondBr(test, ..)) if test == cond));
+                assert!(
+                    matches!(shader.m.blocks[entry].term, Some(Term::CondBr(test, ..)) if test == cond)
+                );
                 assert!(matches!(shader.m.op_of(selected), Some(Op::Phi(_))));
             }
         }
@@ -541,7 +604,14 @@ mod tests {
         let one = s.m.f32(1.0f32.to_bits());
         let mut acc = x;
         for _ in 0..16 {
-            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
+            acc = s.op(
+                b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                s.t.f32,
+                46,
+                &[acc, x, one],
+            );
         }
         let r0 = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 24, &[acc]);
         let r1 = s.m.bin(b, Bin::Mul, acc, one);
@@ -554,7 +624,11 @@ mod tests {
 
         let before_blocks = s.m.blocks.len();
         s.m.guard_material_work_with(false, true, true);
-        assert_eq!(s.m.blocks.len(), before_blocks + 2, "expected arm + join blocks");
+        assert_eq!(
+            s.m.blocks.len(),
+            before_blocks + 2,
+            "expected arm + join blocks"
+        );
         let any_calls: usize = s.m.blocks[b]
             .body
             .iter()
@@ -568,7 +642,10 @@ mod tests {
             .iter()
             .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Select(c, _, _) if c == cond))
             .count();
-        assert_eq!(arm_selects, 2, "arm must preserve per-lane selects for mixed waves");
+        assert_eq!(
+            arm_selects, 2,
+            "arm must preserve per-lane selects for mixed waves"
+        );
         // Join block has both PHIs merging arm select and bypass zero.
         let join = before_blocks + 1;
         assert_eq!(s.m.blocks[join].phis.len(), 2);
@@ -587,7 +664,14 @@ mod tests {
         let one = s.m.f32(1.0f32.to_bits());
         let mut acc = x;
         for _ in 0..18 {
-            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
+            acc = s.op(
+                b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                s.t.f32,
+                46,
+                &[acc, x, one],
+            );
         }
         let zero_f = s.m.f32(0.0f32.to_bits());
         // Heavy cone is on the FALSE arm (`take_true == false`).
@@ -602,7 +686,10 @@ mod tests {
             .body
             .iter()
             .any(|&id| matches!(s.m.insts[id as usize].op, Op::Bin(Bin::Xor, c, _) if c == cond));
-        assert!(has_not, "false-arm wave skip must negate cond before waveAnyTrue");
+        assert!(
+            has_not,
+            "false-arm wave skip must negate cond before waveAnyTrue"
+        );
     }
 
     #[test]
@@ -620,15 +707,32 @@ mod tests {
         s.m.terminate(entry, Term::Br(loop_b));
 
         let iv_id = s.m.insts.len() as u32;
-        s.m.insts.push(Inst { ty: s.t.i32, op: Op::Phi(vec![(zero_i, entry)]) });
+        s.m.insts.push(Inst {
+            ty: s.t.i32,
+            op: Op::Phi(vec![(zero_i, entry)]),
+        });
         s.m.blocks[loop_b].phis.push(iv_id);
         let iv = V::Inst(iv_id);
-        let lane = s.op(loop_b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
+        let lane = s.op(
+            loop_b,
+            "waveGetLaneIndex",
+            Attr::ReadNone,
+            s.t.i32,
+            111,
+            &[],
+        );
         let cond = s.m.cmp(loop_b, pred::NE, lane, iv);
         let one_f = s.m.f32(1.0f32.to_bits());
         let mut acc = x;
         for _ in 0..18 {
-            acc = s.op(loop_b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one_f]);
+            acc = s.op(
+                loop_b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                s.t.f32,
+                46,
+                &[acc, x, one_f],
+            );
         }
         let zero_f = s.m.f32(0.0f32.to_bits());
         let sel = s.m.select(loop_b, cond, acc, zero_f);
@@ -643,10 +747,16 @@ mod tests {
 
         let before = s.m.blocks.len();
         s.m.guard_material_work_with(false, true, true);
-        assert_eq!(s.m.blocks.len(), before + 2, "loop block must split when allow_loops=true");
+        assert_eq!(
+            s.m.blocks.len(),
+            before + 2,
+            "loop block must split when allow_loops=true"
+        );
         let join = before + 1;
         // Self-loop backedge PHI in `loop_b` must now name `join` instead of `loop_b`.
-        let Op::Phi(ref inc) = s.m.insts[iv_id as usize].op else { unreachable!() };
+        let Op::Phi(ref inc) = s.m.insts[iv_id as usize].op else {
+            unreachable!()
+        };
         assert!(inc.contains(&(zero_i, entry)));
         assert!(inc.contains(&(next_iv, join)));
         assert!(!inc.iter().any(|&(_, p)| p == loop_b));
@@ -666,7 +776,14 @@ mod tests {
         let one = s.m.f32(1.0f32.to_bits());
         let mut acc = x;
         for _ in 0..18 {
-            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
+            acc = s.op(
+                b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                s.t.f32,
+                46,
+                &[acc, x, one],
+            );
         }
         // Intervening store acts as a hard fence between `acc` and `sel`.
         s.m.store(b, ptr_side, one);
@@ -677,7 +794,11 @@ mod tests {
 
         let before = s.m.blocks.len();
         s.m.guard_material_work_with(false, true, true);
-        assert_eq!(s.m.blocks.len(), before, "store fence must block speculative motion");
+        assert_eq!(
+            s.m.blocks.len(),
+            before,
+            "store fence must block speculative motion"
+        );
     }
 
     #[test]
@@ -687,7 +808,14 @@ mod tests {
         s.lds_dwords = 4;
         let b = s.entry;
         let lds = s.lds();
-        let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+        let tid = s.op(
+            b,
+            "flattenedThreadIdInGroup.i32",
+            Attr::ReadNone,
+            s.t.i32,
+            96,
+            &[],
+        );
         let zero_i = s.m.i32(0);
         let one_i = s.m.i32(1);
         let p0 = s.m.element(b, lds, zero_i);
@@ -698,7 +826,14 @@ mod tests {
         let one_f = s.m.f32(1.0f32.to_bits());
         let mut acc = x;
         for _ in 0..18 {
-            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one_f]);
+            acc = s.op(
+                b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                s.t.f32,
+                46,
+                &[acc, x, one_f],
+            );
         }
         let zero_f = s.m.f32(0.0f32.to_bits());
         let sel = s.m.select(b, cond, acc, zero_f);
@@ -709,8 +844,8 @@ mod tests {
         // `finish()` runs `optimise`, then `guard_material_work()`, then sets `WAVE_OPS`.
         let mut blob = s.finish();
         if let Some(path) = crate::emit::validator::Validator::default_path() {
-            let mut v = crate::emit::validator::Validator::load(Some(&path))
-                .expect("load dxil.dll");
+            let mut v =
+                crate::emit::validator::Validator::load(Some(&path)).expect("load dxil.dll");
             v.validate(&mut blob)
                 .expect("DXIL validation of wave-fast-skip guarded compute shader");
         }
@@ -730,7 +865,14 @@ mod tests {
         let one = s.m.f32(1.0f32.to_bits());
         let mut acc = x;
         for _ in 0..18 {
-            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
+            acc = s.op(
+                b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                s.t.f32,
+                46,
+                &[acc, x, one],
+            );
         }
         let zero_f = s.m.f32(0.0f32.to_bits());
         let sel = s.m.select(b, cond, acc, zero_f);
@@ -739,7 +881,11 @@ mod tests {
 
         let before = s.m.blocks.len();
         s.m.guard_material_work_with(false, true, true);
-        assert_eq!(s.m.blocks.len(), before, "pixel stage must never emit dynamic waveAnyTrue skip");
+        assert_eq!(
+            s.m.blocks.len(),
+            before,
+            "pixel stage must never emit dynamic waveAnyTrue skip"
+        );
     }
 
     #[test]
@@ -755,7 +901,14 @@ mod tests {
         let one = s.m.f32(1.0f32.to_bits());
         let mut acc = x;
         for _ in 0..18 {
-            acc = s.op(b, "tertiary.f32", Attr::ReadNone, s.t.f32, 46, &[acc, x, one]);
+            acc = s.op(
+                b,
+                "tertiary.f32",
+                Attr::ReadNone,
+                s.t.f32,
+                46,
+                &[acc, x, one],
+            );
         }
         // DXIL opcode 83 = DerivCoarseX; must act as a hard non-movable op.
         let ddx = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 83, &[acc]);
@@ -766,6 +919,10 @@ mod tests {
 
         let before = s.m.blocks.len();
         s.m.guard_material_work_with(false, true, true);
-        assert_eq!(s.m.blocks.len(), before, "derivative opcodes 83..=86 must never move into a gate");
+        assert_eq!(
+            s.m.blocks.len(),
+            before,
+            "derivative opcodes 83..=86 must never move into a gate"
+        );
     }
 }

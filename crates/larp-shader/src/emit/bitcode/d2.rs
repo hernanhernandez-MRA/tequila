@@ -53,7 +53,10 @@ use std::sync::OnceLock;
 use super::opt::{Effect, map_operands, pressure};
 use super::reuse::{Cfg, int_bits, is_host_table_handle, u32_max_bound};
 use super::uniform_analysis::{Scope, UniformAnalysis};
-use super::{Attr, Bin, Cast, Const, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred, successors};
+use super::{
+    Attr, Bin, Cast, Const, Inst, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
+    successors,
+};
 use crate::emit::by_hash::{current_tune, tune_table::D2DeschoistMode};
 
 // `dx.op.barrier` (opcode 80) mode bits.
@@ -133,17 +136,28 @@ impl OptContext {
 
     /// Lanes every wave has at least (D3D12's minimum when unknown).
     fn min_wave(&self) -> u64 {
-        u64::from(self.wave_size.unwrap_or(if self.host_wave_min != 0 { self.host_wave_min } else { 4 }))
+        u64::from(self.wave_size.unwrap_or(if self.host_wave_min != 0 {
+            self.host_wave_min
+        } else {
+            4
+        }))
     }
 
     /// Lanes no wave passes (D3D12's maximum when unknown).
     fn max_wave(&self) -> u64 {
-        u64::from(self.wave_size.unwrap_or(if self.host_wave_max != 0 { self.host_wave_max } else { 128 }))
+        u64::from(self.wave_size.unwrap_or(if self.host_wave_max != 0 {
+            self.host_wave_max
+        } else {
+            128
+        }))
     }
 
     /// The wave size, when it is one known number.
     fn exact_wave(&self) -> Option<u32> {
-        self.wave_size.or((self.host_wave_min != 0 && self.host_wave_min == self.host_wave_max).then_some(self.host_wave_min))
+        self.wave_size.or(
+            (self.host_wave_min != 0 && self.host_wave_min == self.host_wave_max)
+                .then_some(self.host_wave_min),
+        )
     }
 }
 
@@ -159,7 +173,10 @@ impl Module {
     /// byte-to-slot shift. Match only a single operation on an identical
     /// SSA input. Never look through the load producing that input.
     pub(crate) fn heap_index_key(&self, index: V) -> HeapIndex {
-        if let Some(Inst { op: Op::Bin(op @ (Bin::And | Bin::LShr), src @ V::Inst(_), k), .. }) = inst_of(self, index)
+        if let Some(Inst {
+            op: Op::Bin(op @ (Bin::And | Bin::LShr), src @ V::Inst(_), k),
+            ..
+        }) = inst_of(self, index)
             && let Some((32, word)) = self.int_k(*k)
             && (matches!(op, Bin::And) || word < 32)
         {
@@ -180,7 +197,9 @@ impl Module {
         if let Some((32, k)) = self.int_k(v) {
             return k as u32;
         }
-        let Some(inst) = inst_of(self, v) else { return u32::MAX };
+        let Some(inst) = inst_of(self, v) else {
+            return u32::MAX;
+        };
         if depth == 0 || int_bits(self, inst.ty) != Some(32) {
             return u32::MAX;
         }
@@ -225,7 +244,9 @@ impl Module {
         let mut pairs = Vec::new();
         for &b in &cfg.order {
             for &i in &self.blocks[b].body {
-                let Some((key, chain)) = bounded_texture(self, i, heap_limit) else { continue };
+                let Some((key, chain)) = bounded_texture(self, i, heap_limit) else {
+                    continue;
+                };
                 if !chain.iter().all(|&j| cfg.owner[j as usize] == b) {
                     continue;
                 }
@@ -241,42 +262,58 @@ impl Module {
                 // that isn't already live at the common dominator.
                 let span = &cfg.order[cfg.rank[parent]..=cfg.rank[b]];
                 let tail = if parent == prev {
-                    self.blocks[prev].body.iter().rev().take_while(|&&j| j != first[0]).count()
+                    self.blocks[prev]
+                        .body
+                        .iter()
+                        .rev()
+                        .take_while(|&&j| j != first[0])
+                        .count()
                 } else {
                     0
                 };
-                if span.len() > 6 || !cfg.available(key.0, parent)
-                    || tail + span.iter().skip(1).map(|&s| self.blocks[s].body.len()).sum::<usize>() > 64
+                if span.len() > 6
+                    || !cfg.available(key.0, parent)
+                    || tail
+                        + span
+                            .iter()
+                            .skip(1)
+                            .map(|&s| self.blocks[s].body.len())
+                            .sum::<usize>()
+                        > 64
                     || span.iter().any(|s| self.whole_quad.contains(s))
-                    || span.iter().any(|&s| cfg.preds[s].iter().any(|&p| cfg.rank[p] >= cfg.rank[s]))
+                    || span
+                        .iter()
+                        .any(|&s| cfg.preds[s].iter().any(|&p| cfg.rank[p] >= cfg.rank[s]))
                 {
                     continue;
                 }
                 pairs.push((parent, prev, first, chain));
             }
         }
-        !pairs.is_empty() && cfg.reducible(self) && pressure_neutral(self, |m| {
-            let mut repl = vec![None; m.insts.len()];
-            let mut moved = BTreeSet::new();
-            for (parent, prev, first, other) in pairs {
-                // Chains with shared intermediates need a different move.
-                if first.iter().chain(&other).any(|i| moved.contains(i)) {
-                    continue;
-                }
-                moved.extend(first);
-                moved.extend(other);
-                if parent != prev {
-                    m.blocks[prev].body.retain(|i| !first.contains(i));
-                    m.blocks[parent].body.extend(first);
-                }
-                for (a, b) in first.into_iter().zip(other) {
-                    if a != b {
-                        repl[b as usize] = Some(V::Inst(a));
+        !pairs.is_empty()
+            && cfg.reducible(self)
+            && pressure_neutral(self, |m| {
+                let mut repl = vec![None; m.insts.len()];
+                let mut moved = BTreeSet::new();
+                for (parent, prev, first, other) in pairs {
+                    // Chains with shared intermediates need a different move.
+                    if first.iter().chain(&other).any(|i| moved.contains(i)) {
+                        continue;
+                    }
+                    moved.extend(first);
+                    moved.extend(other);
+                    if parent != prev {
+                        m.blocks[prev].body.retain(|i| !first.contains(i));
+                        m.blocks[parent].body.extend(first);
+                    }
+                    for (a, b) in first.into_iter().zip(other) {
+                        if a != b {
+                            repl[b as usize] = Some(V::Inst(a));
+                        }
                     }
                 }
-            }
-            apply_rewrites(m, &repl, &[]);
-        })
+                apply_rewrites(m, &repl, &[]);
+            })
     }
 
     /// Runs [`pass_wavesplit`], [`pass_ldsrange`] and [`pass_barrier`] when
@@ -310,21 +347,38 @@ impl Module {
 /// Keyed by the source SSA word, mask, unsigned limit and exact annotation.
 fn bounded_texture(m: &Module, i: u32, heap_limit: u32) -> Option<((V, V, V, V), [u32; 4])> {
     let call = |v, name: &str, opcode| {
-        let Op::Call(f, args) = &inst_of(m, v)?.op else { return None };
-        (dx_name(m, *f) == name && m.funcs[*f as usize].attr == Some(Attr::ReadNone)
-            && call_opcode(m, args) == Some(opcode)).then_some(args.as_slice())
+        let Op::Call(f, args) = &inst_of(m, v)?.op else {
+            return None;
+        };
+        (dx_name(m, *f) == name
+            && m.funcs[*f as usize].attr == Some(Attr::ReadNone)
+            && call_opcode(m, args) == Some(opcode))
+        .then_some(args.as_slice())
     };
     let h = V::Inst(i);
-    let &[_, V::Inst(create), props] = call(h, "annotateHandle", DXOP_ANNOTATE_HANDLE)? else { return None };
+    let &[_, V::Inst(create), props] = call(h, "annotateHandle", DXOP_ANNOTATE_HANDLE)? else {
+        return None;
+    };
     if !matches!(handle_annotation(m, h)?, (1..=9, _)) {
         return None;
     }
-    let &[_, V::Inst(clamp), sampler, nu] = call(V::Inst(create), "createHandleFromHeap", DXOP_CREATE_HANDLE_HEAP)? else { return None };
+    let &[_, V::Inst(clamp), sampler, nu] = call(
+        V::Inst(create),
+        "createHandleFromHeap",
+        DXOP_CREATE_HANDLE_HEAP,
+    )?
+    else {
+        return None;
+    };
     if m.int_k(sampler) != Some((1, 0)) || m.int_k(nu) != Some((1, 1)) {
         return None;
     }
-    let &[_, V::Inst(and), limit] = call(V::Inst(clamp), "binary.i32", DXOP_UMIN)? else { return None };
-    let Op::Bin(Bin::And, src @ V::Inst(_), mask) = inst_of(m, V::Inst(and))?.op else { return None };
+    let &[_, V::Inst(and), limit] = call(V::Inst(clamp), "binary.i32", DXOP_UMIN)? else {
+        return None;
+    };
+    let Op::Bin(Bin::And, src @ V::Inst(_), mask) = inst_of(m, V::Inst(and))?.op else {
+        return None;
+    };
     if !matches!(m.int_k(limit), Some((32, k)) if k <= u64::from(heap_limit))
         || !matches!(m.int_k(mask), Some((32, _)))
     {
@@ -497,7 +551,10 @@ fn mask(bits: u32) -> u64 {
 
 /// The name of function `f` without `dx.op.`.
 fn dx_name(m: &Module, f: u32) -> &str {
-    let name = m.funcs.get(f as usize).map_or("", |func| func.name.as_str());
+    let name = m
+        .funcs
+        .get(f as usize)
+        .map_or("", |func| func.name.as_str());
     name.strip_prefix("dx.op.").unwrap_or(name)
 }
 
@@ -514,7 +571,9 @@ fn is_undef(m: &Module, v: V) -> bool {
 fn const_uniform(m: &Module, c: u32, depth: u32) -> bool {
     match m.consts.get(c as usize).map(|c| &c.1) {
         Some(Const::Int(_) | Const::Float(_)) => true,
-        Some(Const::Aggregate(fields)) => depth != 0 && fields.iter().all(|&f| const_uniform(m, f, depth - 1)),
+        Some(Const::Aggregate(fields)) => {
+            depth != 0 && fields.iter().all(|&f| const_uniform(m, f, depth - 1))
+        }
         Some(Const::Undef) | None => false,
     }
 }
@@ -530,12 +589,16 @@ pub(super) fn barrier_mode(m: &Module, i: u32) -> Option<u32> {
     if m.int_k(args[0]) != Some((32, 80)) {
         return None;
     }
-    let (32, mode) = m.int_k(args[1])? else { return None };
+    let (32, mode) = m.int_k(args[1])? else {
+        return None;
+    };
     (mode != 0 && mode & !u64::from(BARRIER_ALL) == 0).then_some(mode as u32)
 }
 
 fn is_barrier_call(m: &Module, f: u32) -> bool {
-    m.funcs.get(f as usize).is_some_and(|func| func.name == "dx.op.barrier")
+    m.funcs
+        .get(f as usize)
+        .is_some_and(|func| func.name == "dx.op.barrier")
 }
 
 fn set_barrier_mode(m: &mut Module, i: u32, mode: u32) {
@@ -561,7 +624,10 @@ fn handle_annotation(m: &Module, h: V) -> Option<(i64, i64)> {
     let (_, Const::Aggregate(fields)) = m.consts.get(props as usize)? else {
         return None;
     };
-    match (&m.consts.get(*fields.first()? as usize)?.1, &m.consts.get(*fields.get(1)? as usize)?.1) {
+    match (
+        &m.consts.get(*fields.first()? as usize)?.1,
+        &m.consts.get(*fields.get(1)? as usize)?.1,
+    ) {
         (Const::Int(kind), Const::Int(components)) => Some((*kind, *components)),
         _ => None,
     }
@@ -690,10 +756,17 @@ fn inst_mem_effect(m: &Module, i: u32, effects: &[Effect]) -> InstMemEffect {
             e.uav_write = e.uav_read;
         }
         Op::Call(f, args) => {
-            let full = m.funcs.get(*f as usize).map_or("", |func| func.name.as_str());
+            let full = m
+                .funcs
+                .get(*f as usize)
+                .map_or("", |func| func.name.as_str());
             let effect = effects.get(*f as usize).copied().unwrap_or(Effect::Writes);
             if full == "dx.op.barrier" {
-                return if barrier_mode(m, i).is_some() { e } else { InstMemEffect::everything() };
+                return if barrier_mode(m, i).is_some() {
+                    e
+                } else {
+                    InstMemEffect::everything()
+                };
             }
             if !full.starts_with("dx.op.") {
                 // Not a DXIL operation: assume the worst of what it may do.
@@ -907,7 +980,8 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 /// rewrites every operand and branch condition.
 fn apply_rewrites(m: &mut Module, repl: &[Option<V>], removed: &[bool]) {
     let gone = |i: u32| {
-        repl.get(i as usize).is_some_and(Option::is_some) || removed.get(i as usize).copied().unwrap_or(false)
+        repl.get(i as usize).is_some_and(Option::is_some)
+            || removed.get(i as usize).copied().unwrap_or(false)
     };
     for blk in &mut m.blocks {
         blk.phis.retain(|&p| !gone(p));
@@ -973,8 +1047,15 @@ impl Uniformity {
         if made == usize::MAX || made >= self.loops_of.len() || read >= self.loops_of.len() {
             return false;
         }
-        let div = if group { &self.loop_div_group } else { &self.loop_div_wave };
-        made == read || !self.loops_of[made].iter().any(|&l| div[l] && !self.loop_body[l][read])
+        let div = if group {
+            &self.loop_div_group
+        } else {
+            &self.loop_div_wave
+        };
+        made == read
+            || !self.loops_of[made]
+                .iter()
+                .any(|&l| div[l] && !self.loop_body[l][read])
     }
 
     fn at(&self, m: &Module, vals: &[bool], v: V, read: usize, group: bool) -> bool {
@@ -983,7 +1064,11 @@ impl Uniformity {
             V::Global(_) | V::Func(_) => true,
             V::Inst(i) => {
                 vals.get(i as usize).copied().unwrap_or(false)
-                    && self.together(self.owner.get(i as usize).copied().unwrap_or(usize::MAX), read, group)
+                    && self.together(
+                        self.owner.get(i as usize).copied().unwrap_or(usize::MAX),
+                        read,
+                        group,
+                    )
             }
         }
     }
@@ -1075,7 +1160,9 @@ fn uniformity(m: &Module, cfg: &Cfg, ctx: &OptContext) -> Uniformity {
                         || (!inc.is_empty()
                             && !u.block_div_wave[b]
                             && inc.iter().all(|&(v, from)| {
-                                from < nb && !u.block_div_wave[from] && u.at(m, &next_w, v, from, false)
+                                from < nb
+                                    && !u.block_div_wave[from]
+                                    && u.at(m, &next_w, v, from, false)
                             }));
                     let g = g0 || (single_wave_group && w0);
                     let p = p as usize;
@@ -1134,17 +1221,17 @@ fn uniformity(m: &Module, cfg: &Cfg, ctx: &OptContext) -> Uniformity {
                 let Some(Term::CondBr(c, t, f)) = m.blocks[b].term else {
                     continue;
                 };
-                let exits_or_latches = t >= nb
-                    || f >= nb
-                    || !lp.body[t]
-                    || !lp.body[f]
-                    || lp.latches.contains(&b);
+                let exits_or_latches =
+                    t >= nb || f >= nb || !lp.body[t] || !lp.body[f] || lp.latches.contains(&b);
                 if exits_or_latches {
                     loop_g[l] |= !u.at(m, &next_g, c, b, true) || div_g[b];
                     loop_w[l] |= !u.at(m, &next_w, c, b, false) || div_w[b];
                 }
             }
-            for (div, ever, flag) in [(&mut div_g, &mut ever_g, loop_g[l]), (&mut div_w, &mut ever_w, loop_w[l])] {
+            for (div, ever, flag) in [
+                (&mut div_g, &mut ever_g, loop_g[l]),
+                (&mut div_w, &mut ever_w, loop_w[l]),
+            ] {
                 if flag {
                     for b in (0..nb).filter(|&b| lp.body[b]) {
                         div[b] = true;
@@ -1195,15 +1282,22 @@ fn inst_uniformity(
     };
     let op = &m.insts[i as usize].op;
     let (ug, uw) = match op {
-        Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => {
-            (all(op, &is_g), all(op, &is_w))
-        }
+        Op::Bin(..)
+        | Op::Cast(..)
+        | Op::Cmp(..)
+        | Op::Select(..)
+        | Op::Extract(..)
+        | Op::Gep(..) => (all(op, &is_g), all(op, &is_w)),
         Op::Load(p) if is_const_table_ptr(m, *p) => (is_g(*p), is_w(*p)),
         Op::Call(f, args) => {
             let name = dx_name(m, *f);
             let opcode = call_opcode(m, args);
-            let read_none = m.funcs.get(*f as usize).is_some_and(|func| func.attr == Some(Attr::ReadNone));
-            let element_ok = |is: &dyn Fn(V) -> bool| args.get(3).is_none_or(|&e| is_undef(m, e) || is(e));
+            let read_none = m
+                .funcs
+                .get(*f as usize)
+                .is_some_and(|func| func.attr == Some(Attr::ReadNone));
+            let element_ok =
+                |is: &dyn Fn(V) -> bool| args.get(3).is_none_or(|&e| is_undef(m, e) || is(e));
             if (name.starts_with("groupId") && opcode == Some(DXOP_GROUP_ID))
                 || (name == "waveGetLaneCount" && opcode == Some(DXOP_WAVE_LANE_COUNT))
             {
@@ -1235,7 +1329,10 @@ fn inst_uniformity(
                 // A read-only view at a uniform address reads one value in
                 // one wave instruction; only the host's tables stay the same
                 // for the whole group.
-                let g_ok = is_host_table_handle(m, args[1]) && is_g(args[1]) && is_g(args[2]) && element_ok(&is_g);
+                let g_ok = is_host_table_handle(m, args[1])
+                    && is_g(args[1])
+                    && is_g(args[2])
+                    && element_ok(&is_g);
                 let w_ok = is_w(args[1]) && is_w(args[2]) && element_ok(&is_w);
                 (g_ok, w_ok)
             } else if (name.starts_with("waveReadLaneFirst")
@@ -1249,7 +1346,10 @@ fn inst_uniformity(
             {
                 // The same in the active lanes of a wave, not across waves.
                 (false, true)
-            } else if name.starts_with("waveReadLaneAt") && args.len() == 3 && opcode == Some(DXOP_WAVE_READ_LANE_AT) {
+            } else if name.starts_with("waveReadLaneAt")
+                && args.len() == 3
+                && opcode == Some(DXOP_WAVE_READ_LANE_AT)
+            {
                 (false, is_w(args[2]))
             } else {
                 (false, false)
@@ -1273,10 +1373,12 @@ pub(crate) fn pass_barrier(m: &mut Module, ctx: &OptContext) -> bool {
     }
     let cfg = Cfg::new(m);
     if cfg.malformed
-        || !cfg
-            .order
-            .iter()
-            .any(|&b| m.blocks[b].body.iter().any(|&i| barrier_mode(m, i).is_some()))
+        || !cfg.order.iter().any(|&b| {
+            m.blocks[b]
+                .body
+                .iter()
+                .any(|&i| barrier_mode(m, i).is_some())
+        })
     {
         return false;
     }
@@ -1312,7 +1414,9 @@ pub(crate) fn pass_barrier(m: &mut Module, ctx: &OptContext) -> bool {
             let new_lds_in = cfg.preds[b].iter().any(|&p| lds_out[p]);
             let cur_uav = new_uav_in || writes[b].0;
             let cur_lds = new_lds_in || writes[b].1;
-            if (new_uav_in, cur_uav, new_lds_in, cur_lds) != (uav_in[b], uav_out[b], lds_in[b], lds_out[b]) {
+            if (new_uav_in, cur_uav, new_lds_in, cur_lds)
+                != (uav_in[b], uav_out[b], lds_in[b], lds_out[b])
+            {
                 uav_in[b] = new_uav_in;
                 uav_out[b] = cur_uav;
                 lds_in[b] = new_lds_in;
@@ -1409,9 +1513,16 @@ pub(crate) fn pass_barrier(m: &mut Module, ctx: &OptContext) -> bool {
                 continue;
             }
             let pure = match &m.insts[i as usize].op {
-                Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => true,
+                Op::Bin(..)
+                | Op::Cast(..)
+                | Op::Cmp(..)
+                | Op::Select(..)
+                | Op::Extract(..)
+                | Op::Gep(..) => true,
                 Op::Load(p) => is_const_table_ptr(m, *p),
-                Op::Call(f, _) => effects.get(*f as usize) == Some(&Effect::Pure) && !is_barrier_call(m, *f),
+                Op::Call(f, _) => {
+                    effects.get(*f as usize) == Some(&Effect::Pure) && !is_barrier_call(m, *f)
+                }
                 _ => false,
             };
             if !pure && prev.is_some() {
@@ -1470,7 +1581,9 @@ pub(crate) fn pass_barrier(m: &mut Module, ctx: &OptContext) -> bool {
             let new_in = if b == 0 || cfg.preds[b].is_empty() {
                 0
             } else {
-                cfg.preds[b].iter().fold(BARRIER_ALL, |acc, &p| acc & avail_out[p])
+                cfg.preds[b]
+                    .iter()
+                    .fold(BARRIER_ALL, |acc, &p| acc & avail_out[p])
             };
             let mut cur = new_in;
             for &i in &m.blocks[b].body {
@@ -1497,7 +1610,11 @@ pub(crate) fn pass_barrier(m: &mut Module, ctx: &OptContext) -> bool {
             // any memory, so every bit holds there: a guest's leading
             // `s_barrier` orders nothing. (A later barrier that only that one
             // stands before had no access before it either.)
-            let mut cur = if b == 0 && cfg.preds[0].is_empty() { BARRIER_ALL } else { avail_in[b] };
+            let mut cur = if b == 0 && cfg.preds[0].is_empty() {
+                BARRIER_ALL
+            } else {
+                avail_in[b]
+            };
             for &i in &m.blocks[b].body {
                 if removed[i as usize] {
                     continue;
@@ -1581,7 +1698,8 @@ impl URange {
             bits: self.bits,
             lo: self.lo.min(other.lo),
             hi,
-            known_zeros: (self.known_zeros & other.known_zeros) | known_zeros_from_hi(self.bits, hi),
+            known_zeros: (self.known_zeros & other.known_zeros)
+                | known_zeros_from_hi(self.bits, hi),
             known_ones: self.known_ones & other.known_ones,
         }
     }
@@ -1597,7 +1715,10 @@ impl URange {
             bits: self.bits,
             lo,
             hi,
-            known_zeros: (self.known_zeros | other.known_zeros | known_zeros_from_hi(self.bits, hi)) & m,
+            known_zeros: (self.known_zeros
+                | other.known_zeros
+                | known_zeros_from_hi(self.bits, hi))
+                & m,
             known_ones: (self.known_ones | other.known_ones) & m,
         })
     }
@@ -1635,7 +1756,15 @@ fn swap_ucmp(p: u8) -> u8 {
 }
 
 fn eval_ucmp_range(p: u8, a: URange, b: URange) -> Option<bool> {
-    let decide = |yes: bool, no: bool| if yes { Some(true) } else if no { Some(false) } else { None };
+    let decide = |yes: bool, no: bool| {
+        if yes {
+            Some(true)
+        } else if no {
+            Some(false)
+        } else {
+            None
+        }
+    };
     match p {
         pred::IULT => decide(a.hi < b.lo, a.lo >= b.hi),
         pred::IULE => decide(a.hi <= b.lo, a.lo > b.hi),
@@ -1695,7 +1824,9 @@ fn refine_from_cond(
                 pred::IULT if k > 0 => cur.intersect(URange::interval(bits, 0, k - 1)),
                 pred::IULE => cur.intersect(URange::interval(bits, 0, k)),
                 pred::IUGE => cur.intersect(URange::interval(bits, k, mask(bits))),
-                pred::IUGT if k < mask(bits) => cur.intersect(URange::interval(bits, k + 1, mask(bits))),
+                pred::IUGT if k < mask(bits) => {
+                    cur.intersect(URange::interval(bits, k + 1, mask(bits)))
+                }
                 pred::EQ => cur.intersect(URange::constant(bits, k)),
                 _ => None,
             };
@@ -1753,7 +1884,13 @@ fn compute_inst_range(
                     // Swizzled LDS indices: equal bits cancel, opposite bits survive.
                     let kz = (ra.known_zeros & rb.known_zeros) | (ra.known_ones & rb.known_ones);
                     let ko = (ra.known_ones & rb.known_zeros) | (ra.known_zeros & rb.known_ones);
-                    URange { bits, lo: ko, hi: mk & !kz, known_zeros: kz, known_ones: ko }
+                    URange {
+                        bits,
+                        lo: ko,
+                        hi: mk & !kz,
+                        known_zeros: kz,
+                        known_ones: ko,
+                    }
                 }
                 Bin::Or => {
                     if (mk & !ra.known_zeros) & (mk & !rb.known_zeros) == 0 {
@@ -1787,7 +1924,10 @@ fn compute_inst_range(
                             bits,
                             lo,
                             hi,
-                            known_zeros: ((ra.known_zeros << s) | low_zeros | known_zeros_from_hi(bits, hi)) & mk,
+                            known_zeros: ((ra.known_zeros << s)
+                                | low_zeros
+                                | known_zeros_from_hi(bits, hi))
+                                & mk,
                             known_ones: (ra.known_ones << s) & mk,
                         }
                     } else {
@@ -1807,7 +1947,10 @@ fn compute_inst_range(
                         bits,
                         lo: ra.lo >> s,
                         hi,
-                        known_zeros: ((ra.known_zeros >> s) | (mk & !(mk >> s)) | known_zeros_from_hi(bits, hi)) & mk,
+                        known_zeros: ((ra.known_zeros >> s)
+                            | (mk & !(mk >> s))
+                            | known_zeros_from_hi(bits, hi))
+                            & mk,
                         known_ones: (ra.known_ones >> s) & mk,
                     }
                 }
@@ -1823,14 +1966,21 @@ fn compute_inst_range(
         }
         Op::Cast(Cast::Trunc, x) => {
             let rx = get(*x);
-            if rx.hi <= mk { URange::interval(bits, rx.lo, rx.hi) } else { full }
+            if rx.hi <= mk {
+                URange::interval(bits, rx.lo, rx.hi)
+            } else {
+                full
+            }
         }
         Op::Select(c, t, f) => {
             let (mut rt, mut rf) = (get(*t), get(*f));
             // A bounds clamp `select (x < K), x, fallback` bounds its `x`.
             let c = resolve(repl, *c);
             let (t_r, f_r) = (resolve(repl, *t), resolve(repl, *f));
-            if let Some(Inst { op: Op::Cmp(p, ca, cb), .. }) = inst_of(m, c)
+            if let Some(Inst {
+                op: Op::Cmp(p, ca, cb),
+                ..
+            }) = inst_of(m, c)
                 && (pred::IUGT..=pred::IULE).contains(p)
                 && let Some((_, k)) = m.int_k(*cb)
             {
@@ -1858,7 +2008,10 @@ fn compute_inst_range(
             let name = dx_name(m, *f);
             let opcode = call_opcode(m, args);
             let total = ctx.threads_total();
-            if name == "flattenedThreadIdInGroup.i32" && opcode == Some(DXOP_FLATTENED_TID) && total >= 1 {
+            if name == "flattenedThreadIdInGroup.i32"
+                && opcode == Some(DXOP_FLATTENED_TID)
+                && total >= 1
+            {
                 return URange::interval(bits, 0, (total - 1).min(mk));
             }
             if name == "threadIdInGroup.i32"
@@ -1873,8 +2026,11 @@ fn compute_inst_range(
             if name == "waveGetLaneIndex" && opcode == Some(DXOP_WAVE_LANE_INDEX) {
                 return URange::interval(bits, 0, ctx.max_wave().saturating_sub(1).min(mk));
             }
-            if name == "waveGetLaneCount" && args.len() == 1 && opcode == Some(DXOP_WAVE_LANE_COUNT)
-                && ctx.min_wave() <= ctx.max_wave() && ctx.max_wave() <= mk
+            if name == "waveGetLaneCount"
+                && args.len() == 1
+                && opcode == Some(DXOP_WAVE_LANE_COUNT)
+                && ctx.min_wave() <= ctx.max_wave()
+                && ctx.max_wave() <= mk
             {
                 return URange::interval(bits, ctx.min_wave(), ctx.max_wave());
             }
@@ -2050,7 +2206,8 @@ pub(crate) fn pass_ldsrange(m: &mut Module, ctx: &OptContext) -> bool {
             match &inst.op {
                 Op::Cmp(p, a, b_val) if (pred::EQ..=pred::IULE).contains(p) => {
                     let (a, b_val) = (resolve(&repl, *a), resolve(&repl, *b_val));
-                    if let (Some(ra), Some(rb)) = (range_of(m, a, &ranges), range_of(m, b_val, &ranges))
+                    if let (Some(ra), Some(rb)) =
+                        (range_of(m, a, &ranges), range_of(m, b_val, &ranges))
                         && ra.bits == rb.bits
                         && let Some(holds) = eval_ucmp_range(*p, ra, rb)
                     {
@@ -2062,7 +2219,9 @@ pub(crate) fn pass_ldsrange(m: &mut Module, ctx: &OptContext) -> bool {
                 Op::Call(f, args) if dx_name(m, *f) == "binary.i32" && args.len() == 3 => {
                     let opcode = call_opcode(m, args);
                     let (a, b_val) = (resolve(&repl, args[1]), resolve(&repl, args[2]));
-                    if let (Some(ra), Some(rb)) = (range_of(m, a, &ranges), range_of(m, b_val, &ranges)) {
+                    if let (Some(ra), Some(rb)) =
+                        (range_of(m, a, &ranges), range_of(m, b_val, &ranges))
+                    {
                         let pick = match opcode {
                             Some(DXOP_UMIN) if ra.hi <= rb.lo => Some(a),
                             Some(DXOP_UMIN) if rb.hi <= ra.lo => Some(b_val),
@@ -2118,7 +2277,8 @@ fn lds_index(m: &Module, ptr: V) -> Option<V> {
     let Op::Gep(_, base, idx) = &inst_of(m, ptr)?.op else {
         return None;
     };
-    (is_lds_global(m, *base) && idx.len() == 2 && m.int_k(idx[0]).is_some_and(|(_, k)| k == 0)).then(|| idx[1])
+    (is_lds_global(m, *base) && idx.len() == 2 && m.int_k(idx[0]).is_some_and(|(_, k)| k == 0))
+        .then(|| idx[1])
 }
 
 fn add_operands(m: &Module, v: V) -> Option<(V, V)> {
@@ -2187,13 +2347,15 @@ fn match_exchanges(m: &Module, cfg: &Cfg) -> Vec<Exchange> {
                     }
                 } else {
                     match &m.insts[cur as usize].op {
-                        Op::Load(lp) if bar1.is_some() && loads.len() < 2 => match lds_index(m, *lp) {
-                            Some(li) => loads.push((cur, li)),
-                            None => {
-                                ok = false;
-                                break;
+                        Op::Load(lp) if bar1.is_some() && loads.len() < 2 => {
+                            match lds_index(m, *lp) {
+                                Some(li) => loads.push((cur, li)),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
                             }
-                        },
+                        }
                         // Address math of the loads.
                         Op::Gep(..) | Op::Bin(Bin::Add, ..) => {}
                         _ => {
@@ -2313,11 +2475,16 @@ pub(crate) fn pass_wavesplit(m: &mut Module, ctx: &OptContext) -> bool {
                                 Some(Inst { op: Op::Call(f, a), .. })
                                     if dx_name(m, *f) == "waveGetLaneIndex" && a.len() == 1
                                         && call_opcode(m, a) == Some(DXOP_WAVE_LANE_INDEX));
-                        if (own_lane || unif.wave_at(m, x, b)) && ty_of(m, x) == Some(m.insts[i as usize].ty) {
+                        if (own_lane || unif.wave_at(m, x, b))
+                            && ty_of(m, x) == Some(m.insts[i as usize].ty)
+                        {
                             repl[i as usize] = Some(x);
                             changed = true;
                         }
-                    } else if name == "waveActiveBallot" && args.len() == 2 && opcode == Some(DXOP_WAVE_ACTIVE_BALLOT) {
+                    } else if name == "waveActiveBallot"
+                        && args.len() == 2
+                        && opcode == Some(DXOP_WAVE_ACTIVE_BALLOT)
+                    {
                         let p = resolve(&repl, args[1]);
                         if m.int_k(p).is_some_and(|(_, k)| k == 0) {
                             ballot_zero.push(i);
@@ -2335,7 +2502,9 @@ pub(crate) fn pass_wavesplit(m: &mut Module, ctx: &OptContext) -> bool {
                     }
                 }
                 Op::Extract(agg, lane) => {
-                    let V::Inst(bi) = resolve(&repl, agg) else { continue };
+                    let V::Inst(bi) = resolve(&repl, agg) else {
+                        continue;
+                    };
                     if ballot_zero.contains(&bi) {
                         repl[i as usize] = Some(m.i32(0));
                         changed = true;
@@ -2484,7 +2653,12 @@ mod tests {
         let bar = m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
         let tty = m.func_ty(i32t, vec![i32t]);
         m.ptr(tty);
-        let tid = m.function("dx.op.flattenedThreadIdInGroup.i32", tty, Some(Attr::ReadNone), false);
+        let tid = m.function(
+            "dx.op.flattenedThreadIdInGroup.i32",
+            tty,
+            Some(Attr::ReadNone),
+            false,
+        );
         let gty = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(gty);
         let gid = m.function("dx.op.groupId.i32", gty, Some(Attr::ReadNone), false);
@@ -2495,7 +2669,10 @@ mod tests {
         let (k216, k0, kind) = (m.i32(216), m.i32(0), m.i32(11 | 0x1000));
         let p = m.aggregate(props, &[kind, k0]);
         let uav = m.call(entry, annotate, vec![k216, k0, p]);
-        let sty = m.func_ty(void, vec![i32t, i32t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let sty = m.func_ty(
+            void,
+            vec![i32t, i32t, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t],
+        );
         m.ptr(sty);
         let uav_store = m.function("dx.op.rawBufferStore.i32", sty, Some(Attr::NoUnwind), false);
         let lty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
@@ -2533,7 +2710,11 @@ mod tests {
         fn store_out(&self, m: &mut Module, b: usize, at: V, value: V) {
             let i32t = m.int(32);
             let (op, u, mask, align) = (m.i32(140), m.undef(i32t), m.i8(1), m.i32(4));
-            m.call(b, self.uav_store, vec![op, self.uav, at, u, value, value, value, value, mask, align]);
+            m.call(
+                b,
+                self.uav_store,
+                vec![op, self.uav, at, u, value, value, value, value, mask, align],
+            );
         }
         fn load_uav(&self, m: &mut Module, b: usize, at: V) -> V {
             let op = m.i32(68);
@@ -2631,7 +2812,10 @@ mod tests {
 
     #[test]
     fn early_cleanup_preserves_uav_reads_and_never_creates_bare_sync() {
-        for mode in [BARRIER_SYNC | BARRIER_UAV_GLOBAL, BARRIER_TGSM | BARRIER_UAV_GLOBAL] {
+        for mode in [
+            BARRIER_SYNC | BARRIER_UAV_GLOBAL,
+            BARRIER_TGSM | BARRIER_UAV_GLOBAL,
+        ] {
             let (mut m, b) = base_module();
             let k = kit(&mut m, b);
             let zero = m.i32(0);
@@ -2683,7 +2867,10 @@ mod tests {
         assert_eq!(modes_around_uav(mode, false), [mode]);
         // A UAV write -> barrier -> UAV read hazard: kept.
         assert_eq!(modes_around_uav(mode, true), [mode]);
-        assert_eq!(modes_around_uav(BARRIER_SYNC | BARRIER_UAV_GLOBAL, true), [BARRIER_SYNC | BARRIER_UAV_GLOBAL]);
+        assert_eq!(
+            modes_around_uav(BARRIER_SYNC | BARRIER_UAV_GLOBAL, true),
+            [BARRIER_SYNC | BARRIER_UAV_GLOBAL]
+        );
     }
 
     #[test]
@@ -2886,7 +3073,9 @@ mod tests {
         let yes = m.bool(true);
         let V::Inst(ci) = clamped else { unreachable!() };
         assert!(matches!(m.insts[ci as usize].op, Op::Select(c, ..) if c == yes));
-        let V::Inst(di) = dyn_clamped else { unreachable!() };
+        let V::Inst(di) = dyn_clamped else {
+            unreachable!()
+        };
         assert!(matches!(m.insts[di as usize].op, Op::Select(c, ..) if c == dyn_in));
         m.write();
     }
@@ -3132,7 +3321,12 @@ mod tests {
 
     #[test]
     fn ldsrange_lane_index_bound_is_the_widest_host_wave() {
-        for (wave_size, host_max, folds) in [(None, 64, false), (None, 32, true), (Some(32), 64, true), (None, 0, false)] {
+        for (wave_size, host_max, folds) in [
+            (None, 64, false),
+            (None, 32, true),
+            (Some(32), 64, true),
+            (None, 0, false),
+        ] {
             let (mut m, b) = base_module();
             let i32t = m.int(32);
             let lty = m.func_ty(i32t, vec![i32t]);
@@ -3213,8 +3407,14 @@ mod tests {
                 let index = s.m.bin(arm, Bin::And, word, mask);
                 let slot = s.bounded_index(arm, index, 606_782);
                 let h = s.heap_handle(arm, slot, false, true, annotation);
-                let texel = s.op(arm, "textureLoad.f32", Attr::ReadOnly, s.t.res_ret, 66,
-                    &[h, zero, zero, zero, undef, zero, zero, undef]);
+                let texel = s.op(
+                    arm,
+                    "textureLoad.f32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    66,
+                    &[h, zero, zero, zero, undef, zero, zero, undef],
+                );
                 let x = s.m.extract(arm, texel, 0);
                 s.m.store(arm, out, x);
                 s.m.terminate(arm, Term::Ret);
@@ -3225,9 +3425,19 @@ mod tests {
                 ).count()
             };
             let before = pressure::widening_peaks(&s.m).unwrap();
-            assert_eq!(s.m.share_texture_handles(limit), changed, "{limit} {props:?}");
+            assert_eq!(
+                s.m.share_texture_handles(limit),
+                changed,
+                "{limit} {props:?}"
+            );
             assert!(s.m.ssa_check().is_ok());
-            assert!(pressure::widening_peaks(&s.m).unwrap().iter().zip(before).all(|(&a, b)| a <= b));
+            assert!(
+                pressure::widening_peaks(&s.m)
+                    .unwrap()
+                    .iter()
+                    .zip(before)
+                    .all(|(&a, b)| a <= b)
+            );
             for op in ["binary.i32", "createHandleFromHeap", "annotateHandle"] {
                 assert_eq!(count(&s.m, b, op), usize::from(changed));
                 for arm in [left, right] {
@@ -3267,7 +3477,11 @@ mod tests {
             let result = m.call(b, binary, vec![op, val, limit]);
             k.store_out(&mut m, b, tid, result);
             m.terminate(b, Term::Ret);
-            assert_eq!(pass_ldsrange(&mut m, &ctx([64, 1, 1])), folds, "{opcode} {a:?}");
+            assert_eq!(
+                pass_ldsrange(&mut m, &ctx([64, 1, 1])),
+                folds,
+                "{opcode} {a:?}"
+            );
             let store = *m.blocks[b].body.last().unwrap();
             assert!(matches!(&m.insts[store as usize].op, Op::Call(_, args)
                 if args[4] == if folds { val } else { result }));
@@ -3338,7 +3552,9 @@ mod tests {
             m.terminate(a, Term::Ret);
             m.terminate(z, Term::Ret);
             pass_wavesplit(&mut m, &ctx([64, 1, 1]));
-            let Some(Term::CondBr(result, ..)) = m.blocks[b].term else { unreachable!() };
+            let Some(Term::CondBr(result, ..)) = m.blocks[b].term else {
+                unreachable!()
+            };
             assert_eq!(result, if fold { yes } else { v }, "{name} {code}");
         }
     }
@@ -3347,7 +3563,12 @@ mod tests {
         let i32t = m.int(32);
         let ty = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(ty);
-        m.function("dx.op.waveReadLaneFirst.i32", ty, Some(Attr::NoUnwind), false)
+        m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            ty,
+            Some(Attr::NoUnwind),
+            false,
+        )
     }
 
     fn rfl_count(m: &Module) -> usize {
@@ -3425,7 +3646,9 @@ mod tests {
         c.wave_size = Some(32);
         assert!(pass_wavesplit(&mut m, &c));
         let store = *m.blocks[b].body.last().unwrap();
-        let Op::Call(_, args) = &m.insts[store as usize].op else { unreachable!() };
+        let Op::Call(_, args) = &m.insts[store as usize].op else {
+            unreachable!()
+        };
         assert_eq!(m.int_k(args[2]), Some((32, u64::from(u32::MAX))));
         assert_eq!(m.int_k(args[4]), Some((32, 0)));
 

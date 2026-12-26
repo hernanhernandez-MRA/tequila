@@ -1,4 +1,4 @@
-﻿//! Unified group / wave / divergent uniformity analysis
+//! Unified group / wave / divergent uniformity analysis
 //! ([`UniformAnalysis`]) and the wave-operation folding built on it
 //! ([`Module::fold_analysed_wave_ops`]).
 //!
@@ -95,9 +95,11 @@ impl Scope {
             .threads
             .map(|t| t[0].saturating_mul(t[1]).saturating_mul(t[2]))
             .unwrap_or(0);
-        let wave = ctx
-            .wave_size
-            .unwrap_or(if ctx.host_wave_min != 0 { ctx.host_wave_min } else { 4 });
+        let wave = ctx.wave_size.unwrap_or(if ctx.host_wave_min != 0 {
+            ctx.host_wave_min
+        } else {
+            4
+        });
         Self {
             host_tables: true,
             wave_is_group: ctx.is_compute && !ctx.is_mesh && threads > 0 && threads <= wave,
@@ -379,9 +381,9 @@ impl Module {
             })
             .collect();
         foldable.contains(&true)
-            && self.blocks.iter().flat_map(|b| &b.body).any(|&i| {
-                matches!(&self.insts[i as usize].op, Op::Call(f, _) if foldable[*f as usize])
-            })
+            && self.blocks.iter().flat_map(|b| &b.body).any(
+                |&i| matches!(&self.insts[i as usize].op, Op::Call(f, _) if foldable[*f as usize]),
+            )
     }
 
     /// Folds wave operations on values the unified analysis proves
@@ -405,7 +407,9 @@ impl Module {
         for &b in &ua.order {
             for &i in &self.blocks[b].body {
                 let inst = &self.insts[i as usize];
-                let Op::Call(f, args) = &inst.op else { continue };
+                let Op::Call(f, args) = &inst.op else {
+                    continue;
+                };
                 let Some(short) = self.funcs[*f as usize].name.strip_prefix("dx.op.") else {
                     continue;
                 };
@@ -421,10 +425,14 @@ impl Module {
                     _ if !broadcasts => false,
                     ("waveReadLaneAt", Some(117)) => args.len() == 3,
                     ("waveAnyTrue", Some(113)) | ("waveAllTrue", Some(114)) => args.len() == 2,
-                    ("waveActiveBit", Some(120)) => args.len() == 3 && matches!(lit(2), Some(0 | 1)),
+                    ("waveActiveBit", Some(120)) => {
+                        args.len() == 3 && matches!(lit(2), Some(0 | 1))
+                    }
                     ("waveActiveOp", Some(119)) => args.len() == 4 && matches!(lit(2), Some(2 | 3)),
                     ("waveActiveAllEqual", Some(115)) => {
-                        if args.len() == 2 && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1)) {
+                        if args.len() == 2
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Int(1))
+                        {
                             all_equal.push(i);
                         }
                         false
@@ -521,10 +529,23 @@ fn classify(m: &Module, f: u32, args: &[V]) -> Class {
         "waveActiveBit" => Class::Bits,
         "rawBufferLoad" => Class::RawLoad,
         "unary" if derivative => Class::Varying,
-        "unary" | "unaryBits" | "binary" | "binaryWithTwoOuts" | "binaryWithCarryOrBorrow"
-        | "tertiary" | "quaternary" | "makeDouble" | "splitDouble" | "isSpecialFloat"
-        | "cbufferLoadLegacy" | "cbufferLoad" | "getDimensions" | "createHandle"
-        | "createHandleFromBinding" | "createHandleFromHeap" | "annotateHandle" => Class::Pure,
+        "unary"
+        | "unaryBits"
+        | "binary"
+        | "binaryWithTwoOuts"
+        | "binaryWithCarryOrBorrow"
+        | "tertiary"
+        | "quaternary"
+        | "makeDouble"
+        | "splitDouble"
+        | "isSpecialFloat"
+        | "cbufferLoadLegacy"
+        | "cbufferLoad"
+        | "getDimensions"
+        | "createHandle"
+        | "createHandleFromBinding"
+        | "createHandleFromHeap"
+        | "annotateHandle" => Class::Pure,
         _ if family.starts_with("dot") || family.starts_with("legacyF") => Class::Pure,
         _ => Class::Varying,
     }
@@ -543,7 +564,10 @@ fn rlf_source(m: &Module, v: V) -> Option<V> {
     let Op::Call(f, args) = &m.insts[i as usize].op else {
         return None;
     };
-    if m.funcs[*f as usize].name.starts_with("dx.op.waveReadLaneFirst.") {
+    if m.funcs[*f as usize]
+        .name
+        .starts_with("dx.op.waveReadLaneFirst.")
+    {
         args.get(1).copied()
     } else {
         None
@@ -723,16 +747,23 @@ impl UniformAnalysis {
     /// whenever it runs (its value changes only with theirs).
     fn steady(&self, m: &Module, i: u32, b: usize) -> bool {
         match &m.insts[i as usize].op {
-            Op::Bin(..) | Op::Cast(..) | Op::Cmp(..) | Op::Select(..) | Op::Extract(..) | Op::Gep(..) => {
-                true
-            }
+            Op::Bin(..)
+            | Op::Cast(..)
+            | Op::Cmp(..)
+            | Op::Select(..)
+            | Op::Extract(..)
+            | Op::Gep(..) => true,
             Op::Load(p) => m.is_const_global_ptr(*p),
             Op::Call(f, args) => match classify(m, *f, args) {
                 Class::Pure | Class::Uniform => true,
                 Class::RawLoad => self.store_free || self.table_load(m, args),
                 Class::Copy | Class::LaneAt => self.passes_through(args, b),
-                Class::Reduce => matches!(lane_op(m, args), Some(2 | 3)) && self.passes_through(args, b),
-                Class::Bits => matches!(lane_op(m, args), Some(0 | 1)) && self.passes_through(args, b),
+                Class::Reduce => {
+                    matches!(lane_op(m, args), Some(2 | 3)) && self.passes_through(args, b)
+                }
+                Class::Bits => {
+                    matches!(lane_op(m, args), Some(0 | 1)) && self.passes_through(args, b)
+                }
                 _ => false,
             },
             _ => false,
@@ -740,7 +771,8 @@ impl UniformAnalysis {
     }
 
     fn passes_through(&self, args: &[V], b: usize) -> bool {
-        args.get(1).is_some_and(|&v| self.at_raw(v, b) <= Level::Wave)
+        args.get(1)
+            .is_some_and(|&v| self.at_raw(v, b) <= Level::Wave)
     }
 
     fn find_vary(&mut self, m: &Module) {
@@ -894,7 +926,9 @@ impl UniformAnalysis {
     fn call(&self, m: &Module, f: u32, args: &[V], b: usize) -> Level {
         let arg = |k: usize| args.get(k).map_or(Level::Divergent, |&v| self.at_raw(v, b));
         match classify(m, f, args) {
-            Class::Pure => args.iter().fold(Level::Group, |l, &v| l.max(self.at_raw(v, b))),
+            Class::Pure => args
+                .iter()
+                .fold(Level::Group, |l, &v| l.max(self.at_raw(v, b))),
             Class::Uniform => Level::Group,
             Class::Ballot => Level::Wave,
             Class::Copy => arg(1).min(Level::Wave),
@@ -1314,7 +1348,10 @@ mod tests {
         let divergent_exit = counted_loop(true, false);
         let ua = analyse(&divergent_exit.m);
         assert_eq!(ua.defined_level(divergent_exit.counter), Level::Group);
-        assert_eq!(ua.at(divergent_exit.counter, divergent_exit.latch), Level::Group);
+        assert_eq!(
+            ua.at(divergent_exit.counter, divergent_exit.latch),
+            Level::Group
+        );
         assert_eq!(ua.header_exit(1), Some(Level::Divergent));
 
         let stepped = counted_loop(false, true);
@@ -1394,7 +1431,11 @@ mod tests {
             let after = m.bin(exit, Bin::Add, counter, five);
             let kept = m.bin(exit, Bin::Add, fixed, five);
             let ua = analyse(&m);
-            let outside = if divergent { Level::Divergent } else { Level::Group };
+            let outside = if divergent {
+                Level::Divergent
+            } else {
+                Level::Group
+            };
             assert_eq!(ua.defined_level(counter), Level::Group);
             assert_eq!(ua.at(counter, header), Level::Group);
             assert!(ua.is_group_at(counter, header));
@@ -1428,7 +1469,11 @@ mod tests {
             let after = first_lane(&mut m, exit, tid);
             let mixed = m.bin(exit, Bin::Add, inside, after);
             let ua = analyse(&m);
-            let outside = if divergent { Level::Divergent } else { Level::Wave };
+            let outside = if divergent {
+                Level::Divergent
+            } else {
+                Level::Wave
+            };
             assert_eq!(ua.defined_level(inside), Level::Wave);
             assert_eq!(ua.at(inside, latch), Level::Wave);
             assert_eq!(ua.defined_level(used), Level::Wave);
@@ -1441,7 +1486,11 @@ mod tests {
             assert_eq!(ua.defined_level(invariant), Level::Group);
             assert_eq!(ua.at(invariant, exit), Level::Group);
             assert_eq!(ua.defined_level(carried), Level::Group);
-            let carried_outside = if divergent { Level::Divergent } else { Level::Group };
+            let carried_outside = if divergent {
+                Level::Divergent
+            } else {
+                Level::Group
+            };
             assert_eq!(ua.at(carried, exit), carried_outside);
         }
     }
@@ -1490,7 +1539,14 @@ mod tests {
         let bind = m.aggregate(bind_ty, &[lower, lower, space, class]);
         let zero = m.i32(0);
         let no = m.bool(false);
-        let raw = dx(m, b, "dx.op.createHandleFromBinding", handle_ty, 217, &[bind, zero, no]);
+        let raw = dx(
+            m,
+            b,
+            "dx.op.createHandleFromBinding",
+            handle_ty,
+            217,
+            &[bind, zero, no],
+        );
         let kind = m.i32(11);
         let props = m.aggregate(props_ty, &[kind, zero]);
         dx(m, b, "dx.op.annotateHandle", handle_ty, 216, &[raw, props])
@@ -1502,7 +1558,14 @@ mod tests {
         let mask = m.i8(1);
         let align = m.i32(4);
         let ret = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
-        dx(m, b, "dx.op.rawBufferLoad.i32", ret, 139, &[handle, index, undef, mask, align])
+        dx(
+            m,
+            b,
+            "dx.op.rawBufferLoad.i32",
+            ret,
+            139,
+            &[handle, index, undef, mask, align],
+        )
     }
 
     fn raw_store(m: &mut Module, b: usize, handle: V, index: V, load: V) {
@@ -1542,7 +1605,10 @@ mod tests {
     #[test]
     fn table_load_stays_steady_across_a_divergent_exit() {
         use crate::emit::shader::SLOT_TABLES;
-        for (register, outside) in [(SLOT_TABLES as u32, Level::Group), (SLOT_TABLES as u32 + 7, Level::Divergent)] {
+        for (register, outside) in [
+            (SLOT_TABLES as u32, Level::Group),
+            (SLOT_TABLES as u32 + 7, Level::Divergent),
+        ] {
             let Counted { mut m, exit, .. } = counted_loop(true, false);
             let header = 1;
             let handle = bind_table(&mut m, 0, register);
@@ -1567,7 +1633,10 @@ mod tests {
         };
         assert_eq!(UniformAnalysis::new(&m, narrow).level(first), Level::Group);
         assert_eq!(analyse(&m).level(first), Level::Wave);
-        assert_eq!(UniformAnalysis::new(&m, narrow).level(tid), Level::Divergent);
+        assert_eq!(
+            UniformAnalysis::new(&m, narrow).level(tid),
+            Level::Divergent
+        );
     }
 
     #[test]
@@ -1707,9 +1776,23 @@ mod tests {
         let eq = dx(&mut m, b, "dx.op.waveActiveAllEqual.i32", i1, 115, &[g]);
         let three = m.i32(3);
         let unsigned = m.i8(1);
-        let max = dx(&mut m, b, "dx.op.waveActiveOp.i32", i32t, 119, &[first, three, unsigned]);
+        let max = dx(
+            &mut m,
+            b,
+            "dx.op.waveActiveOp.i32",
+            i32t,
+            119,
+            &[first, three, unsigned],
+        );
         let sum_op = m.i32(0);
-        let sum = dx(&mut m, b, "dx.op.waveActiveOp.i32", i32t, 119, &[first, sum_op, unsigned]);
+        let sum = dx(
+            &mut m,
+            b,
+            "dx.op.waveActiveOp.i32",
+            i32t,
+            119,
+            &[first, sum_op, unsigned],
+        );
         let lane = m.i32(5);
         let at = dx(&mut m, b, "dx.op.waveReadLaneAt.i32", i32t, 117, &[g, lane]);
         let varying = first_lane(&mut m, b, tid);
@@ -1720,7 +1803,10 @@ mod tests {
         let cache = UniformityCache::default();
         assert!(m.fold_analysed_wave_ops(&cache, Scope::plain()));
         let yes = m.bool(true);
-        assert_eq!(stored(&m, b), vec![first, flag, flag, yes, first, sum, g, varying]);
+        assert_eq!(
+            stored(&m, b),
+            vec![first, flag, flag, yes, first, sum, g, varying]
+        );
         assert!(!m.fold_analysed_wave_ops(&cache, Scope::plain()));
     }
 

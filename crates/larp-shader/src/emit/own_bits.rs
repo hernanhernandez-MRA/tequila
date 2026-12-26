@@ -183,7 +183,9 @@ fn effect(inst: &Inst) -> bool {
         || name.contains("store")
         || name.contains("atomic")
         || matches!(inst.fields, Fields::Ds { .. })
-            && !(name.starts_with("ds_read") || name.starts_with("ds_swizzle") || name.contains("permute"))
+            && !(name.starts_with("ds_read")
+                || name.starts_with("ds_swizzle")
+                || name.contains("permute"))
         || matches!(name, "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
 }
 
@@ -286,7 +288,9 @@ impl Ctx<'_> {
             .into_iter()
             .flatten()
             .filter_map(|u| match *u {
-                User::Phi(b, k) if self.live.contains(&self.p.blocks[b].phis[k].value) => Some((b, k)),
+                User::Phi(b, k) if self.live.contains(&self.p.blocks[b].phis[k].value) => {
+                    Some((b, k))
+                }
                 _ => None,
             })
             .collect();
@@ -364,7 +368,9 @@ impl Ctx<'_> {
             || name.contains("lane")
             || matches!(&inst.fields, Fields::Valu(v) if v.dpp.is_some())
             || super::lower::reads_mask_as_data(self.st, inst)
-            || self.sections[b].iter().any(|(&s, sec)| i >= s && i <= sec.end)
+            || self.sections[b]
+                .iter()
+                .any(|(&s, sec)| i >= s && i <= sec.end)
     }
 
     /// Whether `x` is a VGPR made lane by lane from scalars alone, with no old value kept
@@ -406,7 +412,12 @@ impl Ctx<'_> {
     /// takes from the lane anyway (`own`), of the bits still to visit, or of a VGPR made lane by
     /// lane from scalars alone: on the console every lane of the round holds the same, so the
     /// lane's own is what it reads. The sources of these reads are returned.
-    fn alone(&self, lp: &[bool], bits: &[Value], own: &[Value]) -> Result<Vec<Value>, (usize, Why)> {
+    fn alone(
+        &self,
+        lp: &[bool],
+        bits: &[Value],
+        own: &[Value],
+    ) -> Result<Vec<Value>, (usize, Why)> {
         let (p, st) = (self.p, self.st);
         let mut alike = Vec::new();
         for b in (0..p.blocks.len()).filter(|&b| lp[b]) {
@@ -417,7 +428,9 @@ impl Ctx<'_> {
             for (i, inst) in p.blocks[b].insts.iter().enumerate() {
                 let at = self.at((b, i));
                 if matches!(inst.name(), "s_barrier" | "s_sendmsg" | "s_sendmsghalt")
-                    || inst.write(Reg::Scc).is_some_and(|w| st.scc_some.contains_key(&w) && self.live.contains(&w))
+                    || inst
+                        .write(Reg::Scc)
+                        .is_some_and(|w| st.scc_some.contains_key(&w) && self.live.contains(&w))
                 {
                     return Err((at, ALONE));
                 }
@@ -438,7 +451,13 @@ impl Ctx<'_> {
     /// One wave OR `t` of `x` over the lanes of `mask`, left by a section of block `sb`: the
     /// VGPR values its loop keeps alike and the loop's blocks, or where and why it is not such a
     /// loop.
-    fn site(&self, sb: usize, t: Value, x: Value, mask: Value) -> Result<(Vec<Value>, Vec<bool>), (usize, Why)> {
+    fn site(
+        &self,
+        sb: usize,
+        t: Value,
+        x: Value,
+        mask: Value,
+    ) -> Result<(Vec<Value>, Vec<bool>), (usize, Why)> {
         let p = self.p;
         let st = self.st;
         let n = p.blocks.len();
@@ -456,9 +475,11 @@ impl Ctx<'_> {
         // an unguarded copy
         let copy = |u: (usize, usize)| -> Option<Value> {
             let i = self.inst(u);
-            (matches!(i.name(), "v_mov_b32" | "s_mov_b32") && args(i).len() == 1 && st.guards[u.0][u.1].is_none())
-                .then(|| result(i))
-                .flatten()
+            (matches!(i.name(), "v_mov_b32" | "s_mov_b32")
+                && args(i).len() == 1
+                && st.guards[u.0][u.1].is_none())
+            .then(|| result(i))
+            .flatten()
         };
         let mut init = vec![t];
         // (SCC, whether it is set when the OR is empty)
@@ -466,8 +487,10 @@ impl Ctx<'_> {
         for u in self.readers(t) {
             let i = self.inst(u);
             let name = i.name();
-            if matches!(name, "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32")
-                && other(i, t) == Some(Arg::K(0))
+            if matches!(
+                name,
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+            ) && other(i, t) == Some(Arg::K(0))
                 && zero.is_none()
                 && let Some(scc) = i.write(Reg::Scc)
             {
@@ -542,7 +565,9 @@ impl Ctx<'_> {
             }
             match (name, &args(i)[..]) {
                 ("s_ff1_i32_b32", [Arg::Val(_)]) if idx.is_none() => idx = result(i),
-                ("s_xor_b32", _) | ("s_andn2_b32", [Arg::Val(_), Arg::Val(_)]) if next.is_none() => {
+                ("s_xor_b32", _) | ("s_andn2_b32", [Arg::Val(_), Arg::Val(_)])
+                    if next.is_none() =>
+                {
                     let bit = match (name, &args(i)[..]) {
                         ("s_andn2_b32", [Arg::Val(c), Arg::Val(b)]) if *c == cur && *b != cur => *b,
                         ("s_xor_b32", _) => match other(i, cur) {
@@ -591,7 +616,9 @@ impl Ctx<'_> {
         };
         let by_idx = shifted.is_some_and(|sh| {
             sh == idx
-                || made(sh).is_some_and(|(_, i)| i.name() == "s_and_b32" && other(i, idx) == Some(Arg::K(31)))
+                || made(sh).is_some_and(|(_, i)| {
+                    i.name() == "s_and_b32" && other(i, idx) == Some(Arg::K(31))
+                })
         });
         if !by_idx {
             return Err((head, SHAPE));
@@ -602,8 +629,10 @@ impl Ctx<'_> {
         for u in self.readers(nx) {
             let i = self.inst(u);
             let name = i.name();
-            if matches!(name, "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32")
-                && other(i, nx) == Some(Arg::K(0))
+            if matches!(
+                name,
+                "s_cmp_eq_u32" | "s_cmp_lg_u32" | "s_cmp_eq_i32" | "s_cmp_lg_i32"
+            ) && other(i, nx) == Some(Arg::K(0))
                 && let Some(scc) = i.write(Reg::Scc)
             {
                 more.push((scc, name.contains("_lg_")));
@@ -630,7 +659,11 @@ impl Ctx<'_> {
             }
         }
         for (q, a) in p.blocks[h].preds.iter().zip(&phi.args) {
-            let ok = if lp[*q] { nexts.contains(a) } else { init.contains(a) };
+            let ok = if lp[*q] {
+                nexts.contains(a)
+            } else {
+                init.contains(a)
+            };
             if !ok {
                 return Err((head, SHAPE));
             }
@@ -645,7 +678,11 @@ impl Ctx<'_> {
                 continue;
             }
             let (u, set, clear) = self.branch(scc).ok_or((head, USED))?;
-            let (on, out) = if set_while_more { (set, clear) } else { (clear, set) };
+            let (on, out) = if set_while_more {
+                (set, clear)
+            } else {
+                (clear, set)
+            };
             if !lp[u.0] || !lp[on] || lp[out] {
                 return Err((self.at(u), SHAPE));
             }
@@ -664,7 +701,11 @@ impl Ctx<'_> {
             }
             if !self.readers(scc).is_empty() {
                 let (u, set, clear) = self.branch(scc).ok_or((here, USED))?;
-                let (none, some) = if set_when_empty { (set, clear) } else { (clear, set) };
+                let (none, some) = if set_when_empty {
+                    (set, clear)
+                } else {
+                    (clear, set)
+                };
                 if none == some || lp[u.0] {
                     return Err((self.at(u), SHAPE));
                 }
@@ -693,7 +734,10 @@ impl Ctx<'_> {
         let mut tests: Vec<(Atom, usize, usize)> = Vec::new();
         for u in self.readers(bit) {
             let i = self.inst(u);
-            if i.name() != "v_and_b32" || other(i, bit) != Some(Arg::Val(x)) || st.guards[u.0][u.1].is_some() {
+            if i.name() != "v_and_b32"
+                || other(i, bit) != Some(Arg::Val(x))
+                || st.guards[u.0][u.1].is_some()
+            {
                 continue;
             }
             let Some(y) = result(i) else { continue };
@@ -701,8 +745,14 @@ impl Ctx<'_> {
                 let ci = self.inst(c);
                 if matches!(
                     ci.name(),
-                    "v_cmp_ne_u32" | "v_cmpx_ne_u32" | "v_cmp_lg_u32" | "v_cmpx_lg_u32" | "v_cmp_ne_i32" | "v_cmpx_ne_i32"
-                        | "v_cmp_lg_i32" | "v_cmpx_lg_i32"
+                    "v_cmp_ne_u32"
+                        | "v_cmpx_ne_u32"
+                        | "v_cmp_lg_u32"
+                        | "v_cmpx_lg_u32"
+                        | "v_cmp_ne_i32"
+                        | "v_cmpx_ne_i32"
+                        | "v_cmp_lg_i32"
+                        | "v_cmpx_lg_i32"
                 ) && other(ci, y) == Some(Arg::K(0))
                     && lp[c.0]
                 {
@@ -726,7 +776,8 @@ impl Ctx<'_> {
                 || lp[b]
                     && st.guards[b][i].is_some_and(|g| {
                         tests.iter().enumerate().any(|(j, &(a, tb, ti))| {
-                            (b == tb && i > ti || b != tb && self.dominates(tb, b)) && self.implied(g, a, &mut memo[j])
+                            (b == tb && i > ti || b != tb && self.dominates(tb, b))
+                                && self.implied(g, a, &mut memo[j])
                         })
                     })
         };
@@ -738,7 +789,10 @@ impl Ctx<'_> {
                 }
                 let u = (b, i);
                 for &(reg, w) in &inst.writes {
-                    if rem.contains(&w) || is_mask(w) || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1) {
+                    if rem.contains(&w)
+                        || is_mask(w)
+                        || matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                    {
                         continue;
                     }
                     for user in self.users.get(&w).into_iter().flatten() {
@@ -784,7 +838,9 @@ impl Ctx<'_> {
             changed = false;
             for (&id, edges) in &st.phi_masks {
                 if !dep.contains(&Atom::Phi(id))
-                    && edges.iter().any(|&e| st.bools.support(e).iter().any(|a| dep.contains(a)))
+                    && edges
+                        .iter()
+                        .any(|&e| st.bools.support(e).iter().any(|a| dep.contains(a)))
                 {
                     dep.insert(Atom::Phi(id));
                     changed = true;
@@ -814,7 +870,9 @@ impl Ctx<'_> {
             for user in self.users.get(&v).into_iter().flatten() {
                 let outside = match *user {
                     User::Inst(b2, _) => !lp[b2],
-                    User::Phi(b2, k2) => !lp[b2] && self.live.contains(&p.blocks[b2].phis[k2].value),
+                    User::Phi(b2, k2) => {
+                        !lp[b2] && self.live.contains(&p.blocks[b2].phis[k2].value)
+                    }
                 };
                 if outside {
                     return Err((head, STALE));
@@ -855,7 +913,8 @@ fn search(p: &Program, st: &Structured, alone: Option<&[Value]>) -> OwnBits {
                 };
                 let ctx = ctx.get_or_insert_with(|| Ctx::new(p, st));
                 // (values only the section itself reads are not results)
-                let inside = |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
+                let inside =
+                    |u: &User| matches!(*u, User::Inst(b2, i) if b2 == b && i > s && i < sec.end);
                 if ctx.users.get(&t).is_none_or(|us| us.iter().all(inside)) {
                     continue;
                 }
@@ -899,38 +958,59 @@ mod tests {
         let n = body.len() as u32;
         let mut words = vec![
             0xBE85_0380, // s_mov_b32 s5, 0
-            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+            0xF408_0202,
+            0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
             0xBED8_037E, // s_mov_b32 s88, exec_lo
             0x7E6E_0300, // v_mov_b32 v55, v0
             0x7E06_0280, // v_mov_b32 v3, 0
-            0xBE82_3DC1, 0x8703_0258, 0xD501_0001, 0x000E_6E80, 0x3802_02E9, 0xDE54_C101, 0x3802_02E9,
-            0x9360_1201, 0x3802_02E9, 0x0009_2401, 0x3802_02FA, 0xFF09_4001, 0xD778_0002, 0x0201_0101,
-            0x3802_0302, 0xD760_0003, 0x0001_0101, 0xBEFE_0302, // the OR of v55 to s3
-            0xBF06_8003, // s_cmp_eq_u32 s3, 0
+            0xBE82_3DC1,
+            0x8703_0258,
+            0xD501_0001,
+            0x000E_6E80,
+            0x3802_02E9,
+            0xDE54_C101,
+            0x3802_02E9,
+            0x9360_1201,
+            0x3802_02E9,
+            0x0009_2401,
+            0x3802_02FA,
+            0xFF09_4001,
+            0xD778_0002,
+            0x0201_0101,
+            0x3802_0302,
+            0xD760_0003,
+            0x0001_0101,
+            0xBEFE_0302,            // the OR of v55 to s3
+            0xBF06_8003,            // s_cmp_eq_u32 s3, 0
             0xBF85_0000 | (n + 15), // s_cbranch_scc1 end
-            0x7E70_0203, // v_mov_b32 v56, s3
-            0xBF82_0001, // s_branch round
-            0x7E70_0202, // next: v_mov_b32 v56, s2
-            0x7E5E_0538, // round: v_readfirstlane_b32 s47, v56
-            0xBEB1_037E, // s_mov_b32 s49, exec_lo
-            0xBE82_132F, // s_ff1_i32_b32 s2, s47
-            0x8703_9F02, // s_and_b32 s3, s2, 31
-            0x8F30_0381, // s_lshl_b32 s48, 1, s3
-            0x3670_6E30, // v_and_b32 v56, s48, v55
-            0x7DAA_7080, // v_cmpx_ne_u32 exec_lo, 0, v56
-            0xBF88_0000 | n, // s_cbranch_execz skip
+            0x7E70_0203,            // v_mov_b32 v56, s3
+            0xBF82_0001,            // s_branch round
+            0x7E70_0202,            // next: v_mov_b32 v56, s2
+            0x7E5E_0538,            // round: v_readfirstlane_b32 s47, v56
+            0xBEB1_037E,            // s_mov_b32 s49, exec_lo
+            0xBE82_132F,            // s_ff1_i32_b32 s2, s47
+            0x8703_9F02,            // s_and_b32 s3, s2, 31
+            0x8F30_0381,            // s_lshl_b32 s48, 1, s3
+            0x3670_6E30,            // v_and_b32 v56, s48, v55
+            0x7DAA_7080,            // v_cmpx_ne_u32 exec_lo, 0, v56
+            0xBF88_0000 | n,        // s_cbranch_execz skip
         ];
         words.extend_from_slice(body);
         words.extend([
-            0xBEFE_0331, // skip: s_mov_b32 exec_lo, s49
-            0x8902_2F30, // s_xor_b32 s2, s48, s47
-            0xBF06_302F, // s_cmp_eq_u32 s47, s48
+            0xBEFE_0331,                         // skip: s_mov_b32 exec_lo, s49
+            0x8902_2F30,                         // s_xor_b32 s2, s48, s47
+            0xBF06_302F,                         // s_cmp_eq_u32 s47, s48
             0xBF84_0000 | (0x1_0000 - (n + 13)), // s_cbranch_scc0 next
-            0xE070_0000, 0x8002_0300, // end: buffer_store_dword v3, off, s[8:11], 0
+            0xE070_0000,
+            0x8002_0300, // end: buffer_store_dword v3, off, s[8:11], 0
             0xBF81_0000, // s_endpgm
         ]);
         let table = |user_data: u8, dwords: u32| RootParam {
-            root: if dwords == 0 { RootType::Table } else { RootType::Constants },
+            root: if dwords == 0 {
+                RootType::Table
+            } else {
+                RootType::Constants
+            },
             table_offset_dwords: 0,
             sgprs: dwords.max(1),
             base_register: 0,
@@ -952,7 +1032,10 @@ mod tests {
                 user_data: 4,
                 slot: 1,
             }],
-            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         }
     }
@@ -976,14 +1059,20 @@ mod tests {
             assert!(alone.alike.is_superset(&together.alike));
         }
         // the register made of scalars counts as the same in every lane, no other does
-        assert_eq!(found(OF_SCALARS).1.alike.len(), found(PLAIN).1.alike.len() + 1);
+        assert_eq!(
+            found(OF_SCALARS).1.alike.len(),
+            found(PLAIN).1.alike.len() + 1
+        );
         for body in [
             &[0x7E28_0500, 0x4A06_0614][..], // v_readfirstlane_b32 s20, v0: the lane's own number
             &[0xD765_0005, 0x0001_00C1, 0x4A06_0705], // v_mbcnt_lo_u32_b32 v5, -1, 0
-            &[0xBF8A_0000], // s_barrier
+            &[0xBF8A_0000],                  // s_barrier
         ] {
             let alone = found(body).1;
-            assert!(alone.totals.is_empty() && alone.alike.is_empty() && alone.alone.is_empty(), "{body:x?}");
+            assert!(
+                alone.totals.is_empty() && alone.alike.is_empty() && alone.alone.is_empty(),
+                "{body:x?}"
+            );
         }
     }
 
@@ -995,7 +1084,10 @@ mod tests {
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
         let io = io::raise(&p, &native).unwrap();
         let wave_ops = |own_walks| {
-            let _rule = enter_lowering(Lowering { own_walks, ..Lowering::default() });
+            let _rule = enter_lowering(Lowering {
+                own_walks,
+                ..Lowering::default()
+            });
             let shader = lower::lower(&lower::Parts {
                 native: &native,
                 p: &p,
@@ -1012,7 +1104,13 @@ mod tests {
             let asks = |n: &String| n.starts_with("dx.op.wave") && n != "dx.op.waveGetLaneIndex";
             names.into_iter().filter(asks).collect::<Vec<_>>()
         };
-        assert!(wave_ops(false).iter().any(|n| n.starts_with("dx.op.waveActiveBit")), "{:?}", wave_ops(false));
+        assert!(
+            wave_ops(false)
+                .iter()
+                .any(|n| n.starts_with("dx.op.waveActiveBit")),
+            "{:?}",
+            wave_ops(false)
+        );
         assert_eq!(wave_ops(true), [] as [String; 0]);
     }
 }

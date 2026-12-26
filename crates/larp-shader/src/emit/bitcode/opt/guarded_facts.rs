@@ -1,4 +1,4 @@
-﻿//! [`FOLD`](super::FOLD): monotone guarded-demand simplification of `select`
+//! [`FOLD`](super::FOLD): monotone guarded-demand simplification of `select`
 //! chains and `and` guards ([`Module::simplify_guarded_uses`]).
 //!
 //! Ported from larp-more-better v0.6.3
@@ -384,7 +384,13 @@ impl Module {
         for &b in &tree.order {
             for &i in &self.blocks[b].body {
                 if self.has_effect(&effects, i) {
-                    push(&mut demand, &mut in_work, &mut work, V::Inst(i), Facts::NONE);
+                    push(
+                        &mut demand,
+                        &mut in_work,
+                        &mut work,
+                        V::Inst(i),
+                        Facts::NONE,
+                    );
                 }
             }
             if let Some(Term::CondBr(c, ..)) = self.blocks[b].term {
@@ -394,7 +400,9 @@ impl Module {
 
         while let Some(i) = work.pop() {
             in_work[i as usize] = false;
-            let Some(d) = demand[i as usize] else { continue };
+            let Some(d) = demand[i as usize] else {
+                continue;
+            };
             if let Some((a, b)) = is_i1_and(self, i) {
                 let (first, second) = if a <= b { (a, b) } else { (b, a) };
                 push(&mut demand, &mut in_work, &mut work, first, d);
@@ -406,7 +414,13 @@ impl Module {
                 &Op::Select(c, t, f) => {
                     if let Some(want) = implied_cond(self, c, &d) {
                         push(&mut demand, &mut in_work, &mut work, c, Facts::NONE);
-                        push(&mut demand, &mut in_work, &mut work, if want { t } else { f }, d);
+                        push(
+                            &mut demand,
+                            &mut in_work,
+                            &mut work,
+                            if want { t } else { f },
+                            d,
+                        );
                     } else {
                         push(&mut demand, &mut in_work, &mut work, c, d);
                         let td = arm_true(&self.insts, d, c);
@@ -460,7 +474,9 @@ impl Module {
         for &b in &tree.order {
             for n in 0..self.blocks[b].phis.len() {
                 let p = self.blocks[b].phis[n];
-                let Some(d) = demand[p as usize] else { continue };
+                let Some(d) = demand[p as usize] else {
+                    continue;
+                };
                 let pd = d.filter_dom(&def_block, &tree.idom, b);
                 if !pd.known() {
                     continue;
@@ -485,10 +501,15 @@ impl Module {
         for &b in tree.order.iter().rev() {
             for n in (0..self.blocks[b].body.len()).rev() {
                 let i = self.blocks[b].body[n];
-                let Some(d) = demand[i as usize] else { continue };
+                let Some(d) = demand[i as usize] else {
+                    continue;
+                };
                 if let Some((a, b2)) = is_i1_and(self, i) {
-                    let (a_first, first, second) =
-                        if a <= b2 { (true, a, b2) } else { (false, b2, a) };
+                    let (a_first, first, second) = if a <= b2 {
+                        (true, a, b2)
+                    } else {
+                        (false, b2, a)
+                    };
                     let sd = arm_true(&self.insts, d, first);
                     let nfirst = subst(self, first, &d);
                     let nsecond = subst(self, second, &sd);
@@ -577,7 +598,9 @@ mod tests {
     }
 
     fn op(m: &Module, v: V) -> Op {
-        let V::Inst(i) = v else { panic!("not an instruction") };
+        let V::Inst(i) = v else {
+            panic!("not an instruction")
+        };
         m.insts[i as usize].op.clone()
     }
 
@@ -644,7 +667,9 @@ mod tests {
         m.store(b, ptr, guarded);
         m.terminate(b, Term::Ret);
         assert!(run(&mut m));
-        assert!(matches!(op(&m, outer), Op::Select(cc, t, f) if cc == either && t == zero && f == y));
+        assert!(
+            matches!(op(&m, outer), Op::Select(cc, t, f) if cc == either && t == zero && f == y)
+        );
         assert!(matches!(op(&m, guarded), Op::Select(cc, t, f) if cc == c && t == x && f == zero));
     }
 
@@ -825,7 +850,15 @@ mod tests {
         let inner = m.select(b, guard, x, y);
         let sum = m.bin(b, Bin::Add, inner, one);
         let float = m.cast(b, Cast::Bitcast, sum, f32t);
-        let deriv = dx(&mut m, b, "dx.op.unary.f32", Attr::ReadNone, f32t, 83, &[float]);
+        let deriv = dx(
+            &mut m,
+            b,
+            "dx.op.unary.f32",
+            Attr::ReadNone,
+            f32t,
+            83,
+            &[float],
+        );
         let bits = m.cast(b, Cast::Bitcast, deriv, i32t);
         let result = m.select(b, guard, bits, x);
         m.store(b, ptr, result);
@@ -849,7 +882,15 @@ mod tests {
         let inner = m.select(b, guard, x, y);
         let float = m.cast(b, Cast::Bitcast, inner, f32t);
         // `Saturate` (7): per lane.
-        let sat = dx(&mut m, b, "dx.op.unary.f32", Attr::ReadNone, f32t, 7, &[float]);
+        let sat = dx(
+            &mut m,
+            b,
+            "dx.op.unary.f32",
+            Attr::ReadNone,
+            f32t,
+            7,
+            &[float],
+        );
         let bits = m.cast(b, Cast::Bitcast, sat, i32t);
         let result = m.select(b, guard, bits, x);
         m.store(b, ptr, result);

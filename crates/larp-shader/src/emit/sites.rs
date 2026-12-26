@@ -80,10 +80,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use std::collections::{HashMap, HashSet};
 
+use crate::ShaderError;
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
 use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, Bools, Structured};
-use crate::ShaderError;
 
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
@@ -125,7 +125,11 @@ const fn ray_s(reg: u8) -> u16 {
 
 /// The register an element of [`Site::ray`] names.
 pub(crate) fn ray_reg(r: u16) -> Reg {
-    if r & RAY_SGPR != 0 { Reg::S(r as u8) } else { Reg::V(r as u8) }
+    if r & RAY_SGPR != 0 {
+        Reg::S(r as u8)
+    } else {
+        Reg::V(r as u8)
+    }
 }
 
 /// A heap-selected view. The proof checks its dynamic resource address.
@@ -196,7 +200,14 @@ pub(crate) enum Meaning {
 impl Meaning {
     /// Whether the query reads the register's value at E (the value it keeps on a miss).
     fn reads_entry(self) -> bool {
-        matches!(self, Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ | Meaning::Stack)
+        matches!(
+            self,
+            Meaning::CommittedTOrEntry
+                | Meaning::HitKind
+                | Meaning::BaryI
+                | Meaning::BaryJ
+                | Meaning::Stack
+        )
     }
 
     /// A node pointer (or a node offset): read only by the status test and address
@@ -340,7 +351,10 @@ pub(crate) enum Tmin {
     Const(f32),
     /// A VGPR the walk does not write, which the walk's triangle test (the instruction at
     /// `test`, in W) compares t against: its value at E.
-    Reg { reg: u8, test: usize },
+    Reg {
+        reg: u8,
+        test: usize,
+    },
 }
 
 /// One query site of a program.
@@ -443,7 +457,9 @@ impl Site {
 
     /// The site and the other sites of its group, in order.
     fn members(&self, k: usize) -> Vec<usize> {
-        let mut g: Vec<usize> = std::iter::once(k).chain(self.group.iter().copied()).collect();
+        let mut g: Vec<usize> = std::iter::once(k)
+            .chain(self.group.iter().copied())
+            .collect();
         g.sort_unstable();
         g.dedup();
         g
@@ -467,7 +483,11 @@ impl Site {
     pub(crate) fn extended_fields(&self) -> bool {
         use Meaning::*;
         self.needs_positions()
-            || (self.opaque_query() && self.outputs.iter().any(|o| matches!(o.1, Instance | HitKind | BaryI | BaryJ)))
+            || (self.opaque_query()
+                && self
+                    .outputs
+                    .iter()
+                    .any(|o| matches!(o.1, Instance | HitKind | BaryI | BaryJ)))
     }
 
     /// Only these queries need the position pool and instance array. A site
@@ -486,31 +506,53 @@ impl Site {
         }
         // (or of the entry the site finder is having checked: [`FOUND`])
         let own = |e: &&'static Entry| e.sites.iter().any(|s| std::ptr::eq(s, self));
-        let Some(entry) = table().iter().find(own).or_else(|| FOUND.with(std::cell::Cell::get).filter(|e| own(e))) else {
+        let Some(entry) = table()
+            .iter()
+            .find(own)
+            .or_else(|| FOUND.with(std::cell::Cell::get).filter(|e| own(e)))
+        else {
             return Vec::new();
         };
-        self.group.iter().filter_map(|&k| entry.sites.get(k)).collect()
+        self.group
+            .iter()
+            .filter_map(|&k| entry.sites.get(k))
+            .collect()
     }
 
     /// Its committed field registers.
     pub(crate) fn committed_field_count(&self) -> u8 {
-        if self.extended_fields() { EXTENDED_FIELD_REGS } else { FIELD_REGS }
+        if self.extended_fields() {
+            EXTENDED_FIELD_REGS
+        } else {
+            FIELD_REGS
+        }
     }
 
     /// The outputs whose value at E the query keeps on a miss.
     fn entry_outputs(&self) -> Vec<Reg> {
-        self.outputs.iter().filter(|o| o.1.reads_entry()).map(|o| Reg::V(o.0)).collect()
+        self.outputs
+            .iter()
+            .filter(|o| o.1.reads_entry())
+            .map(|o| Reg::V(o.0))
+            .collect()
     }
 
     /// Whether the query's committed t is an output.
     pub(crate) fn needs_t(&self) -> bool {
-        self.outputs.iter().any(|o| o.1 == Meaning::CommittedTOrEntry)
+        self.outputs
+            .iter()
+            .any(|o| o.1 == Meaning::CommittedTOrEntry)
     }
 
     /// The registers the query reads besides EXEC: the ray, t min's register, and the
     /// outputs whose value at E it gives on a miss.
     fn inputs(&self) -> Vec<Reg> {
-        dedup(self.ray_inputs().into_iter().chain(self.entry_outputs()).collect())
+        dedup(
+            self.ray_inputs()
+                .into_iter()
+                .chain(self.entry_outputs())
+                .collect(),
+        )
     }
 }
 
@@ -574,9 +616,20 @@ fn table() -> &'static [Entry] {
         if read.is_empty() && !only {
             return LISTED;
         }
-        let copy = |e: &Entry| Entry { hash: e.hash, unread: e.unread, own_lanes: e.own_lanes, unrolled: e.unrolled, sites: e.sites };
-        let mut all: Vec<Entry> = if only { Vec::new() } else { LISTED.iter().map(copy).collect() };
-        let mut remaining = RT_COUNTS as usize / 4 - all.iter().map(|e| e.sites.len()).sum::<usize>();
+        let copy = |e: &Entry| Entry {
+            hash: e.hash,
+            unread: e.unread,
+            own_lanes: e.own_lanes,
+            unrolled: e.unrolled,
+            sites: e.sites,
+        };
+        let mut all: Vec<Entry> = if only {
+            Vec::new()
+        } else {
+            LISTED.iter().map(copy).collect()
+        };
+        let mut remaining =
+            RT_COUNTS as usize / 4 - all.iter().map(|e| e.sites.len()).sum::<usize>();
         for e in read {
             if let Err(why) = host_compatible(&e) {
                 note(e.hash, &why);
@@ -655,7 +708,12 @@ pub const USER_RTAS: u32 = 0x105;
 pub fn counter_site(n: usize) -> Option<(u64, usize, usize, usize)> {
     table()
         .iter()
-        .flat_map(|e| e.sites.iter().enumerate().map(move |(k, s)| (e.hash, k, e.sites.len(), s.entry)))
+        .flat_map(|e| {
+            e.sites
+                .iter()
+                .enumerate()
+                .map(move |(k, s)| (e.hash, k, e.sites.len(), s.entry))
+        })
         .nth(n)
 }
 
@@ -679,7 +737,9 @@ pub fn listed(hash: u64) -> bool {
 /// Whether the program with this hash has a site with a candidate body: its translation
 /// counts in diagnostics builds ([`counted`]).
 pub fn has_bodies(hash: u64) -> bool {
-    table().iter().any(|e| e.hash == hash && e.sites.iter().any(|s| !s.opaque_query()))
+    table()
+        .iter()
+        .any(|e| e.hash == hash && e.sites.iter().any(|s| !s.opaque_query()))
 }
 
 /// The place in the table (below [`PROGRAMS`]) of the program with this hash.
@@ -709,7 +769,9 @@ pub fn view_slot(n: u32) -> Option<u32> {
         let len = e.sites.len() as u32;
         if n < first + len {
             let views = program_views(e.sites);
-            return views.iter().take(usize::from(RTAS_VIEWS))
+            return views
+                .iter()
+                .take(usize::from(RTAS_VIEWS))
                 .position(|&v| v == e.sites[(n - first) as usize].view)
                 .map(|k| k as u32);
         }
@@ -732,19 +794,29 @@ fn program_views(sites: &[Site]) -> Vec<usize> {
 /// Whether this program needs the host to retain the structures shown by
 /// the view heap at each bind, like a replacement with a `heap` line.
 pub fn heap_views(hash: u64) -> bool {
-    table().iter().any(|e| e.hash == hash && e.sites.iter().any(Site::heap_view))
+    table()
+        .iter()
+        .any(|e| e.hash == hash && e.sites.iter().any(Site::heap_view))
 }
 
 /// A site ordinal identifies the entry for a substituted program.
 #[allow(dead_code)]
 pub(crate) fn first_synthetic(p: &Program) -> Option<u32> {
-    p.blocks.iter().flat_map(|b| &b.insts).find_map(|i| Synthetic::of(&i.machine)).map(|s| s.site)
+    p.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|i| Synthetic::of(&i.machine))
+        .map(|s| s.site)
 }
 
 /// The descriptor load replaced by a heap RTAS handle has no scalar data output.
 #[allow(dead_code)]
 pub(crate) fn heap_view_load(ordinal: u32, offset: usize) -> bool {
-    program_of(ordinal).is_some_and(|(_, sites)| sites.iter().any(|s| s.heap_view() && s.view_load() == offset))
+    program_of(ordinal).is_some_and(|(_, sites)| {
+        sites
+            .iter()
+            .any(|s| s.heap_view() && s.view_load() == offset)
+    })
 }
 
 /// Whether the substituted entry makes this first-lane read lane-local.
@@ -766,7 +838,11 @@ pub(crate) fn own_lane_read(ordinal: u32, offset: usize) -> bool {
 /// that loads one descriptor again before each walk traces one view), or, where it is not
 /// found at a fixed place, the load itself. The lowering numbers the views the same way, by
 /// the descriptor's root slot and dword ([`crate::emit`]'s ray queries).
-fn view_descriptors(sites: &[Site], p: &Program, res: Option<&crate::resource::Resources>) -> Vec<(usize, u32)> {
+fn view_descriptors(
+    sites: &[Site],
+    p: &Program,
+    res: Option<&crate::resource::Resources>,
+) -> Vec<(usize, u32)> {
     let mut out: Vec<(usize, u32)> = Vec::new();
     // (a view from the view heap takes no structure slot)
     for site in sites.iter().filter(|s| !s.heap_view()) {
@@ -803,7 +879,11 @@ pub fn is_rtas_slot(slot: u8) -> bool {
 
 /// The ordinal of the first site of the program with this hash.
 pub(super) fn first_ordinal(hash: u64) -> u32 {
-    table().iter().take_while(|e| e.hash != hash).map(|e| e.sites.len() as u32).sum()
+    table()
+        .iter()
+        .take_while(|e| e.hash != hash)
+        .map(|e| e.sites.len() as u32)
+        .sum()
 }
 
 /// Of [`crate::emit::rules_for`]: the sites of the program with this hash as [`plan`] finds
@@ -812,7 +892,14 @@ pub(super) fn first_ordinal(hash: u64) -> u32 {
 /// entries before it (a release build reads an ordinal only to find the site again). Whether the
 /// program is listed.
 pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
-    let Some(Entry { hash: _, unread, own_lanes, unrolled, sites }) = table().iter().find(|e| e.hash == hash) else {
+    let Some(Entry {
+        hash: _,
+        unread,
+        own_lanes,
+        unrolled,
+        sites,
+    }) = table().iter().find(|e| e.hash == hash)
+    else {
         return false;
     };
     // Shared spare registers, lane flags and groups.
@@ -835,7 +922,23 @@ pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
 }
 
 fn feed_site(f: &mut super::by_hash::Feed, s: &Site) {
-    let Site { entry, exit, test, bottom, ray, view, roots, flags, lane_flags, mask, tmin, outputs, loads, body, group } = s;
+    let Site {
+        entry,
+        exit,
+        test,
+        bottom,
+        ray,
+        view,
+        roots,
+        flags,
+        lane_flags,
+        mask,
+        tmin,
+        outputs,
+        loads,
+        body,
+        group,
+    } = s;
     let at = |f: &mut super::by_hash::Feed, at: &Option<usize>| match at {
         None => f.u64(0),
         Some(at) => {
@@ -900,7 +1003,15 @@ fn feed_site(f: &mut super::by_hash::Feed, s: &Site) {
     });
     match body {
         None => f.u64(0),
-        Some(Body { c, j, decision, commit, candidates, loads, scalars }) => {
+        Some(Body {
+            c,
+            j,
+            decision,
+            commit,
+            candidates,
+            loads,
+            scalars,
+        }) => {
             f.u64(1);
             f.usize(*c);
             f.usize(*j);
@@ -1003,7 +1114,12 @@ impl Synthetic {
             return None;
         }
         let kind = *KINDS.get(w[2] as usize)?;
-        Some(Synthetic { kind, site: w[3], spare: w[4] as u8, fields: w[5] as u8 })
+        Some(Synthetic {
+            kind,
+            site: w[3],
+            spare: w[4] as u8,
+            fields: w[5] as u8,
+        })
     }
 
     fn machine(self, offset: usize) -> Instruction {
@@ -1012,7 +1128,14 @@ impl Synthetic {
             offset,
             encoding: Encoding::Vop1,
             opcode: 0,
-            words: vec![VNOP, MARK, kind, self.site, u32::from(self.spare), u32::from(self.fields)],
+            words: vec![
+                VNOP,
+                MARK,
+                kind,
+                self.site,
+                u32::from(self.spare),
+                u32::from(self.fields),
+            ],
         }
     }
 
@@ -1028,7 +1151,9 @@ impl Synthetic {
 
     /// The candidate's field registers.
     pub(crate) fn candidate_fields(self) -> Vec<Reg> {
-        (0..FIELD_REGS).map(|k| Reg::V(self.spare + CANDIDATE_FIELDS + k)).collect()
+        (0..FIELD_REGS)
+            .map(|k| Reg::V(self.spare + CANDIDATE_FIELDS + k))
+            .collect()
     }
 
     /// The committed hit's field registers ([`Site::committed_field_count`]).
@@ -1046,10 +1171,17 @@ impl Synthetic {
     /// Registers read and written (the IR's effects; a VGPR written is read too, for the
     /// lanes that keep it).
     pub(crate) fn effects(self, lanes: u8) -> (Vec<Reg>, Vec<Reg>) {
-        let Some(site) = site(self.site) else { return (Vec::new(), Vec::new()) };
+        let Some(site) = site(self.site) else {
+            return (Vec::new(), Vec::new());
+        };
         let outputs = || site.outputs.iter().map(|o| Reg::V(o.0));
         let committed = || outputs().chain(self.committed_fields()).collect::<Vec<_>>();
-        let reads_and = |w: &[Reg]| -> Vec<Reg> { self.operand_reads(lanes).into_iter().chain(w.iter().copied()).collect() };
+        let reads_and = |w: &[Reg]| -> Vec<Reg> {
+            self.operand_reads(lanes)
+                .into_iter()
+                .chain(w.iter().copied())
+                .collect()
+        };
         let (reads, writes) = match self.kind {
             Kind::Query if site.extended_fields() => {
                 let writes = committed();
@@ -1063,10 +1195,20 @@ impl Synthetic {
             Kind::Init => (Vec::new(), self.spares()),
             Kind::Trace => (self.operand_reads(lanes), vec![self.proceed_count()]),
             Kind::Commit => (self.operand_reads(lanes), Vec::new()),
-            Kind::Proceed => (reads_and(&[self.proceed()]), vec![self.proceed(), self.proceed_count()]),
+            Kind::Proceed => (
+                reads_and(&[self.proceed()]),
+                vec![self.proceed(), self.proceed_count()],
+            ),
             Kind::Candidate => {
-                let writes: Vec<_> = site.body.iter()
-                    .flat_map(|b| b.candidates.iter().map(|c| Reg::V(c.0)).chain(b.scalars.iter().map(|c| Reg::S(c.0))))
+                let writes: Vec<_> = site
+                    .body
+                    .iter()
+                    .flat_map(|b| {
+                        b.candidates
+                            .iter()
+                            .map(|c| Reg::V(c.0))
+                            .chain(b.scalars.iter().map(|c| Reg::S(c.0)))
+                    })
                     .chain(self.candidate_fields())
                     .collect();
                 (reads_and(&writes), writes)
@@ -1082,7 +1224,9 @@ impl Synthetic {
     /// [`crate::ir::operand_reads`]: its reads without the old value of a register it
     /// only writes.
     pub(crate) fn operand_reads(self, lanes: u8) -> Vec<Reg> {
-        let Some(site) = site(self.site) else { return Vec::new() };
+        let Some(site) = site(self.site) else {
+            return Vec::new();
+        };
         let exec = (0..lanes).map(|i| Reg::S(EXEC + i));
         match self.kind {
             Kind::Query => dedup(site.inputs().into_iter().chain(exec).collect()),
@@ -1134,7 +1278,12 @@ struct Planned {
 
 impl Planned {
     fn synthetic(&self, kind: Kind) -> Synthetic {
-        Synthetic { kind, site: self.ordinal, spare: self.spare, fields: self.fields }
+        Synthetic {
+            kind,
+            site: self.ordinal,
+            spare: self.spare,
+            fields: self.fields,
+        }
     }
 }
 
@@ -1168,7 +1317,11 @@ impl Plan {
 /// listed; otherwise the plan, or the name of the first check that failed.
 /// With the plan, the program it is for where that is not `p`: `p` with the entry's loops
 /// taken pass by pass ([`unrolled`]).
-pub(crate) fn plan(hash: u64, native: &crate::NativeProgram, p: &Program) -> Option<Result<(Plan, Option<Program>), String>> {
+pub(crate) fn plan(
+    hash: u64,
+    native: &crate::NativeProgram,
+    p: &Program,
+) -> Option<Result<(Plan, Option<Program>), String>> {
     let entry = table().iter().find(|e| e.hash == hash)?;
     // The finder can prove and export sites for newer backends too. Never
     // submit a partially supported entry to the current DXIL emitter.
@@ -1239,8 +1392,12 @@ fn host_bindings(entry: &Entry) -> Result<(), String> {
 }
 
 fn check_parameters(entry: &Entry) -> Result<(), String> {
-    const SUPPORTED: u32 = FORCE_OPAQUE | FORCE_NON_OPAQUE | ACCEPT_FIRST_HIT_AND_END_SEARCH
-        | CULL_BACK_FACING_TRIANGLES | CULL_FRONT_FACING_TRIANGLES | CULL_NON_OPAQUE
+    const SUPPORTED: u32 = FORCE_OPAQUE
+        | FORCE_NON_OPAQUE
+        | ACCEPT_FIRST_HIT_AND_END_SEARCH
+        | CULL_BACK_FACING_TRIANGLES
+        | CULL_FRONT_FACING_TRIANGLES
+        | CULL_NON_OPAQUE
         | SKIP_PROCEDURAL_PRIMITIVES;
     for site in entry.sites {
         let conflicting = |pair| site.flags & pair == pair;
@@ -1304,7 +1461,10 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         };
         walks.push(w);
         ranges.push(range.clone());
-        let (e, x) = (block_at(p, site.entry).unwrap_or(0), block_at(p, site.exit).unwrap_or(0));
+        let (e, x) = (
+            block_at(p, site.entry).unwrap_or(0),
+            block_at(p, site.exit).unwrap_or(0),
+        );
         sites.push(Planned {
             ordinal: first + k as u32,
             site,
@@ -1320,14 +1480,24 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
     // Each of the lanes' own reads the entry lists is one in a candidate body the lowering
     // emits (where [`own_lane_check`] proved it): run once per instance, or per lane.
     let emitted = |b: usize, i: usize| {
-        entry.sites.iter().zip(&ranges).any(|(s, r)| !s.opaque_query() && r.as_ref().is_some_and(|r| r.contains(b, i)))
+        entry
+            .sites
+            .iter()
+            .zip(&ranges)
+            .any(|(s, r)| !s.opaque_query() && r.as_ref().is_some_and(|r| r.contains(b, i)))
     };
     for &o in entry.own_lanes {
         let inside = unique_inst(p, o).is_some_and(|(b, i)| emitted(b, i));
         // (not at C, where the substitution puts reads of its own)
-        let at_c = entry.sites.iter().filter_map(|s| s.body.as_ref()).any(|b| b.c == o);
+        let at_c = entry
+            .sites
+            .iter()
+            .filter_map(|s| s.body.as_ref())
+            .any(|b| b.c == o);
         if !inside || at_c {
-            return Err(format!("the lane's own read listed at {o:#x} is not one in a candidate body"));
+            return Err(format!(
+                "the lane's own read listed at {o:#x} is not one in a candidate body"
+            ));
         }
     }
     // Two sites must not share blocks.
@@ -1362,17 +1532,28 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         }
     }
     if view_descriptors(entry.sites, p, res.as_ref()).len() > usize::from(RTAS_VIEWS) {
-        return Err(format!("more structure views than the {RTAS_VIEWS} structure slots"));
+        return Err(format!(
+            "more structure views than the {RTAS_VIEWS} structure slots"
+        ));
     }
     // A view from the view heap: a descriptor the program picks from it by an index it computes,
     // as resource tracking finds the load. (Each program with one also traces a view from a
     // table: the host knows a translation that substituted its walks by the structure slot it
     // binds, [`heap_views`].)
-    for (k, site) in entry.sites.iter().enumerate().filter(|(_, s)| s.heap_view()) {
+    for (k, site) in entry
+        .sites
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.heap_view())
+    {
         let heap = unique_inst(p, site.view_load())
             .and_then(|at| res.as_ref()?.scalar.iter().find(|s| s.0 == at).map(|s| s.1))
             .is_some_and(|a| {
-                a.dynamic.is_some() && native.layout.get(a.param).is_some_and(|rp| rp.root == crate::RootType::ResourceHeap)
+                a.dynamic.is_some()
+                    && native
+                        .layout
+                        .get(a.param)
+                        .is_some_and(|rp| rp.root == crate::RootType::ResourceHeap)
             });
         if !heap {
             return Err(format!(
@@ -1401,7 +1582,9 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
     // The reads the entry makes each lane's own, in any body (checked above): each lane's own.
     for &o in entry.own_lanes {
         if let Some((b, i)) = unique_inst(p, o) {
-            lanes.own.extend(p.blocks[b].insts[i].writes.iter().map(|w| w.1));
+            lanes
+                .own
+                .extend(p.blocks[b].insts[i].writes.iter().map(|w| w.1));
         }
     }
     let checked = lane_checks(entry, p, &mut lanes, &walks, &ends, &ranges);
@@ -1411,7 +1594,10 @@ fn check_all(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         return Err(TOO_LARGE.into());
     }
     checked?;
-    Ok(Plan { sites, spares: reserved })
+    Ok(Plan {
+        sites,
+        spares: reserved,
+    })
 }
 
 /// Whether the site writes committed field registers: one with a candidate body (at X', or its
@@ -1443,11 +1629,17 @@ fn group_check(sites: &[Site]) -> Result<(), String> {
             }
         }
         // (a site without a body that gives extended fields writes them all at its query at E)
-        if g.iter().any(|&m| !sites[m].loads.is_empty()) && g.iter().any(|&m| !writes_fields(&sites[m])) {
-            return Err(at("committed field loads with a site that writes no field registers (no candidate body, no extended fields)"));
+        if g.iter().any(|&m| !sites[m].loads.is_empty())
+            && g.iter().any(|&m| !writes_fields(&sites[m]))
+        {
+            return Err(at(
+                "committed field loads with a site that writes no field registers (no candidate body, no extended fields)",
+            ));
         }
         // (the group's block holds one set of committed fields)
-        if g.iter().any(|&m| sites[m].extended_fields() != site.extended_fields()) {
+        if g.iter()
+            .any(|&m| sites[m].extended_fields() != site.extended_fields())
+        {
             return Err(at("one site gives extended fields and another does not"));
         }
     }
@@ -1464,7 +1656,10 @@ fn group_check(sites: &[Site]) -> Result<(), String> {
 /// lists loads, and a program with one takes the shared registers too. Nothing past v255.
 fn spares_of(sites: &[Site], base: u16) -> Result<(Vec<u8>, u8), String> {
     let mut fields = vec![0u16; sites.len()];
-    if sites.iter().all(|s| s.body.is_none() && !s.extended_fields()) {
+    if sites
+        .iter()
+        .all(|s| s.body.is_none() && !s.extended_fields())
+    {
         return Ok((vec![0; sites.len()], 0));
     }
     let mut next = base + u16::from(SHARED_SPARES);
@@ -1489,9 +1684,15 @@ fn spares_of(sites: &[Site], base: u16) -> Result<(Vec<u8>, u8), String> {
         }
     }
     if next > 256 {
-        return Err(format!("no spare VGPR for the queries: {} from v{base}", next - base));
+        return Err(format!(
+            "no spare VGPR for the queries: {} from v{base}",
+            next - base
+        ));
     }
-    Ok((fields.into_iter().map(|f| f as u8).collect(), (next - base) as u8))
+    Ok((
+        fields.into_iter().map(|f| f as u8).collect(),
+        (next - base) as u8,
+    ))
 }
 
 /// Whether `r` is (a register of) EXEC: in a wave64 program, either of its pair.
@@ -1510,7 +1711,9 @@ fn whole_waves(threads: u32) -> Result<(), String> {
     if threads <= 32 || threads % 64 == 0 {
         return Ok(());
     }
-    Err(format!("wave64: a thread group of {threads} threads ends in a part of a console wave (the two host waves of a partial wave)"))
+    Err(format!(
+        "wave64: a thread group of {threads} threads ends in a part of a console wave (the two host waves of a partial wave)"
+    ))
 }
 
 /// The body of a wave64 site with a candidate body, kept inside the per-lane `Proceed` loop
@@ -1531,12 +1734,19 @@ fn whole_waves(threads: u32) -> Result<(), String> {
 /// [`check_body`]; a lane mask read as data there the lowering refuses where not every lane
 /// runs; and the lowering refuses any meeting that would still fall inside such a loop,
 /// [`candidate_loops`].)
-fn wave64_body_check(p: &Program, range: &Range, own: &[Value], listed: &[usize]) -> Result<(), String> {
+fn wave64_body_check(
+    p: &Program,
+    range: &Range,
+    own: &[Value],
+    listed: &[usize],
+) -> Result<(), String> {
     if range.waterfall {
         return Err("wave64: a body run once per instance (its first lane is the console wave's, which the two host waves would exchange inside the candidate loop)".into());
     }
     let opens = |read: &Inst| {
-        p.blocks.iter().enumerate().any(|(b, block)| block.insts.iter().any(|i| std::ptr::eq(i, read)) && lane_loop(p, b, read))
+        p.blocks.iter().enumerate().any(|(b, block)| {
+            block.insts.iter().any(|i| std::ptr::eq(i, read)) && lane_loop(p, b, read)
+        })
     };
     if let Some(read) = range_insts(p, range).find(|i| {
         i.name() == "v_readfirstlane_b32"
@@ -1567,20 +1777,34 @@ pub(crate) fn candidate_loops(p: &Program) -> Vec<bool> {
         index[b] = k;
     }
     for (h, block) in p.blocks.iter().enumerate() {
-        let head = block.insts.iter().any(|i| Synthetic::of(&i.machine).is_some_and(|s| s.kind == Kind::Proceed));
+        let head = block
+            .insts
+            .iter()
+            .any(|i| Synthetic::of(&i.machine).is_some_and(|s| s.kind == Kind::Proceed));
         if !head || index[h] == usize::MAX {
             continue;
         }
         inside[h] = true;
         // (a back edge: from a block not before P in reverse postorder)
-        let mut work: Vec<usize> = block.preds.iter().copied().filter(|&q| index[q] != usize::MAX && index[q] >= index[h]).collect();
+        let mut work: Vec<usize> = block
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| index[q] != usize::MAX && index[q] >= index[h])
+            .collect();
         let mut seen = vec![false; n];
         while let Some(b) = work.pop() {
             if b == h || std::mem::replace(&mut seen[b], true) {
                 continue;
             }
             inside[b] = true;
-            work.extend(p.blocks[b].preds.iter().copied().filter(|&q| index[q] != usize::MAX));
+            work.extend(
+                p.blocks[b]
+                    .preds
+                    .iter()
+                    .copied()
+                    .filter(|&q| index[q] != usize::MAX),
+            );
         }
     }
     inside
@@ -1590,7 +1814,11 @@ pub(crate) fn candidate_loops(p: &Program) -> Vec<bool> {
 /// registers, per site the registers its walk defines that a lane may read after X, and those the
 /// walk outside the body defines that the body reads: what [`lane_checks`]' check 4 would demand
 /// be listed. The same analysis, asked instead of checked.
-fn live_sets(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Result<Vec<(Vec<Reg>, Vec<Reg>)>, String> {
+fn live_sets(
+    entry: &Entry,
+    native: &crate::NativeProgram,
+    p: &Program,
+) -> Result<Vec<(Vec<Reg>, Vec<Reg>)>, String> {
     let st = crate::structure::structure(p).map_err(|e| format!("structurisation: {e}"))?;
     let res = crate::resource::track(p, &native.layout, native.stage, Some(&st)).ok();
     let mut walks: Vec<Vec<bool>> = Vec::new();
@@ -1640,7 +1868,10 @@ fn live_sets(entry: &Entry, native: &crate::NativeProgram, p: &Program) -> Resul
         let mut into = Vec::new();
         if let Some(range) = &end.body {
             for (r, reads) in &at_c[k] {
-                if !is_exec(p, *r) && defined.contains(r) && reads.keys().any(|&b| b == ANYWHERE || range.blocks[b]) {
+                if !is_exec(p, *r)
+                    && defined.contains(r)
+                    && reads.keys().any(|&b| b == ANYWHERE || range.blocks[b])
+                {
                     into.push(*r);
                 }
             }
@@ -1691,7 +1922,11 @@ fn lane_checks(
         let x = x_reach(lanes, k, end.x);
         let unread = |r: &Reg| matches!(r, Reg::V(v) if entry.unread.contains(v));
         let read = live[end.x].iter().find(|(r, reads)| {
-            !is_exec(p, **r) && defined.contains(r) && !end.site.output(**r) && !unread(r) && may_read(lanes, x, reads)
+            !is_exec(p, **r)
+                && defined.contains(r)
+                && !end.site.output(**r)
+                && !unread(r)
+                && may_read(lanes, x, reads)
         });
         if let Some((r, _)) = read {
             return Err(format!(
@@ -1708,7 +1943,11 @@ fn lane_checks(
                     // (an entry's unread register: its reads of other lanes are those after X)
                     && reads.keys().any(|&b| b == ANYWHERE && !unread(r) || b != ANYWHERE && range.blocks[b])
             };
-            if let Some(r) = at_c[k].iter().find(|(r, reads)| into(r, reads)).map(|(r, _)| r) {
+            if let Some(r) = at_c[k]
+                .iter()
+                .find(|(r, reads)| into(r, reads))
+                .map(|(r, _)| r)
+            {
                 return Err(format!(
                     "site {k} (E {:#x}): live into the body: {r:?}, which the walk defines, is read in the body and is not a candidate register",
                     end.site.entry
@@ -1719,30 +1958,63 @@ fn lane_checks(
     // A node pointer a walk leaves is read after X only by the committed-status test
     // and, in a program that lists field loads, by address arithmetic ([`memory_check`]
     // follows where that goes).
-    let fields = entry.sites.iter().any(|s| !s.loads.is_empty() || s.body.is_some());
+    let fields = entry
+        .sites
+        .iter()
+        .any(|s| !s.loads.is_empty() || s.body.is_some());
     let pointers: HashSet<Reg> = entry
         .sites
         .iter()
-        .flat_map(|s| s.outputs.iter().filter(|o| o.1.pointer()).map(|o| Reg::V(o.0)))
+        .flat_map(|s| {
+            s.outputs
+                .iter()
+                .filter(|o| o.1.pointer())
+                .map(|o| Reg::V(o.0))
+        })
         .collect();
     let skip = |inst: &Inst, r: Reg| {
         pointers.contains(&r)
-            && (status_test(inst, r) || fields && data_sources(inst).is_some_and(|d| d.contains(&r)))
+            && (status_test(inst, r)
+                || fields && data_sources(inst).is_some_and(|d| d.contains(&r)))
     };
     let other = lane_live_in(p, lanes, ends, &skip)?.0;
     for (k, end) in ends.iter().enumerate() {
         let site = end.site;
-        let hit: Vec<Reg> = site.outputs.iter().filter(|o| o.1 == Meaning::Hit).map(|o| Reg::V(o.0)).collect();
+        let hit: Vec<Reg> = site
+            .outputs
+            .iter()
+            .filter(|o| o.1 == Meaning::Hit)
+            .map(|o| Reg::V(o.0))
+            .collect();
         if hit.len() != 1 {
-            return Err(format!("site {k} (E {:#x}): not exactly one hit output", site.entry));
+            return Err(format!(
+                "site {k} (E {:#x}): not exactly one hit output",
+                site.entry
+            ));
         }
-        if site.outputs.iter().filter(|o| o.1 == Meaning::CommittedTOrEntry).count() > 1 {
-            return Err(format!("site {k} (E {:#x}): more than one committed-t output", site.entry));
+        if site
+            .outputs
+            .iter()
+            .filter(|o| o.1 == Meaning::CommittedTOrEntry)
+            .count()
+            > 1
+        {
+            return Err(format!(
+                "site {k} (E {:#x}): more than one committed-t output",
+                site.entry
+            ));
         }
         let x = x_reach(lanes, k, end.x);
         for &(reg, meaning) in site.outputs.iter().filter(|o| o.1.pointer()) {
-            if other[end.x].get(&Reg::V(reg)).is_some_and(|reads| may_read(lanes, x, reads)) {
-                let what = if meaning == Meaning::Hit { "hit" } else { "instance" };
+            if other[end.x]
+                .get(&Reg::V(reg))
+                .is_some_and(|reads| may_read(lanes, x, reads))
+            {
+                let what = if meaning == Meaning::Hit {
+                    "hit"
+                } else {
+                    "instance"
+                };
                 return Err(format!(
                     "site {k} (E {:#x}): {what} output {:?} may be read after X other than by the committed-status test",
                     site.entry,
@@ -1769,10 +2041,16 @@ fn lane_checks(
 fn meanings_check(site: &Site) -> Result<(), String> {
     use Meaning::*;
     let bad = match &site.body {
-        None if !site.extended_fields() => {
-            site.outputs.iter().find(|o| !matches!(o.1, Hit | Zero | CommittedTOrEntry | Stack)).map(|o| o.1)
-        }
-        None => site.outputs.iter().find(|o| matches!(o.1, T | Stack | Facing)).map(|o| o.1),
+        None if !site.extended_fields() => site
+            .outputs
+            .iter()
+            .find(|o| !matches!(o.1, Hit | Zero | CommittedTOrEntry | Stack))
+            .map(|o| o.1),
+        None => site
+            .outputs
+            .iter()
+            .find(|o| matches!(o.1, T | Stack | Facing))
+            .map(|o| o.1),
         Some(body) => site
             .outputs
             .iter()
@@ -1787,11 +2065,16 @@ fn meanings_check(site: &Site) -> Result<(), String> {
         return Err("meanings: field loads at a site without a candidate body".into());
     }
     if let Some(body) = &site.body
-        && (!site.extended_fields() && site.loads.iter().any(|l| l.1.extended()) || body.loads.iter().any(|l| l.1.extended()))
+        && (!site.extended_fields() && site.loads.iter().any(|l| l.1.extended())
+            || body.loads.iter().any(|l| l.1.extended()))
     {
         return Err("meanings: matrix or corner loads in a candidate body".into());
     }
-    let twice = |list: &[(u8, Meaning)]| list.iter().enumerate().any(|(i, a)| list[..i].iter().any(|b| b.0 == a.0));
+    let twice = |list: &[(u8, Meaning)]| {
+        list.iter()
+            .enumerate()
+            .any(|(i, a)| list[..i].iter().any(|b| b.0 == a.0))
+    };
     if twice(site.outputs) {
         return Err("meanings: an output listed twice".into());
     }
@@ -1800,7 +2083,10 @@ fn meanings_check(site: &Site) -> Result<(), String> {
             return Err("meanings: a candidate register listed twice".into());
         }
         if let Some(c) = body.candidates.iter().find(|c| site.output(Reg::V(c.0))) {
-            return Err(format!("meanings: v{} is both an output and a candidate register", c.0));
+            return Err(format!(
+                "meanings: v{} is both an output and a candidate register",
+                c.0
+            ));
         }
         if site.output(Reg::V(body.decision)) {
             return Err("meanings: the decision register is an output".into());
@@ -1814,8 +2100,15 @@ fn meanings_check(site: &Site) -> Result<(), String> {
         if twice(body.scalars) {
             return Err("meanings: a scalar candidate register listed twice".into());
         }
-        if let Some(c) = body.scalars.iter().find(|c| !matches!(c.1, Instance | Offset | Zero) || c.0 >= crate::ir::VCC) {
-            return Err(format!("meanings: the scalar candidate register s{} ({:?})", c.0, c.1));
+        if let Some(c) = body
+            .scalars
+            .iter()
+            .find(|c| !matches!(c.1, Instance | Offset | Zero) || c.0 >= crate::ir::VCC)
+        {
+            return Err(format!(
+                "meanings: the scalar candidate register s{} ({:?})",
+                c.0, c.1
+            ));
         }
     }
     if site.outputs.iter().any(|o| o.1 == Offset) {
@@ -1830,7 +2123,13 @@ fn unique_inst(p: &Program, offset: usize) -> Option<(usize, usize)> {
         .blocks
         .iter()
         .enumerate()
-        .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
+        .flat_map(|(b, block)| {
+            block
+                .insts
+                .iter()
+                .enumerate()
+                .map(move |(i, inst)| (b, i, inst))
+        })
         .filter(|(_, _, inst)| inst.machine.offset == offset)
         .map(|(b, i, _)| (b, i));
     let first = at.next()?;
@@ -1840,7 +2139,13 @@ fn unique_inst(p: &Program, offset: usize) -> Option<(usize, usize)> {
 /// The checks of a body: from C to J it is entered only at C and left only to J,
 /// inside the walk; it holds no node test and no LDS access; it writes its decision
 /// register and no output register. Its instructions.
-fn check_body(site: &Site, body: &Body, p: &Program, w: &[bool], own: &[usize]) -> Result<Range, String> {
+fn check_body(
+    site: &Site,
+    body: &Body,
+    p: &Program,
+    w: &[bool],
+    own: &[usize],
+) -> Result<Range, String> {
     check_body_in(site, body, p, w, own, true)
 }
 
@@ -1852,7 +2157,14 @@ fn body_range(site: &Site, body: &Body, p: &Program, w: &[bool]) -> Result<Range
     check_body_in(site, body, p, w, &[], false)
 }
 
-fn check_body_in(site: &Site, body: &Body, p: &Program, w: &[bool], own: &[usize], lanes: bool) -> Result<Range, String> {
+fn check_body_in(
+    site: &Site,
+    body: &Body,
+    p: &Program,
+    w: &[bool],
+    own: &[usize],
+    lanes: bool,
+) -> Result<Range, String> {
     // (a block's first instruction may be one the IR drops, `s_nop`: then the block's start)
     let at = |o: usize| unique_inst(p, o).or_else(|| block_at(p, o).map(|b| (b, 0)));
     let c = at(body.c).ok_or("body: no single instruction or block at C")?;
@@ -1894,11 +2206,21 @@ fn check_body_in(site: &Site, body: &Body, p: &Program, w: &[bool], own: &[usize
             }
         }
     }
-    let mut range = Range { c, j, blocks, waterfall: false };
+    let mut range = Range {
+        c,
+        j,
+        blocks,
+        waterfall: false,
+    };
     let r = &range;
     let insts = || {
         p.blocks.iter().enumerate().flat_map(move |(b, block)| {
-            block.insts.iter().enumerate().filter(move |(i, _)| r.contains(b, *i)).map(|(_, inst)| inst)
+            block
+                .insts
+                .iter()
+                .enumerate()
+                .filter(move |(i, _)| r.contains(b, *i))
+                .map(|(_, inst)| inst)
         })
     };
     for inst in insts() {
@@ -1910,14 +2232,27 @@ fn check_body_in(site: &Site, body: &Body, p: &Program, w: &[bool], own: &[usize
         }
         // (a scalar load or a first lane's read: the lanes run it together, by instance; a
         // body of one query at E is not emitted)
-        if matches!(inst.fields, Fields::Smem { .. }) && inst.name().contains("store") && !site.opaque_query() {
-            return Err(format!("body: a scalar store at {:#x}", inst.machine.offset));
+        if matches!(inst.fields, Fields::Smem { .. })
+            && inst.name().contains("store")
+            && !site.opaque_query()
+        {
+            return Err(format!(
+                "body: a scalar store at {:#x}",
+                inst.machine.offset
+            ));
         }
         if across_lanes(inst) && inst.name() != "v_readfirstlane_b32" && !site.opaque_query() {
-            return Err(format!("body: a cross-lane operation at {:#x} ({})", inst.machine.offset, inst.name()));
+            return Err(format!(
+                "body: a cross-lane operation at {:#x} ({})",
+                inst.machine.offset,
+                inst.name()
+            ));
         }
         if let Some(&(r, _)) = inst.writes.iter().find(|w| site.output(w.0)) {
-            return Err(format!("body: it writes the output {r:?} at {:#x}", inst.machine.offset));
+            return Err(format!(
+                "body: it writes the output {r:?} at {:#x}",
+                inst.machine.offset
+            ));
         }
     }
     if !insts().any(|i| i.write(Reg::V(body.decision)).is_some()) {
@@ -1928,7 +2263,8 @@ fn check_body_in(site: &Site, body: &Body, p: &Program, w: &[bool], own: &[usize
     // whose walks have a candidate at once, as the query's loop has them: no instance's)
     let waterfall = !site.opaque_query()
         && site.bottom.is_some()
-        && insts().any(|i| matches!(i.fields, Fields::Smem { .. }) || i.name() == "v_readfirstlane_b32");
+        && insts()
+            .any(|i| matches!(i.fields, Fields::Smem { .. }) || i.name() == "v_readfirstlane_b32");
     commit_check(body, p, &range)?;
     facing_check(body, p, &range)?;
     range.waterfall = waterfall;
@@ -1946,7 +2282,12 @@ fn check_body_in(site: &Site, body: &Body, p: &Program, w: &[bool], own: &[usize
 /// in ordered compares with 0 (`v_cmp_{lt,le,gt,ge}_f32` of it and the constant 0, neither
 /// modified): only its sign, which the query's 1.0 or -1.0 gives.
 fn facing_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
-    let facing: Vec<Reg> = body.candidates.iter().filter(|c| c.1 == Meaning::Facing).map(|c| Reg::V(c.0)).collect();
+    let facing: Vec<Reg> = body
+        .candidates
+        .iter()
+        .filter(|c| c.1 == Meaning::Facing)
+        .map(|c| Reg::V(c.0))
+        .collect();
     if facing.is_empty() {
         return Ok(());
     }
@@ -1956,28 +2297,48 @@ fn facing_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
         if range.phis(b) {
             own.extend(block.phis.iter().map(|ph| ph.value));
         }
-        for (_, inst) in block.insts.iter().enumerate().filter(|(i, _)| range.contains(b, *i)) {
+        for (_, inst) in block
+            .insts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| range.contains(b, *i))
+        {
             own.extend(inst.writes.iter().map(|w| w.1));
         }
     }
     for (b, block) in p.blocks.iter().enumerate() {
         // (a phi of the body that merges the value at C with others)
-        if range.phis(b) && block.phis.iter().any(|ph| facing.contains(&ph.reg) && ph.args.iter().any(|a| !own.contains(a))) {
+        if range.phis(b)
+            && block
+                .phis
+                .iter()
+                .any(|ph| facing.contains(&ph.reg) && ph.args.iter().any(|a| !own.contains(a)))
+        {
             return Err("body: a phi of the candidate's face".into());
         }
-        for (_, inst) in block.insts.iter().enumerate().filter(|(i, _)| range.contains(b, *i)) {
+        for (_, inst) in block
+            .insts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| range.contains(b, *i))
+        {
             // (a VALU instruction's sources; not a guarded write's old value, which no lane
             // it runs in keeps)
             let src: Option<Vec<Reg>> = match &inst.fields {
                 Fields::Valu(valu) => Some(valu.src.iter().flat_map(regs_of).collect()),
                 _ => None,
             };
-            let at_c = inst
-                .reads
-                .iter()
-                .any(|r| facing.contains(&r.0) && !own.contains(&r.1) && src.as_ref().is_none_or(|s| s.contains(&r.0)));
+            let at_c = inst.reads.iter().any(|r| {
+                facing.contains(&r.0)
+                    && !own.contains(&r.1)
+                    && src.as_ref().is_none_or(|s| s.contains(&r.0))
+            });
             if at_c && !sign_compare(inst, &facing) {
-                return Err(format!("body: {} at {:#x} reads the candidate's face other than by its sign", inst.name(), inst.machine.offset));
+                return Err(format!(
+                    "body: {} at {:#x} reads the candidate's face other than by its sign",
+                    inst.name(),
+                    inst.machine.offset
+                ));
             }
         }
     }
@@ -1990,7 +2351,13 @@ fn sign_compare(inst: &Inst, regs: &[Reg]) -> bool {
     let Fields::Valu(v) = &inst.fields else {
         return false;
     };
-    let ordered = ["v_cmp_lt_f32", "v_cmp_le_f32", "v_cmp_gt_f32", "v_cmp_ge_f32"].contains(&inst.name());
+    let ordered = [
+        "v_cmp_lt_f32",
+        "v_cmp_le_f32",
+        "v_cmp_gt_f32",
+        "v_cmp_ge_f32",
+    ]
+    .contains(&inst.name());
     let zero = |o: &Operand| matches!(o, Operand::Const(128)) || matches!(o, Operand::Literal(0));
     let reg = |o: &Operand| regs_of(o).len() == 1 && regs.contains(&regs_of(o)[0]);
     ordered
@@ -2012,7 +2379,10 @@ fn sign_compare(inst: &Inst, regs: &[Reg]) -> bool {
 /// the compare writing both halves of EXEC.
 fn lane_loop(p: &Program, b: usize, read: &Inst) -> bool {
     let block = &p.blocks[b];
-    let (Some(&(_, value)), Some(&(_, own))) = (read.writes.first(), read.reads.iter().find(|r| matches!(r.0, Reg::V(_)))) else {
+    let (Some(&(_, value)), Some(&(_, own))) = (
+        read.writes.first(),
+        read.reads.iter().find(|r| matches!(r.0, Reg::V(_))),
+    ) else {
         return false;
     };
     if !std::ptr::eq(read, &block.insts[0]) || block.insts.len() < 4 {
@@ -2022,18 +2392,32 @@ fn lane_loop(p: &Program, b: usize, read: &Inst) -> bool {
         return false;
     };
     // (EXEC's registers: one, or the pair of a wave64 program)
-    let exec: Vec<Reg> = (0..1 + u8::from(p.wave64)).map(|k| Reg::S(EXEC + k)).collect();
+    let exec: Vec<Reg> = (0..1 + u8::from(p.wave64))
+        .map(|k| Reg::S(EXEC + k))
+        .collect();
     let compared = compare.name() == "v_cmpx_eq_u32"
         && compare.reads.iter().any(|r| r.1 == value)
         && compare.reads.iter().any(|r| r.1 == own)
-        && exec.iter().all(|&e| compare.writes.iter().any(|w| w.0 == e));
+        && exec
+            .iter()
+            .all(|&e| compare.writes.iter().any(|w| w.0 == e));
     let n = block.insts.len();
     let (retry, branch) = (&block.insts[n - 2], &block.insts[n - 1]);
-    let retried = retry.name() == if p.wave64 { "s_andn2_wrexec_b64" } else { "s_andn2_wrexec_b32" }
+    let retried = retry.name()
+        == if p.wave64 {
+            "s_andn2_wrexec_b64"
+        } else {
+            "s_andn2_wrexec_b32"
+        }
         && matches!(retry.fields, Fields::Sop { .. })
         && exec.iter().all(|&e| retry.writes.iter().any(|w| w.0 == e))
         && {
-            let s: Vec<Reg> = retry.reads.iter().map(|r| r.0).filter(|r| !exec.contains(r)).collect();
+            let s: Vec<Reg> = retry
+                .reads
+                .iter()
+                .map(|r| r.0)
+                .filter(|r| !exec.contains(r))
+                .collect();
             s.len() == exec.len() && s.iter().all(|&r| retry.writes.iter().any(|w| w.0 == r))
         };
     compared
@@ -2074,9 +2458,13 @@ fn own_lane_check(p: &Program, range: &Range, own: &[usize]) -> Result<(), Strin
         }
     }
     // (EXEC's registers: one, or the pair of a wave64 program)
-    let exec_regs: Vec<Reg> = (0..1 + u8::from(p.wave64)).map(|k| Reg::S(EXEC + k)).collect();
+    let exec_regs: Vec<Reg> = (0..1 + u8::from(p.wave64))
+        .map(|k| Reg::S(EXEC + k))
+        .collect();
     for &o in own {
-        let Some((rb, ri)) = unique_inst(p, o).filter(|&(b, i)| range.contains(b, i)) else { continue };
+        let Some((rb, ri)) = unique_inst(p, o).filter(|&(b, i)| range.contains(b, i)) else {
+            continue;
+        };
         let read = &p.blocks[rb].insts[ri];
         let at = |why: &str| format!("body: the lane's own read at {o:#x}: {why}");
         let exec: Option<Vec<Value>> = exec_regs.iter().map(|&e| read.read(e)).collect();
@@ -2100,7 +2488,13 @@ fn own_lane_check(p: &Program, range: &Range, own: &[usize]) -> Result<(), Strin
                 if x == b {
                     return false;
                 }
-                work.extend(p.blocks[x].exit.successors().into_iter().filter(|&s| range.blocks[s]));
+                work.extend(
+                    p.blocks[x]
+                        .exit
+                        .successors()
+                        .into_iter()
+                        .filter(|&s| range.blocks[s]),
+                );
             }
             true
         };
@@ -2111,14 +2505,18 @@ fn own_lane_check(p: &Program, range: &Range, own: &[usize]) -> Result<(), Strin
                 return Err(at(&format!("read at {u:#x}, outside the body")));
             }
             if !after(b, i) {
-                return Err(at(&format!("read at {u:#x}, which a lane may reach without the read")));
+                return Err(at(&format!(
+                    "read at {u:#x}, which a lane may reach without the read"
+                )));
             }
-            let within = exec_regs
-                .iter()
-                .zip(&exec)
-                .all(|(&e, &r)| inst.read(e).is_some_and(|x| exec_within(p, &defs, x, r, 64)));
+            let within = exec_regs.iter().zip(&exec).all(|(&e, &r)| {
+                inst.read(e)
+                    .is_some_and(|x| exec_within(p, &defs, x, r, 64))
+            });
             if !within {
-                return Err(at(&format!("read at {u:#x} under an EXEC not known within the read's")));
+                return Err(at(&format!(
+                    "read at {u:#x} under an EXEC not known within the read's"
+                )));
             }
             Ok(())
         };
@@ -2127,12 +2525,24 @@ fn own_lane_check(p: &Program, range: &Range, own: &[usize]) -> Result<(), Strin
         let mut dwords: HashSet<Value> = HashSet::default();
         if picks {
             for (b, block) in p.blocks.iter().enumerate() {
-                for (i, inst) in block.insts.iter().enumerate().filter(|(_, x)| x.reads.iter().any(|r| r.1 == *value)) {
+                for (i, inst) in block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| x.reads.iter().any(|r| r.1 == *value))
+                {
                     let u = inst.machine.offset;
                     if !range.contains(b, i) || !after(b, i) {
-                        return Err(at(&format!("the descriptor load at {u:#x} is not in the body after the read")));
+                        return Err(at(&format!(
+                            "the descriptor load at {u:#x} is not in the body after the read"
+                        )));
                     }
-                    dwords.extend(inst.writes.iter().filter(|w| matches!(w.0, Reg::S(_))).map(|w| w.1));
+                    dwords.extend(
+                        inst.writes
+                            .iter()
+                            .filter(|w| matches!(w.0, Reg::S(_)))
+                            .map(|w| w.1),
+                    );
                 }
             }
         }
@@ -2149,16 +2559,30 @@ fn own_lane_check(p: &Program, range: &Range, own: &[usize]) -> Result<(), Strin
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
                 if inst.reads.iter().any(|r| joined.contains(&r.1)) {
-                    return Err(at(&format!("a join of its value is read at {:#x}", inst.machine.offset)));
+                    return Err(at(&format!(
+                        "a join of its value is read at {:#x}",
+                        inst.machine.offset
+                    )));
                 }
                 let u = inst.machine.offset;
                 // (a descriptor's dwords: a buffer load's resource, nothing else of it)
                 if let Some(&(reg, _)) = inst.reads.iter().find(|r| dwords.contains(&r.1)) {
                     let resource = match &inst.fields {
-                        Fields::Buffer { data, addr, rsrc, soffset, lds: false, .. }
-                            if inst.name().starts_with("buffer_load") || inst.name().starts_with("tbuffer_load") =>
+                        Fields::Buffer {
+                            data,
+                            addr,
+                            rsrc,
+                            soffset,
+                            lds: false,
+                            ..
+                        } if inst.name().starts_with("buffer_load")
+                            || inst.name().starts_with("tbuffer_load") =>
                         {
-                            let other: Vec<Reg> = [data.as_ref(), Some(addr), Some(soffset)].into_iter().flatten().flat_map(regs_of).collect();
+                            let other: Vec<Reg> = [data.as_ref(), Some(addr), Some(soffset)]
+                                .into_iter()
+                                .flatten()
+                                .flat_map(regs_of)
+                                .collect();
                             inst.reads
                                 .iter()
                                 .filter(|r| dwords.contains(&r.1))
@@ -2167,25 +2591,37 @@ fn own_lane_check(p: &Program, range: &Range, own: &[usize]) -> Result<(), Strin
                         _ => false,
                     };
                     if !resource {
-                        return Err(at(&format!("its descriptor's {reg:?} read at {u:#x} other than as a buffer load's resource ({})", inst.name())));
+                        return Err(at(&format!(
+                            "its descriptor's {reg:?} read at {u:#x} other than as a buffer load's resource ({})",
+                            inst.name()
+                        )));
                     }
                     placed(b, i, inst)?;
                 }
-                let Some(&(reg, _)) = inst.reads.iter().find(|r| r.1 == *value) else { continue };
+                let Some(&(reg, _)) = inst.reads.iter().find(|r| r.1 == *value) else {
+                    continue;
+                };
                 // (the descriptor loads, checked above)
                 if picks {
                     continue;
                 }
                 let Fields::Valu(v) = &inst.fields else {
-                    return Err(at(&format!("read at {u:#x} by other than a vector instruction ({})", inst.name())));
+                    return Err(at(&format!(
+                        "read at {u:#x} by other than a vector instruction ({})",
+                        inst.name()
+                    )));
                 };
                 let mask = v.src.get(2).filter(|_| {
                     let n = inst.name();
                     n == "v_cndmask_b32" || n.contains("_co_ci_") || n.starts_with("v_div_fmas")
                 });
-                let operand = v.src.iter().any(|op| regs_of(op).contains(&reg)) && mask.is_none_or(|m| !regs_of(m).contains(&reg));
+                let operand = v.src.iter().any(|op| regs_of(op).contains(&reg))
+                    && mask.is_none_or(|m| !regs_of(m).contains(&reg));
                 if across_lanes(inst) || !operand {
-                    return Err(at(&format!("read at {u:#x} other than as its own lane's operand ({})", inst.name())));
+                    return Err(at(&format!(
+                        "read at {u:#x} other than as its own lane's operand ({})",
+                        inst.name()
+                    )));
                 }
                 placed(b, i, inst)?;
             }
@@ -2199,7 +2635,13 @@ fn own_lane_check(p: &Program, range: &Range, own: &[usize]) -> Result<(), Strin
 /// `u` is `r`, a copy of it (`s_mov_b32`, `s_mov_b64`), or narrower (what `v_cmpx`,
 /// `s_and_saveexec_b32` or `s_and_saveexec_b64` leaves in EXEC or saves, an AND with it, an
 /// AND-NOT of it), each followed in the half `u` is of, back `depth` steps at most.
-fn exec_within(p: &Program, defs: &HashMap<Value, (usize, usize)>, u: Value, r: Value, depth: u32) -> bool {
+fn exec_within(
+    p: &Program,
+    defs: &HashMap<Value, (usize, usize)>,
+    u: Value,
+    r: Value,
+    depth: u32,
+) -> bool {
     if u == r {
         return true;
     }
@@ -2217,7 +2659,10 @@ fn exec_within(p: &Program, defs: &HashMap<Value, (usize, usize)>, u: Value, r: 
     let pair = name.ends_with("_b64") || name.starts_with("v_cmpx") && p.wave64;
     let base = match &inst.fields {
         _ if written == EXEC || written == EXEC + 1 => EXEC,
-        Fields::Sop { dst: Some(Operand::Scalar { code, .. }), .. } => *code,
+        Fields::Sop {
+            dst: Some(Operand::Scalar { code, .. }),
+            ..
+        } => *code,
         _ => return false,
     };
     let half = written.wrapping_sub(base);
@@ -2227,13 +2672,18 @@ fn exec_within(p: &Program, defs: &HashMap<Value, (usize, usize)>, u: Value, r: 
     let dwords = 1 + u8::from(pair);
     let operand = |n: usize| match &inst.fields {
         Fields::Sop { src, .. } => match src.get(n) {
-            Some(&Operand::Scalar { code, dwords: d }) if d == dwords => inst.read(Reg::S(code + half)),
+            Some(&Operand::Scalar { code, dwords: d }) if d == dwords => {
+                inst.read(Reg::S(code + half))
+            }
             _ => None,
         },
         _ => None,
     };
     let exec_half = Reg::S(EXEC + half);
-    if name.starts_with("v_cmpx") && inst.write(exec_half) == Some(u) || name == "s_and_saveexec_b32" || name == "s_and_saveexec_b64" {
+    if name.starts_with("v_cmpx") && inst.write(exec_half) == Some(u)
+        || name == "s_and_saveexec_b32"
+        || name == "s_and_saveexec_b64"
+    {
         return within(inst.read(exec_half));
     }
     match name {
@@ -2276,7 +2726,14 @@ fn exec_within(p: &Program, defs: &HashMap<Value, (usize, usize)>, u: Value, r: 
 /// descriptor: the read's value is read by nothing but scalar loads, as their offset (a table
 /// entry, `s_load_dwordx4 s[16:19], s[10:11], s16` at 0x1aa0). (Nor can the read be the lanes'
 /// own, [`own_lane_check`]: a scalar load's address is one for the wave.)
-fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &Range, own: &[usize]) -> Result<(), String> {
+fn first_lane_check(
+    site: &Site,
+    body: &Body,
+    p: &Program,
+    w: &[bool],
+    range: &Range,
+    own: &[usize],
+) -> Result<(), String> {
     // (where each value is made: an instruction or a phi)
     let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::default();
     for (b, block) in p.blocks.iter().enumerate() {
@@ -2293,23 +2750,39 @@ fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &R
     let instance_load = |o: usize, record: bool| {
         body.loads.iter().any(|&(at, f)| {
             at == o
-                && (matches!(f, Field::InstanceId | Field::Contribution | Field::InstanceIndex | Field::Base)
-                    || record && f == Field::Geometry)
+                && (matches!(
+                    f,
+                    Field::InstanceId | Field::Contribution | Field::InstanceIndex | Field::Base
+                ) || record && f == Field::Geometry)
         })
     };
-    let instance_candidate =
-        |r: Reg| matches!(r, Reg::V(v) if body.candidates.iter().any(|c| c.0 == v && matches!(c.1, Meaning::Instance | Meaning::Zero)));
+    let instance_candidate = |r: Reg| matches!(r, Reg::V(v) if body.candidates.iter().any(|c| c.0 == v && matches!(c.1, Meaning::Instance | Meaning::Zero)));
     // (what the reads the entry makes each lane's own give)
-    let own_values: HashSet<Value> =
-        own.iter().filter_map(|&o| unique_inst(p, o)).flat_map(|(b, i)| p.blocks[b].insts[i].writes.iter().map(|w| w.1)).collect();
+    let own_values: HashSet<Value> = own
+        .iter()
+        .filter_map(|&o| unique_inst(p, o))
+        .flat_map(|(b, i)| p.blocks[b].insts[i].writes.iter().map(|w| w.1))
+        .collect();
     for (b, block) in p.blocks.iter().enumerate() {
-        for (_, inst) in block.insts.iter().enumerate().filter(|(i, _)| range.contains(b, *i)) {
-            if inst.name() != "v_readfirstlane_b32" || lane_loop(p, b, inst) || own.contains(&inst.machine.offset) {
+        for (_, inst) in block
+            .insts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| range.contains(b, *i))
+        {
+            if inst.name() != "v_readfirstlane_b32"
+                || lane_loop(p, b, inst)
+                || own.contains(&inst.machine.offset)
+            {
                 continue;
             }
             let o = inst.machine.offset;
-            let mut work: Vec<(Reg, Value, bool)> =
-                inst.reads.iter().filter(|r| matches!(r.0, Reg::V(_))).map(|&(r, v)| (r, v, false)).collect();
+            let mut work: Vec<(Reg, Value, bool)> = inst
+                .reads
+                .iter()
+                .filter(|r| matches!(r.0, Reg::V(_)))
+                .map(|&(r, v)| (r, v, false))
+                .collect();
             let mut seen: HashSet<(Value, bool)> = HashSet::default();
             // (a geometry's record read: allowed only where the read picks a descriptor)
             let mut geometry = false;
@@ -2320,7 +2793,9 @@ fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &R
                 // (a value the program starts with: a scalar's is the wave's)
                 let Some(&(db, di)) = def.get(&v) else {
                     if matches!(reg, Reg::V(_)) {
-                        return Err(format!("body: the first lane's read at {o:#x} reads a vector value the program starts with"));
+                        return Err(format!(
+                            "body: the first lane's read at {o:#x} reads a vector value the program starts with"
+                        ));
                     }
                     continue;
                 };
@@ -2328,7 +2803,10 @@ fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &R
                     Some(i) => range.contains(db, i),
                     None => range.phis(db),
                 };
-                if !inside && site.candidate(reg) && (matches!(reg, Reg::S(_)) || w[db] && instance_candidate(reg)) {
+                if !inside
+                    && site.candidate(reg)
+                    && (matches!(reg, Reg::S(_)) || w[db] && instance_candidate(reg))
+                {
                     continue;
                 }
                 if !inside && matches!(reg, Reg::V(_)) {
@@ -2338,7 +2816,11 @@ fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &R
                 }
                 let Some(i) = di else {
                     work.extend(
-                        p.blocks[db].phis.iter().filter(|ph| ph.value == v).flat_map(|ph| ph.args.iter().map(move |&a| (ph.reg, a, record))),
+                        p.blocks[db]
+                            .phis
+                            .iter()
+                            .filter(|ph| ph.value == v)
+                            .flat_map(|ph| ph.args.iter().map(move |&a| (ph.reg, a, record))),
                     );
                     continue;
                 };
@@ -2350,10 +2832,13 @@ fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &R
                 }
                 // (not a read the entry makes each lane's own, nor a scalar load at an offset
                 // such a read gives: each lane's own descriptor, [`own_lane_check`])
-                let lanes_own = own.contains(&d.machine.offset) || d.reads.iter().any(|r| own_values.contains(&r.1));
+                let lanes_own = own.contains(&d.machine.offset)
+                    || d.reads.iter().any(|r| own_values.contains(&r.1));
                 if matches!(reg, Reg::S(_))
                     && !lanes_own
-                    && (matches!(d.fields, Fields::Smem { .. }) || d.name().starts_with("v_readfirstlane") || d.name().starts_with("v_readlane"))
+                    && (matches!(d.fields, Fields::Smem { .. })
+                        || d.name().starts_with("v_readfirstlane")
+                        || d.name().starts_with("v_readlane"))
                 {
                     continue;
                 }
@@ -2372,20 +2857,35 @@ fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &R
                                 .map(|&(r, v)| (r, v, record)),
                         );
                     }
-                    Fields::Sop { .. } => work.extend(d.reads.iter().filter(|r| r.0 != Reg::S(EXEC)).map(|&(r, v)| (r, v, record))),
+                    Fields::Sop { .. } => work.extend(
+                        d.reads
+                            .iter()
+                            .filter(|r| r.0 != Reg::S(EXEC))
+                            .map(|&(r, v)| (r, v, record)),
+                    ),
                     // (a buffer's word: its descriptor and offsets as they are, its index as a
                     // record's)
                     Fields::Buffer { .. } if inside && buffer_sources(d).is_some() => {
                         let (scalars, index, offsets) = buffer_sources(d).unwrap_or_default();
-                        work.extend(d.reads.iter().filter(|r| scalars.contains(&r.0) || offsets.contains(&r.0)).map(|&(r, v)| (r, v, record)));
-                        work.extend(d.reads.iter().filter(|r| index.contains(&r.0)).map(|&(r, v)| (r, v, true)));
+                        work.extend(
+                            d.reads
+                                .iter()
+                                .filter(|r| scalars.contains(&r.0) || offsets.contains(&r.0))
+                                .map(|&(r, v)| (r, v, record)),
+                        );
+                        work.extend(
+                            d.reads
+                                .iter()
+                                .filter(|r| index.contains(&r.0))
+                                .map(|&(r, v)| (r, v, true)),
+                        );
                     }
                     _ => {
                         return Err(format!(
                             "body: the first lane's read at {o:#x} reads what {} at {:#x} makes, which may differ between lanes at one instance",
                             d.name(),
                             d.machine.offset
-                        ))
+                        ));
                     }
                 }
             }
@@ -2402,15 +2902,35 @@ fn first_lane_check(site: &Site, body: &Body, p: &Program, w: &[bool], range: &R
 /// Whether what `read` (one instruction writing one SGPR) gives is read only as the offset of
 /// scalar loads (`soffset`, not their base), and joins no phi.
 fn picks_descriptor(p: &Program, read: &Inst) -> bool {
-    let [(Reg::S(_), value)] = read.writes[..] else { return false };
+    let [(Reg::S(_), value)] = read.writes[..] else {
+        return false;
+    };
     let insts = p.blocks.iter().flat_map(|b| &b.insts);
-    let mut uses = insts.filter_map(|i| i.reads.iter().find(|r| r.1 == value).map(|&(reg, _)| (i, reg))).peekable();
-    let joined = p.blocks.iter().flat_map(|b| &b.phis).any(|ph| ph.args.contains(&value));
+    let mut uses = insts
+        .filter_map(|i| {
+            i.reads
+                .iter()
+                .find(|r| r.1 == value)
+                .map(|&(reg, _)| (i, reg))
+        })
+        .peekable();
+    let joined = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .any(|ph| ph.args.contains(&value));
     !joined
         && uses.peek().is_some()
         && uses.all(|(i, reg)| match &i.fields {
-            Fields::Smem { data: Some(_), base, soffset, .. } => {
-                i.name().starts_with("s_load") && regs_of(soffset) == [reg] && !regs_of(base).contains(&reg)
+            Fields::Smem {
+                data: Some(_),
+                base,
+                soffset,
+                ..
+            } => {
+                i.name().starts_with("s_load")
+                    && regs_of(soffset) == [reg]
+                    && !regs_of(base).contains(&reg)
             }
             _ => false,
         })
@@ -2420,7 +2940,17 @@ fn picks_descriptor(p: &Program, read: &Inst) -> bool {
 /// and offset SGPRs, the VGPR of its record index (`idxen`), and that of its byte offset
 /// (`offen`); none where it has neither: the same word in every lane.
 fn buffer_sources(inst: &Inst) -> Option<(Vec<Reg>, Vec<Reg>, Vec<Reg>)> {
-    let Fields::Buffer { addr, rsrc, soffset, offen, idxen, lds: false, tfe: false, .. } = &inst.fields else {
+    let Fields::Buffer {
+        addr,
+        rsrc,
+        soffset,
+        offen,
+        idxen,
+        lds: false,
+        tfe: false,
+        ..
+    } = &inst.fields
+    else {
         return None;
     };
     if !inst.name().starts_with("buffer_load") {
@@ -2430,7 +2960,10 @@ fn buffer_sources(inst: &Inst) -> Option<(Vec<Reg>, Vec<Reg>, Vec<Reg>)> {
     let addr = regs_of(addr);
     // (the index first where it has both)
     let (index, offset) = match (*idxen, *offen) {
-        (true, true) => (addr.iter().take(1).copied().collect(), addr.iter().skip(1).copied().collect()),
+        (true, true) => (
+            addr.iter().take(1).copied().collect(),
+            addr.iter().skip(1).copied().collect(),
+        ),
         (true, false) => (addr, Vec::new()),
         (false, true) => (Vec::new(), addr),
         (false, false) => (Vec::new(), Vec::new()),
@@ -2446,11 +2979,27 @@ fn across_lanes(inst: &Inst) -> bool {
     match &inst.fields {
         Fields::Valu(v) => {
             v.dpp.is_some()
-                || ["v_readlane", "v_readfirstlane", "v_writelane", "v_permlane", "v_mbcnt"].iter().any(|p| name.starts_with(p))
+                || [
+                    "v_readlane",
+                    "v_readfirstlane",
+                    "v_writelane",
+                    "v_permlane",
+                    "v_mbcnt",
+                ]
+                .iter()
+                .any(|p| name.starts_with(p))
         }
-        Fields::Sop { .. } => {
-            ["s_bcnt", "s_ff0", "s_ff1", "s_flbit", "s_quadmask", "s_wqm", "s_bitreplicate"].iter().any(|p| name.starts_with(p))
-        }
+        Fields::Sop { .. } => [
+            "s_bcnt",
+            "s_ff0",
+            "s_ff1",
+            "s_flbit",
+            "s_quadmask",
+            "s_wqm",
+            "s_bitreplicate",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p)),
         Fields::Image { .. } => {
             let tokens: Vec<&str> = name.split('_').collect();
             (name.starts_with("image_sample") || name.starts_with("image_gather4"))
@@ -2476,22 +3025,44 @@ fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
     for (k, inst) in insts.iter().enumerate().skip(ji) {
         if inst.name() == "v_cndmask_b32"
             && let Fields::Valu(v) = &inst.fields
-            && v.src[..2].contains(&Operand::Vector { reg: cand, dwords: 1 })
+            && v.src[..2].contains(&Operand::Vector {
+                reg: cand,
+                dwords: 1,
+            })
         {
             select = Some((k, inst, v));
             break;
         }
         if inst.write(Reg::V(cand)).is_some() || inst.write(Reg::S(EXEC)).is_some() {
-            return Err(format!("commit: J's block writes the candidate pointer or EXEC at {:#x} before its select", inst.machine.offset));
+            return Err(format!(
+                "commit: J's block writes the candidate pointer or EXEC at {:#x} before its select",
+                inst.machine.offset
+            ));
         }
     }
     let Some((k, select, v)) = select else {
-        return Err("commit: no select of the candidate's triangle pointer in J's block from J on".into());
+        return Err(
+            "commit: no select of the candidate's triangle pointer in J's block from J on".into(),
+        );
     };
-    let plain = |v: &crate::gfx10::Valu| v.abs == 0 && v.neg == 0 && v.opsel == 0 && !v.clamp && v.omod == 0 && v.sdwa.is_none() && v.dpp.is_none();
-    let this = Operand::Vector { reg: cand, dwords: 1 };
+    let plain = |v: &crate::gfx10::Valu| {
+        v.abs == 0
+            && v.neg == 0
+            && v.opsel == 0
+            && !v.clamp
+            && v.omod == 0
+            && v.sdwa.is_none()
+            && v.dpp.is_none()
+    };
+    let this = Operand::Vector {
+        reg: cand,
+        dwords: 1,
+    };
     if !plain(v) || v.src[0] == v.src[1] {
-        return Err(format!("commit: the select at {:#x} is not a plain choice of the candidate's pointer", select.machine.offset));
+        return Err(format!(
+            "commit: the select at {:#x} is not a plain choice of the candidate's pointer",
+            select.machine.offset
+        ));
     }
     // (true: the candidate where the mask is set)
     let on_set = v.src[1] == this;
@@ -2499,15 +3070,26 @@ fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
         Some(&Operand::Scalar { code, .. }) => Reg::S(code),
         _ => Reg::S(crate::ir::VCC),
     };
-    let m = select.read(mask).ok_or("commit: the select's mask is not read")?;
+    let m = select
+        .read(mask)
+        .ok_or("commit: the select's mask is not read")?;
     let Some((cb, ci, cmp)) = p
         .blocks
         .iter()
         .enumerate()
-        .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
+        .flat_map(|(b, block)| {
+            block
+                .insts
+                .iter()
+                .enumerate()
+                .map(move |(i, inst)| (b, i, inst))
+        })
         .find(|(_, _, inst)| inst.writes.iter().any(|w| w.1 == m))
     else {
-        return Err(format!("commit: the mask of the select at {:#x} is not an instruction's", select.machine.offset));
+        return Err(format!(
+            "commit: the mask of the select at {:#x} is not an instruction's",
+            select.machine.offset
+        ));
     };
     let Fields::Valu(cv) = &cmp.fields else {
         return Err("commit: the select's mask is not a compare".into());
@@ -2515,35 +3097,61 @@ fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
     let eq = match cmp.name() {
         "v_cmp_eq_u32" | "v_cmp_eq_i32" => true,
         "v_cmp_ne_u32" | "v_cmp_ne_i32" => false,
-        _ => return Err(format!("commit: the select's mask comes from {} at {:#x}, not an equality compare", cmp.name(), cmp.machine.offset)),
+        _ => {
+            return Err(format!(
+                "commit: the select's mask comes from {} at {:#x}, not an equality compare",
+                cmp.name(),
+                cmp.machine.offset
+            ));
+        }
     };
-    let d = Operand::Vector { reg: body.decision, dwords: 1 };
+    let d = Operand::Vector {
+        reg: body.decision,
+        dwords: 1,
+    };
     let value = match &cv.src[..] {
         [a, c] | [c, a] if *a == d && plain(cv) => constant(c),
         _ => None,
     };
     let Some(value) = value else {
-        return Err(format!("commit: the compare at {:#x} is not of the decision register with a constant", cmp.machine.offset));
+        return Err(format!(
+            "commit: the compare at {:#x} is not of the decision register with a constant",
+            cmp.machine.offset
+        ));
     };
     // The decision register's value the compare reads is the one at J.
-    let read = cmp.read(Reg::V(body.decision)).ok_or("commit: the compare does not read the decision register")?;
+    let read = cmp
+        .read(Reg::V(body.decision))
+        .ok_or("commit: the compare does not read the decision register")?;
     let at_j = if (cb, ci) == range.j {
         true
     } else if cb == jb && ci > ji && ci < k {
-        !insts[ji..ci].iter().any(|i| i.write(Reg::V(body.decision)).is_some())
+        !insts[ji..ci]
+            .iter()
+            .any(|i| i.write(Reg::V(body.decision)).is_some())
     } else {
         range.contains(cb, ci) && body_value_at_j(p, range, Reg::V(body.decision)) == Some(read)
     };
     if !at_j {
-        return Err(format!("commit: the compare at {:#x} does not read the decision register's value at J", cmp.machine.offset));
+        return Err(format!(
+            "commit: the compare at {:#x} does not read the decision register's value at J",
+            cmp.machine.offset
+        ));
     }
     // (the candidate's pointer as the edge into the body gives it)
     if range_insts(p, range).any(|i| i.write(Reg::V(cand)).is_some()) {
         return Err("commit: the body writes the candidate's triangle pointer".into());
     }
-    let commit = if eq == on_set { Commit::Eq(value) } else { Commit::Ne(value) };
+    let commit = if eq == on_set {
+        Commit::Eq(value)
+    } else {
+        Commit::Ne(value)
+    };
     if commit != body.commit {
-        return Err(format!("commit: the walk commits where the decision register is {commit:?}, the table says {:?}", body.commit));
+        return Err(format!(
+            "commit: the walk commits where the decision register is {commit:?}, the table says {:?}",
+            body.commit
+        ));
     }
     Ok(())
 }
@@ -2551,7 +3159,12 @@ fn commit_check(body: &Body, p: &Program, range: &Range) -> Result<(), String> {
 /// The body's instructions.
 fn range_insts<'a>(p: &'a Program, range: &'a Range) -> impl Iterator<Item = &'a Inst> + 'a {
     p.blocks.iter().enumerate().flat_map(move |(b, block)| {
-        block.insts.iter().enumerate().filter(move |(i, _)| range.contains(b, *i)).map(|(_, inst)| inst)
+        block
+            .insts
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| range.contains(b, *i))
+            .map(|(_, inst)| inst)
     })
 }
 
@@ -2595,7 +3208,13 @@ fn vcc_keeper(p: &Program, w: &[bool], range: &Range) -> Result<Option<u8>, Stri
             .iter()
             .enumerate()
             .filter(|(b, _)| w[*b])
-            .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| (b, i, inst)))
+            .flat_map(|(b, block)| {
+                block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .map(move |(i, inst)| (b, i, inst))
+            })
     };
     if walk().any(|(_, _, inst)| vcc.iter().any(|&r| inst.write(r).is_some())) {
         return Ok(None);
@@ -2603,8 +3222,11 @@ fn vcc_keeper(p: &Program, w: &[bool], range: &Range) -> Result<Option<u8>, Stri
     if range_insts(p, range).any(|inst| vcc.iter().any(|&r| inst.read(r).is_some())) {
         return Err("VCC: the body reads VCC, which the substituted loop's test writes".into());
     }
-    let written = |r: Reg| walk().any(|(b, i, inst)| !range.contains(b, i) && inst.write(r).is_some());
-    let in_body = |r: Reg| range_insts(p, range).any(|inst| inst.read(r).is_some() || inst.write(r).is_some());
+    let written =
+        |r: Reg| walk().any(|(b, i, inst)| !range.contains(b, i) && inst.write(r).is_some());
+    let in_body = |r: Reg| {
+        range_insts(p, range).any(|inst| inst.read(r).is_some() || inst.write(r).is_some())
+    };
     (0..crate::ir::VCC)
         .step_by(usize::from(n))
         .find(|&k| (k..k + n).all(|r| written(Reg::S(r)) && !in_body(Reg::S(r))))
@@ -2616,20 +3238,35 @@ fn vcc_keeper(p: &Program, w: &[bool], range: &Range) -> Result<Option<u8>, Stri
 /// the body writes and the body neither reads nor writes, other than VCC's keeper `vcc`: the
 /// lowest. Sound as [`vcc_keeper`]'s K is: the walk defines them, so the live-out check refuses
 /// any read of them after X, and the body neither sees nor changes them.
-fn waterfall_sgprs(p: &Program, w: &[bool], range: &Range, vcc: Option<u8>) -> Result<[u8; 4], String> {
+fn waterfall_sgprs(
+    p: &Program,
+    w: &[bool],
+    range: &Range,
+    vcc: Option<u8>,
+) -> Result<[u8; 4], String> {
     let written = |r: Reg| {
         p.blocks
             .iter()
             .enumerate()
             .filter(|(b, _)| w[*b])
-            .any(|(b, block)| block.insts.iter().enumerate().any(|(i, inst)| !range.contains(b, i) && inst.write(r).is_some()))
+            .any(|(b, block)| {
+                block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .any(|(i, inst)| !range.contains(b, i) && inst.write(r).is_some())
+            })
     };
-    let in_body = |r: Reg| range_insts(p, range).any(|inst| inst.read(r).is_some() || inst.write(r).is_some());
+    let in_body = |r: Reg| {
+        range_insts(p, range).any(|inst| inst.read(r).is_some() || inst.write(r).is_some())
+    };
     let found: Vec<u8> = (0..crate::ir::VCC)
         .filter(|&k| Some(k) != vcc && written(Reg::S(k)) && !in_body(Reg::S(k)))
         .take(4)
         .collect();
-    found.try_into().map_err(|_| "waterfall: not four scalar registers the walk defines and the body leaves alone".into())
+    found.try_into().map_err(|_| {
+        "waterfall: not four scalar registers the walk defines and the body leaves alone".into()
+    })
 }
 
 /// The highest VGPR any instruction names.
@@ -2647,17 +3284,25 @@ fn highest_vgpr(p: &Program) -> Option<u8> {
 
 /// The one block at `offset` (copies of blocks share an offset: then none).
 fn block_at(p: &Program, offset: usize) -> Option<usize> {
-    let mut at = p.blocks.iter().enumerate().filter(|(_, b)| b.offset == offset).map(|(i, _)| i);
+    let mut at = p
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.offset == offset)
+        .map(|(i, _)| i);
     let first = at.next()?;
     at.next().is_none().then_some(first)
 }
 
 /// The instruction at `offset`, with its block.
 fn inst_at(p: &Program, offset: usize) -> Option<(usize, &Inst)> {
-    p.blocks
-        .iter()
-        .enumerate()
-        .find_map(|(b, block)| block.insts.iter().find(|i| i.machine.offset == offset).map(|i| (b, i)))
+    p.blocks.iter().enumerate().find_map(|(b, block)| {
+        block
+            .insts
+            .iter()
+            .find(|i| i.machine.offset == offset)
+            .map(|i| (b, i))
+    })
 }
 
 /// The registers of an operand (scalars and VGPRs only).
@@ -2685,12 +3330,19 @@ fn old_reads(inst: &Inst) -> Vec<Reg> {
                     None => super::made::partial(name),
                 }
         }
-        _ => (name.contains("load") || name.contains("read")) && (name.ends_with("_d16") || name.ends_with("_d16_hi")),
+        _ => {
+            (name.contains("load") || name.contains("read"))
+                && (name.ends_with("_d16") || name.ends_with("_d16_hi"))
+        }
     };
     if !keeps {
         return Vec::new();
     }
-    inst.writes.iter().map(|w| w.0).filter(|r| matches!(r, Reg::V(_))).collect()
+    inst.writes
+        .iter()
+        .map(|w| w.0)
+        .filter(|r| matches!(r, Reg::V(_)))
+        .collect()
 }
 
 /// The registers `inst` reads as operands, with the old values of [`old_reads`].
@@ -2745,24 +3397,46 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
             return Err("one exit: an edge leaves the walk elsewhere than to X".into());
         }
     }
-    let outside: Vec<usize> = p.blocks[e].preds.iter().copied().filter(|&q| !w[q] && reached[q]).collect();
+    let outside: Vec<usize> = p.blocks[e]
+        .preds
+        .iter()
+        .copied()
+        .filter(|&q| !w[q] && reached[q])
+        .collect();
     if outside.is_empty() {
         return Err("entry: E is not entered from outside the walk".into());
     }
-    let walk = || p.blocks.iter().enumerate().filter(|(b, _)| w[*b]).flat_map(|(_, b)| b.insts.iter());
+    let walk = || {
+        p.blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| w[*b])
+            .flat_map(|(_, b)| b.insts.iter())
+    };
     // 2. The node tests: the listed ones, in the listed form.
-    let tests: Vec<&Inst> = walk().filter(|i| i.name().starts_with("image_bvh")).collect();
+    let tests: Vec<&Inst> = walk()
+        .filter(|i| i.name().starts_with("image_bvh"))
+        .collect();
     let (name, node_dwords) = match site.bottom {
         None => ("image_bvh64_intersect_ray", 2),
         Some(_) => ("image_bvh_intersect_ray", 1),
     };
     let listed: Vec<usize> = std::iter::once(site.test).chain(site.bottom).collect();
     if tests.len() != listed.len()
-        || listed.iter().any(|&o| !tests.iter().any(|t| t.machine.offset == o && t.name() == name))
+        || listed.iter().any(|&o| {
+            !tests
+                .iter()
+                .any(|t| t.machine.offset == o && t.name() == name)
+        })
     {
-        return Err(format!("node tests: not exactly the listed ones in the walk, as {name}"));
+        return Err(format!(
+            "node tests: not exactly the listed ones in the walk, as {name}"
+        ));
     }
-    let test = tests.iter().find(|t| t.machine.offset == site.test).expect("found above");
+    let test = tests
+        .iter()
+        .find(|t| t.machine.offset == site.test)
+        .expect("found above");
     let Fields::Image { addr, .. } = &test.fields else {
         return Err("node tests: not an image instruction".into());
     };
@@ -2799,7 +3473,10 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
             })
         });
         if !copied {
-            return Err("ray: a listed scalar ray register is not what the node test's register holds".into());
+            return Err(
+                "ray: a listed scalar ray register is not what the node test's register holds"
+                    .into(),
+            );
         }
     }
     // T min from a register: one the walk does not write, read by the listed test in W.
@@ -2808,7 +3485,9 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
             return Err("t min: the walk writes its register".into());
         }
         if !walk().any(|i| i.machine.offset == test && i.read(Reg::V(reg)).is_some()) {
-            return Err("t min: the listed triangle test is not in the walk or does not read it".into());
+            return Err(
+                "t min: the listed triangle test is not in the walk or does not read it".into(),
+            );
         }
     }
     // Lane flags from a register: one the walk reads and does not write (its value at E is
@@ -2828,7 +3507,10 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
         let name = inst.name();
         let memory = matches!(
             inst.fields,
-            Fields::Smem { .. } | Fields::Flat { .. } | Fields::Buffer { .. } | Fields::Image { .. }
+            Fields::Smem { .. }
+                | Fields::Flat { .. }
+                | Fields::Buffer { .. }
+                | Fields::Image { .. }
         );
         if matches!(inst.fields, Fields::Exp { .. })
             || memory && (name.contains("store") || name.contains("atomic"))
@@ -2837,11 +3519,19 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
             return Err("side effects: the walk stores, exports or sends".into());
         }
         if let Fields::Ds { gds, .. } = inst.fields {
-            let plain = ["ds_read", "ds_write", "ds_swizzle", "ds_permute", "ds_bpermute"]
-                .iter()
-                .any(|p| name.starts_with(p));
+            let plain = [
+                "ds_read",
+                "ds_write",
+                "ds_swizzle",
+                "ds_permute",
+                "ds_bpermute",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p));
             if gds || !(plain || name == "ds_wrxchg_rtn_b32") {
-                return Err(format!("side effects: the walk holds an LDS atomic ({name})"));
+                return Err(format!(
+                    "side effects: the walk holds an LDS atomic ({name})"
+                ));
             }
         }
     }
@@ -2855,17 +3545,28 @@ fn check_site(site: &Site, p: &Program) -> Result<Vec<bool>, String> {
 fn stack_check(site: &Site, p: &Program, w: &[bool], x: usize) -> Result<(), String> {
     for &(reg, _) in site.outputs.iter().filter(|o| o.1 == Meaning::Stack) {
         let r = Reg::V(reg);
-        let lane_writes = p.blocks.iter().enumerate().filter(|(b, _)| w[*b]).flat_map(|(_, b)| b.insts.iter());
-        if !lane_writes.clone().any(|i| i.name() == "v_writelane_b32" && i.write(r).is_some()) {
+        let lane_writes = p
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| w[*b])
+            .flat_map(|(_, b)| b.insts.iter());
+        if !lane_writes
+            .clone()
+            .any(|i| i.name() == "v_writelane_b32" && i.write(r).is_some())
+        {
             return Err(format!("stack: the walk writes no lane of v{reg}"));
         }
-        let first = p.blocks[x]
-            .insts
-            .iter()
-            .find(|i| i.write(r).is_some() || reads_of(p, i).contains(&r) || i.write(Reg::S(EXEC)).is_some());
-        let written = first.is_some_and(|i| i.write(r).is_some() && !reads_of(p, i).contains(&r) && i.write(Reg::S(EXEC)).is_none());
+        let first = p.blocks[x].insts.iter().find(|i| {
+            i.write(r).is_some() || reads_of(p, i).contains(&r) || i.write(Reg::S(EXEC)).is_some()
+        });
+        let written = first.is_some_and(|i| {
+            i.write(r).is_some() && !reads_of(p, i).contains(&r) && i.write(Reg::S(EXEC)).is_none()
+        });
         if !written {
-            return Err(format!("stack: X does not write v{reg} before anything reads it"));
+            return Err(format!(
+                "stack: X does not write v{reg} before anything reads it"
+            ));
         }
     }
     Ok(())
@@ -2886,8 +3587,11 @@ fn stack_check(site: &Site, p: &Program, w: &[bool], x: usize) -> Result<(), Str
 fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
     let exec = Reg::S(EXEC);
     // (the mask forms of the program's wave size, and how many registers a mask takes)
-    let (mov, and, or, width) =
-        if p.wave64 { ("s_mov_b64", "s_and_b64", "s_or_b64", 2) } else { ("s_mov_b32", "s_and_b32", "s_or_b32", 1) };
+    let (mov, and, or, width) = if p.wave64 {
+        ("s_mov_b64", "s_and_b64", "s_or_b64", 2)
+    } else {
+        ("s_mov_b32", "s_and_b32", "s_or_b32", 1)
+    };
     // The first register of a mask operand or destination: `width` registers in a row.
     let mask = |regs: Vec<Reg>| match regs[..] {
         [r] if width == 1 => Some(r),
@@ -2908,7 +3612,12 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
             Fields::Sop { src, .. } => src.iter().map(|o| mask(regs_of(o))).collect(),
             _ => Vec::new(),
         };
-        let held_src = |k: usize| src.get(k).copied().flatten().is_some_and(|s| before.contains(&s));
+        let held_src = |k: usize| {
+            src.get(k)
+                .copied()
+                .flatten()
+                .is_some_and(|s| before.contains(&s))
+        };
         let dst = match &inst.fields {
             Fields::Sop { dst: Some(d), .. } => mask(regs_of(d)),
             _ => None,
@@ -2917,7 +3626,9 @@ fn exec_kept(p: &Program, w: &[bool], e: usize, x: usize) -> bool {
             n if n == mov => held_src(0),
             n if n == and || n == or => held_src(0) && held_src(1),
             // (a save of a mask of the program's width)
-            _ if name.contains("saveexec") && name.ends_with(if width == 2 { "_b64" } else { "_b32" }) => {
+            _ if name.contains("saveexec")
+                && name.ends_with(if width == 2 { "_b64" } else { "_b32" }) =>
+            {
                 before.contains(&exec)
             }
             _ => false,
@@ -2978,17 +3689,27 @@ fn status_test(inst: &Inst, r: Reg) -> bool {
     if let (Reg::S(code), Fields::Sop { src, .. }) = (r, &inst.fields) {
         let this = Operand::Scalar { code, dwords: 1 };
         let zero = Operand::Const(128);
-        return matches!(inst.name(), "s_cmp_eq_u32" | "s_cmp_lg_u32") && (src[..] == [this, zero] || src[..] == [zero, this]);
+        return matches!(inst.name(), "s_cmp_eq_u32" | "s_cmp_lg_u32")
+            && (src[..] == [this, zero] || src[..] == [zero, this]);
     }
     let Reg::V(reg) = r else { return false };
-    let Fields::Valu(v) = &inst.fields else { return false };
-    if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    if v.abs != 0
+        || v.neg != 0
+        || v.opsel != 0
+        || v.clamp
+        || v.omod != 0
+        || v.sdwa.is_some()
+        || v.dpp.is_some()
+    {
         return false;
     }
     // (inline constants: code 128 + n is n)
     let constant = match inst.name() {
-        "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmpx_ne_u32" | "v_cmp_eq_i32" | "v_cmp_ne_i32"
-        | "v_cmpx_eq_i32" | "v_cmpx_ne_i32" => 128,
+        "v_cmp_eq_u32" | "v_cmp_ne_u32" | "v_cmpx_eq_u32" | "v_cmpx_ne_u32" | "v_cmp_eq_i32"
+        | "v_cmp_ne_i32" | "v_cmpx_eq_i32" | "v_cmpx_ne_i32" => 128,
         "v_and_b32" => 132,
         _ => return false,
     };
@@ -3064,7 +3785,11 @@ impl<'a> Lanes<'a> {
     /// resource loops that resource tracking proved (`res`) true in every lane: so
     /// `lower.rs` `valu` emits them, and each lane that enters such a loop runs its body once
     /// and leaves (its retry mask is empty).
-    fn new(p: &'a Program, st: &Structured, res: Option<&crate::resource::Resources>) -> Result<Self, String> {
+    fn new(
+        p: &'a Program,
+        st: &Structured,
+        res: Option<&crate::resource::Resources>,
+    ) -> Result<Self, String> {
         let mut b = st.bools.clone();
         let mut proven = Vec::new();
         let mut own = HashSet::default();
@@ -3076,18 +3801,27 @@ impl<'a> Lanes<'a> {
                 let mask = if inst.name().starts_with("v_cmpx") {
                     inst.write(Reg::S(EXEC))
                 } else {
-                    inst.writes.iter().find(|w| matches!(w.0, Reg::S(_))).map(|w| w.1)
+                    inst.writes
+                        .iter()
+                        .find(|w| matches!(w.0, Reg::S(_)))
+                        .map(|w| w.1)
                 };
                 if let Some(var) = mask.and_then(|v| b.var(Atom::Lane(v))) {
                     proven.push(var);
                 }
             }
         }
-        let lowered = |b: &mut Bools, x: Bool| proven.iter().fold(x, |x, &v| b.compose(x, v, Bool::TRUE));
+        let lowered =
+            |b: &mut Bools, x: Bool| proven.iter().fold(x, |x, &v| b.compose(x, v, Bool::TRUE));
         let guards = st
             .guards
             .iter()
-            .map(|block| block.iter().map(|g| g.map(|g| lowered(&mut b, g))).collect())
+            .map(|block| {
+                block
+                    .iter()
+                    .map(|g| g.map(|g| lowered(&mut b, g)))
+                    .collect()
+            })
             .collect();
         let reach = st.reach.iter().map(|&r| lowered(&mut b, r)).collect();
         let when = st
@@ -3104,7 +3838,9 @@ impl<'a> Lanes<'a> {
         if !p.wave64 {
             let mut constants: HashMap<Value, Bool> = HashMap::default();
             for inst in p.blocks.iter().flat_map(|b| &b.insts) {
-                if let (Fields::Sop { src, .. }, "s_mov_b32", Some(&(Reg::S(_), w))) = (&inst.fields, inst.name(), inst.writes.first()) {
+                if let (Fields::Sop { src, .. }, "s_mov_b32", Some(&(Reg::S(_), w))) =
+                    (&inst.fields, inst.name(), inst.writes.first())
+                {
                     match src.first().and_then(constant) {
                         Some(0) => drop(constants.insert(w, Bool::FALSE)),
                         Some(u32::MAX) => drop(constants.insert(w, Bool::TRUE)),
@@ -3127,7 +3863,13 @@ impl<'a> Lanes<'a> {
         let mut defs = HashMap::default();
         for (blk, block) in p.blocks.iter().enumerate() {
             defs.extend(block.phis.iter().map(|ph| (ph.value, blk)));
-            defs.extend(block.insts.iter().flat_map(|i| i.writes.iter()).map(|w| (w.1, blk)));
+            defs.extend(
+                block
+                    .insts
+                    .iter()
+                    .flat_map(|i| i.writes.iter())
+                    .map(|w| (w.1, blk)),
+            );
         }
         // (in the order of the joins' values: the same conditions from run to run)
         let mut masks: Vec<(&Value, &Vec<Bool>)> = st.phi_masks.iter().collect();
@@ -3171,8 +3913,11 @@ impl<'a> Lanes<'a> {
         }
         let within = (0..n)
             .map(|blk| {
-                let mut hs: Vec<usize> =
-                    loops.iter().filter(|(_, set)| index[blk] != usize::MAX && set[index[blk]]).map(|(&h, _)| h).collect();
+                let mut hs: Vec<usize> = loops
+                    .iter()
+                    .filter(|(_, set)| index[blk] != usize::MAX && set[index[blk]])
+                    .map(|(&h, _)| h)
+                    .collect();
                 hs.sort_unstable();
                 hs
             })
@@ -3236,7 +3981,9 @@ impl<'a> Lanes<'a> {
             return c;
         }
         let walks = &self.walk_sets;
-        self.b.forget_where(c, &|i| walks.iter().any(|w| w.get(i).copied().unwrap_or(false)))
+        self.b.forget_where(c, &|i| {
+            walks.iter().any(|w| w.get(i).copied().unwrap_or(false))
+        })
     }
 
     fn or(&mut self, a: Bool, c: Bool) -> Bool {
@@ -3254,7 +4001,13 @@ impl<'a> Lanes<'a> {
     /// What holds in a lane that leaves block `q` over its taken edge (`taken`) or the other.
     fn edge(&mut self, q: usize, taken: bool) -> Bool {
         match (self.when[q], self.p.blocks[q].exit) {
-            (Some(w), Exit::Branch { taken: t, not_taken: nt }) if t != nt => {
+            (
+                Some(w),
+                Exit::Branch {
+                    taken: t,
+                    not_taken: nt,
+                },
+            ) if t != nt => {
                 if taken {
                     w
                 } else {
@@ -3271,8 +4024,13 @@ impl<'a> Lanes<'a> {
             return c;
         }
         let loops = &self.loops;
-        let inside = |h: &usize, i: usize| loops.get(h).is_some_and(|set| set.get(i).copied().unwrap_or(false));
-        self.b.forget_where(c, &|i| headers.iter().any(|h| inside(h, i)))
+        let inside = |h: &usize, i: usize| {
+            loops
+                .get(h)
+                .is_some_and(|set| set.get(i).copied().unwrap_or(false))
+        };
+        self.b
+            .forget_where(c, &|i| headers.iter().any(|h| inside(h, i)))
     }
 
     /// `c` with the atoms born in site `k`'s walk, and in the loops of `headers`, forgotten.
@@ -3281,13 +4039,23 @@ impl<'a> Lanes<'a> {
             return c;
         }
         let (loops, walk) = (&self.loops, &self.walk_sets[k]);
-        let inside = |h: &usize, i: usize| loops.get(h).is_some_and(|set| set.get(i).copied().unwrap_or(false));
-        self.b.forget_where(c, &|i| walk.get(i).copied().unwrap_or(false) || headers.iter().any(|h| inside(h, i)))
+        let inside = |h: &usize, i: usize| {
+            loops
+                .get(h)
+                .is_some_and(|set| set.get(i).copied().unwrap_or(false))
+        };
+        self.b.forget_where(c, &|i| {
+            walk.get(i).copied().unwrap_or(false) || headers.iter().any(|h| inside(h, i))
+        })
     }
 
     /// The headers of the loops holding `from` or `also` and not `to`.
     fn left(&self, from: usize, also: Option<usize>, to: usize) -> Vec<usize> {
-        let mut hs: Vec<usize> = self.within[from].iter().chain(also.map_or(&[][..], |d| &self.within[d][..])).copied().collect();
+        let mut hs: Vec<usize> = self.within[from]
+            .iter()
+            .chain(also.map_or(&[][..], |d| &self.within[d][..]))
+            .copied()
+            .collect();
         hs.retain(|h| !self.within[to].contains(h));
         hs.sort_unstable();
         hs.dedup();
@@ -3312,7 +4080,11 @@ impl<'a> Lanes<'a> {
                 c = self.b.compose(c, var, f);
             }
             // into a loop's first pass from before it
-            if self.loops.contains_key(&s) { self.forget_loops(c, &[s]) } else { c }
+            if self.loops.contains_key(&s) {
+                self.forget_loops(c, &[s])
+            } else {
+                c
+            }
         };
         let e = self.edge(q, taken);
         self.b.and(c, e)
@@ -3376,7 +4148,15 @@ impl<'a> Lanes<'a> {
     /// a choice per lane, the new value in the guard's lanes and the old one in the others;
     /// a write that keeps part of the old value or adds into it ([`old_reads`]) carries the
     /// old value in every lane. Only lanes that reach the block hold what it writes.
-    fn written(&mut self, of: &HashMap<Value, Bool>, inst: &Inst, blk: usize, i: usize, r: Reg, new: Bool) -> Bool {
+    fn written(
+        &mut self,
+        of: &HashMap<Value, Bool>,
+        inst: &Inst,
+        blk: usize,
+        i: usize,
+        r: Reg,
+        new: Bool,
+    ) -> Bool {
         let old = |s: &mut Self| match inst.read(r).and_then(|v| of.get(&v).map(|&c| (v, c))) {
             Some((v, c)) => s.at_use(c, v, blk),
             None => Bool::FALSE,
@@ -3403,7 +4183,13 @@ impl<'a> Lanes<'a> {
     /// `of` follows (a select's operand only in the lanes that pick it, [`Self::pick`]). An
     /// instruction that reads other lanes' registers carries it in every lane if any lane's
     /// does.
-    fn sources(&mut self, of: &HashMap<Value, Bool>, inst: &Inst, blk: usize, data: &[Reg]) -> Bool {
+    fn sources(
+        &mut self,
+        of: &HashMap<Value, Bool>,
+        inst: &Inst,
+        blk: usize,
+        data: &[Reg],
+    ) -> Bool {
         let mut c = Bool::FALSE;
         for &(r, v) in &inst.reads {
             if let Some(&x) = of.get(&v).filter(|_| data.contains(&r)) {
@@ -3414,7 +4200,11 @@ impl<'a> Lanes<'a> {
                 c = self.b.or(c, x);
             }
         }
-        if c != Bool::FALSE && other_lanes(inst, &self.own) { Bool::TRUE } else { c }
+        if c != Bool::FALSE && other_lanes(inst, &self.own) {
+            Bool::TRUE
+        } else {
+            c
+        }
     }
 
     /// The registers among `operands` through which `inst` (in block `blk`) reads a value
@@ -3422,7 +4212,13 @@ impl<'a> Lanes<'a> {
     /// reads its own lane's register (a select's operand only in the lanes that pick it,
     /// [`Self::pick`]), every lane where it reads other lanes' (a read across lanes is a read
     /// in any lane).
-    fn used(&mut self, of: &HashMap<Value, Bool>, inst: &Inst, blk: usize, operands: &[Reg]) -> Vec<(Reg, Bool)> {
+    fn used(
+        &mut self,
+        of: &HashMap<Value, Bool>,
+        inst: &Inst,
+        blk: usize,
+        operands: &[Reg],
+    ) -> Vec<(Reg, Bool)> {
         let anywhere = other_lanes(inst, &self.own);
         let mut out = Vec::new();
         for &(r, v) in inst.reads.iter().filter(|(r, _)| operands.contains(r)) {
@@ -3444,7 +4240,9 @@ impl<'a> Lanes<'a> {
     /// For a select of a register into itself (`v_cndmask_b32 v<d>` with `v<d>` one of its
     /// operands, [`Self::pick`]): the register, and the lanes that keep its value.
     fn keeps(&mut self, inst: &Inst, blk: usize) -> Option<(Reg, Bool)> {
-        let [(d @ Reg::V(_), _)] = inst.writes[..] else { return None };
+        let [(d @ Reg::V(_), _)] = inst.writes[..] else {
+            return None;
+        };
         let k = self.pick(inst, blk, d)?;
         Some((d, k))
     }
@@ -3456,8 +4254,13 @@ impl<'a> Lanes<'a> {
     fn pick(&mut self, inst: &Inst, blk: usize, r: Reg) -> Option<Bool> {
         let mask = select_mask(inst)?;
         let m = *self.selects.get(&mask)?;
-        let Fields::Valu(v) = &inst.fields else { return None };
-        let (first, second) = (regs_of(v.src.first()?).contains(&r), regs_of(v.src.get(1)?).contains(&r));
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        let (first, second) = (
+            regs_of(v.src.first()?).contains(&r),
+            regs_of(v.src.get(1)?).contains(&r),
+        );
         let k = match (first, second) {
             (true, false) => self.b.not(m),
             (false, true) => m,
@@ -3490,9 +4293,13 @@ fn other_lanes(inst: &Inst, own: &HashSet<Value>) -> bool {
             v.dpp.is_some()
                 || name.starts_with("v_readlane")
                 || name.starts_with("v_permlane")
-                || name.starts_with("v_readfirstlane") && !inst.writes.iter().any(|w| own.contains(&w.1))
+                || name.starts_with("v_readfirstlane")
+                    && !inst.writes.iter().any(|w| own.contains(&w.1))
         }
-        Fields::Ds { .. } => matches!(name, "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32"),
+        Fields::Ds { .. } => matches!(
+            name,
+            "ds_swizzle_b32" | "ds_permute_b32" | "ds_bpermute_b32"
+        ),
         _ => false,
     }
 }
@@ -3500,7 +4307,9 @@ fn other_lanes(inst: &Inst, own: &HashSet<Value>) -> bool {
 /// The value of the mask `v_cndmask_b32` `inst` reads as its condition (a lane takes the
 /// second operand where its bit is set); `None` for another instruction, or a DPP select.
 fn select_mask(inst: &Inst) -> Option<Value> {
-    let Fields::Valu(v) = &inst.fields else { return None };
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
     if inst.name() != "v_cndmask_b32" || v.dpp.is_some() {
         return None;
     }
@@ -3519,29 +4328,54 @@ fn select_mask(inst: &Inst) -> Option<Value> {
 /// lane.) For [`lane_live_in`] only: where values are followed the value is still taken as
 /// any lane's.
 fn active_lane_reads(p: &Program) -> HashSet<Value> {
-    let exec = Operand::Scalar { code: EXEC, dwords: 1 };
+    let exec = Operand::Scalar {
+        code: EXEC,
+        dwords: 1,
+    };
     let mut out = HashSet::default();
     for block in &p.blocks {
         // (each value's writer in this block, by index; EXEC unchanged from it to the read)
-        let at: HashMap<Value, usize> =
-            block.insts.iter().enumerate().flat_map(|(k, i)| i.writes.iter().map(move |w| (w.1, k))).collect();
-        let exec_since = |from: usize, to: usize| block.insts[from + 1..to].iter().any(|i| i.write(Reg::S(EXEC)).is_some());
+        let at: HashMap<Value, usize> = block
+            .insts
+            .iter()
+            .enumerate()
+            .flat_map(|(k, i)| i.writes.iter().map(move |w| (w.1, k)))
+            .collect();
+        let exec_since = |from: usize, to: usize| {
+            block.insts[from + 1..to]
+                .iter()
+                .any(|i| i.write(Reg::S(EXEC)).is_some())
+        };
         for (k, inst) in block.insts.iter().enumerate() {
-            let Fields::Valu(v) = &inst.fields else { continue };
+            let Fields::Valu(v) = &inst.fields else {
+                continue;
+            };
             if inst.name() != "v_readlane_b32" {
                 continue;
             }
-            let Some(&Operand::Scalar { code, dwords: 1 }) = v.src.get(1) else { continue };
-            let Some(&f) = inst.read(Reg::S(code)).and_then(|l| at.get(&l)) else { continue };
+            let Some(&Operand::Scalar { code, dwords: 1 }) = v.src.get(1) else {
+                continue;
+            };
+            let Some(&f) = inst.read(Reg::S(code)).and_then(|l| at.get(&l)) else {
+                continue;
+            };
             let ff1 = &block.insts[f];
-            let Fields::Sop { src, .. } = &ff1.fields else { continue };
-            let [Operand::Scalar { code: m, dwords: 1 }] = src[..] else { continue };
+            let Fields::Sop { src, .. } = &ff1.fields else {
+                continue;
+            };
+            let [Operand::Scalar { code: m, dwords: 1 }] = src[..] else {
+                continue;
+            };
             if ff1.name() != "s_ff1_i32_b32" {
                 continue;
             }
-            let Some(&a) = ff1.read(Reg::S(m)).and_then(|x| at.get(&x)) else { continue };
+            let Some(&a) = ff1.read(Reg::S(m)).and_then(|x| at.get(&x)) else {
+                continue;
+            };
             let and = &block.insts[a];
-            let Fields::Sop { src, .. } = &and.fields else { continue };
+            let Fields::Sop { src, .. } = &and.fields else {
+                continue;
+            };
             if and.name() == "s_and_b32" && src.contains(&exec) && !exec_since(a, k) {
                 out.extend(inst.writes.iter().map(|w| w.1));
             }
@@ -3605,17 +4439,27 @@ fn lane_live_in(
         };
         let mut now = Live::new();
         for (s, taken) in edges {
-            let n = lanes.incoming[s].iter().position(|&e| e == (b, taken)).expect("an edge is an incoming edge");
+            let n = lanes.incoming[s]
+                .iter()
+                .position(|&e| e == (b, taken))
+                .expect("an edge is an incoming edge");
             for (r, reads) in &live[s] {
                 for (&at, &c) in reads {
-                    let c = if at == ANYWHERE { Bool::TRUE } else { lanes.carry_back(c, s, n) };
+                    let c = if at == ANYWHERE {
+                        Bool::TRUE
+                    } else {
+                        lanes.carry_back(c, s, n)
+                    };
                     add_read(lanes, &mut now, *r, at, c);
                 }
             }
         }
         Ok(now)
     };
-    let guarded: Vec<bool> = ends.iter().map(|end| entry_guarded(p, &lanes.guards, end.e)).collect();
+    let guarded: Vec<bool> = ends
+        .iter()
+        .map(|end| entry_guarded(p, &lanes.guards, end.e))
+        .collect();
     // Live at the loop head P of site `k`, as E (from before the loop) and J (over its back
     // edge) see it: what X' and P' leave live, with what the walk's atoms said forgotten. (One
     // query at E runs no body: nothing its body reads is read there.)
@@ -3655,7 +4499,12 @@ fn lane_live_in(
         for b in (0..p.blocks.len()).rev() {
             if let Some(k) = ends.iter().position(|end| end.e == b) {
                 let mut now = head(lanes, &live, &at_c, k);
-                for r in ends[k].site.inputs().into_iter().chain((0..1 + u8::from(p.wave64)).map(|i| Reg::S(EXEC + i))) {
+                for r in ends[k]
+                    .site
+                    .inputs()
+                    .into_iter()
+                    .chain((0..1 + u8::from(p.wave64)).map(|i| Reg::S(EXEC + i)))
+                {
                     add_read(lanes, &mut now, r, b, Bool::TRUE);
                 }
                 if now != live[b] {
@@ -3664,8 +4513,10 @@ fn lane_live_in(
                 }
                 continue;
             }
-            if let Some((k, range)) =
-                ends.iter().enumerate().find_map(|(k, end)| end.body.as_ref().filter(|r| r.blocks[b]).map(|r| (k, r)))
+            if let Some((k, range)) = ends
+                .iter()
+                .enumerate()
+                .find_map(|(k, end)| end.body.as_ref().filter(|r| r.blocks[b]).map(|r| (k, r)))
             {
                 let from = if b == range.c.0 { range.c.1 } else { 0 };
                 let (to, mut now) = if b == range.j.0 {
@@ -3674,14 +4525,22 @@ fn lane_live_in(
                     // (the commit at J reads it in J's lanes, as J's instruction would: a write
                     // of it in the body under J's guard ends it, `0fa0a1fcb90a8d21`
                     // at 0x615c)
-                    let at_j = lanes.guards[b].get(range.j.1).copied().flatten().unwrap_or(Bool::TRUE);
+                    let at_j = lanes.guards[b]
+                        .get(range.j.1)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(Bool::TRUE);
                     add_read(lanes, &mut after, Reg::V(decision), b, at_j);
                     (range.j.1, after)
                 } else {
                     (p.blocks[b].insts.len(), successors(lanes, &live, b)?)
                 };
                 backward(p, lanes, b, from..to, &mut now, skip);
-                let into = if b == range.c.0 { &mut at_c[k] } else { &mut live[b] };
+                let into = if b == range.c.0 {
+                    &mut at_c[k]
+                } else {
+                    &mut live[b]
+                };
                 if now != *into {
                     *into = now;
                     changed = true;
@@ -3734,7 +4593,9 @@ fn backward(
                 }
                 _ => guard,
             };
-            let Some(reads) = now.get_mut(r) else { continue };
+            let Some(reads) = now.get_mut(r) else {
+                continue;
+            };
             match guard {
                 // Under a guard, only the guard's lanes have the old value ended.
                 Some(g) if matches!(r, Reg::V(_)) => {
@@ -3804,7 +4665,10 @@ fn entry_guarded(p: &Program, guards: &[Vec<Option<Bool>>], e: usize) -> bool {
         if inst.write(Reg::S(EXEC)).is_some() || guards[e][k].is_some() {
             return true;
         }
-        if !matches!(inst.fields, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) {
+        if !matches!(
+            inst.fields,
+            Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }
+        ) {
             return false;
         }
     }
@@ -3820,7 +4684,9 @@ fn data_sources(inst: &Inst) -> Option<Vec<Reg>> {
         Fields::Valu(_) if name.starts_with("v_cmp") => return Some(Vec::new()),
         Fields::Valu(v) if name == "v_cndmask_b32" => &v.src[..v.src.len().min(2)],
         Fields::Valu(v) => &v.src,
-        Fields::Sop { .. } if name.starts_with("s_cmp") || name.starts_with("s_bitcmp") => return Some(Vec::new()),
+        Fields::Sop { .. } if name.starts_with("s_cmp") || name.starts_with("s_bitcmp") => {
+            return Some(Vec::new());
+        }
         // (a carry in is data)
         Fields::Sop { src, .. } if matches!(name, "s_addc_u32" | "s_subb_u32") => {
             return Some(src.iter().flat_map(regs_of).chain([Reg::Scc]).collect());
@@ -3842,8 +4708,14 @@ fn follow(block: &Block, tainted: &mut HashSet<Value>) -> bool {
         }
     }
     for inst in &block.insts {
-        let Some(data) = data_sources(inst) else { continue };
-        if inst.reads.iter().any(|(r, v)| data.contains(r) && tainted.contains(v)) {
+        let Some(data) = data_sources(inst) else {
+            continue;
+        };
+        if inst
+            .reads
+            .iter()
+            .any(|(r, v)| data.contains(r) && tainted.contains(v))
+        {
             for w in &inst.writes {
                 changed |= tainted.insert(w.1);
             }
@@ -3854,9 +4726,12 @@ fn follow(block: &Block, tainted: &mut HashSet<Value>) -> bool {
 
 /// The values the view load at `offset` writes (its descriptor's four dwords).
 fn view_words(p: &Program, offset: usize) -> Result<HashSet<Value>, String> {
-    let (_, view) = inst_at(p, offset).ok_or_else(|| format!("no instruction at the view load {offset:#x}"))?;
+    let (_, view) =
+        inst_at(p, offset).ok_or_else(|| format!("no instruction at the view load {offset:#x}"))?;
     if view.name() != "s_load_dwordx4" {
-        return Err(format!("the view load at {offset:#x} is not s_load_dwordx4"));
+        return Err(format!(
+            "the view load at {offset:#x} is not s_load_dwordx4"
+        ));
     }
     Ok(view.writes.iter().map(|w| w.1).collect())
 }
@@ -3884,9 +4759,17 @@ fn listed_loads(sites: &[Site]) -> Vec<(usize, usize, Listed)> {
     let mut out = Vec::new();
     for (k, site) in sites.iter().enumerate() {
         out.extend(site.roots.iter().map(|&o| (o, k, Listed::Root)));
-        out.extend(site.loads.iter().map(|&(o, f)| (o, k, Listed::Committed(f))));
+        out.extend(
+            site.loads
+                .iter()
+                .map(|&(o, f)| (o, k, Listed::Committed(f))),
+        );
         if let Some(body) = &site.body {
-            out.extend(body.loads.iter().map(|&(o, f)| (o, k, Listed::Candidate(f))));
+            out.extend(
+                body.loads
+                    .iter()
+                    .map(|&(o, f)| (o, k, Listed::Candidate(f))),
+            );
         }
     }
     out
@@ -3924,7 +4807,12 @@ impl Kept<'_> {
     /// The kept instructions, with block and index.
     fn insts(&self) -> impl Iterator<Item = (usize, usize, &Inst)> + '_ {
         self.order.iter().flat_map(move |&b| {
-            self.p.blocks[b].insts.iter().enumerate().filter(move |(i, _)| self.inst(b, *i)).map(move |(i, inst)| (b, i, inst))
+            self.p.blocks[b]
+                .insts
+                .iter()
+                .enumerate()
+                .filter(move |(i, _)| self.inst(b, *i))
+                .map(move |(i, inst)| (b, i, inst))
         })
     }
 
@@ -3938,10 +4826,13 @@ impl Kept<'_> {
     fn through(&self, lanes: &mut Lanes, of: &HashMap<Value, Bool>) -> Vec<(Value, Bool)> {
         let mut out = Vec::new();
         for (k, (site, w)) in self.sites.iter().zip(self.walks).enumerate() {
-            let Some(e) = block_at(self.p, site.entry) else { continue };
+            let Some(e) = block_at(self.p, site.entry) else {
+                continue;
+            };
             let block = &self.p.blocks[e];
             for ph in &block.phis {
-                if !site.meaning(ph.reg).is_none_or(Meaning::reads_entry) || site.candidate(ph.reg) {
+                if !site.meaning(ph.reg).is_none_or(Meaning::reads_entry) || site.candidate(ph.reg)
+                {
                     continue;
                 }
                 let mut c = Bool::FALSE;
@@ -3966,9 +4857,18 @@ impl Kept<'_> {
                 // (the walk's own values: a body's are its code's, which is kept)
                 for (b, wb) in self.p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
                     if !self.phis(b) {
-                        out.extend(wb.phis.iter().filter(|q| q.reg == ph.reg).map(|q| (q.value, c)));
+                        out.extend(
+                            wb.phis
+                                .iter()
+                                .filter(|q| q.reg == ph.reg)
+                                .map(|q| (q.value, c)),
+                        );
                     }
-                    let walk = wb.insts.iter().enumerate().filter(|(i, _)| !self.inst(b, *i));
+                    let walk = wb
+                        .insts
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !self.inst(b, *i));
                     out.extend(walk.filter_map(|(_, i)| i.write(ph.reg)).map(|v| (v, c)));
                 }
             }
@@ -3998,7 +4898,12 @@ impl Kept<'_> {
                         changed |= raise(lanes, &mut of, ph.value, c);
                     }
                 }
-                for (i, inst) in block.insts.iter().enumerate().filter(|(i, _)| self.inst(b, *i)) {
+                for (i, inst) in block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| self.inst(b, *i))
+                {
                     let new = match data_sources(inst) {
                         Some(data) => lanes.sources(&of, inst, b, &data),
                         None => Bool::FALSE,
@@ -4023,7 +4928,10 @@ impl Kept<'_> {
     fn reads(&self, lanes: &mut Lanes, of: &HashMap<Value, Bool>, b: usize, i: usize) -> bool {
         let inst = &self.p.blocks[b].insts[i];
         let operands = crate::ir::operand_reads(self.p, inst);
-        let c = lanes.used(of, inst, b, &operands).iter().fold(Bool::FALSE, |u, &(_, c)| lanes.or(u, c));
+        let c = lanes
+            .used(of, inst, b, &operands)
+            .iter()
+            .fold(Bool::FALSE, |u, &(_, c)| lanes.or(u, c));
         lanes.runs(b, i, c)
     }
 }
@@ -4035,7 +4943,11 @@ fn body_value_at_j(p: &Program, range: &Range, r: Reg) -> Option<Value> {
     let (mut b, mut end) = range.j;
     for _ in 0..p.blocks.len() {
         let from = if b == range.c.0 { range.c.1 } else { 0 };
-        if let Some(v) = p.blocks[b].insts[from..end.max(from)].iter().rev().find_map(|i| i.write(r)) {
+        if let Some(v) = p.blocks[b].insts[from..end.max(from)]
+            .iter()
+            .rev()
+            .find_map(|i| i.write(r))
+        {
             return Some(v);
         }
         if !range.phis(b) {
@@ -4056,9 +4968,20 @@ fn walk_values(p: &Program, w: &[bool], body: Option<&Range>, regs: &[Reg]) -> H
     let ours = |r: Reg| regs.contains(&r);
     for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| w[*b]) {
         if body.is_none_or(|r| !r.phis(b)) {
-            out.extend(block.phis.iter().filter(|ph| ours(ph.reg)).map(|ph| ph.value));
+            out.extend(
+                block
+                    .phis
+                    .iter()
+                    .filter(|ph| ours(ph.reg))
+                    .map(|ph| ph.value),
+            );
         }
-        for (_, inst) in block.insts.iter().enumerate().filter(|(i, _)| body.is_none_or(|r| !r.contains(b, *i))) {
+        for (_, inst) in block
+            .insts
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| body.is_none_or(|r| !r.contains(b, *i)))
+        {
             out.extend(inst.writes.iter().filter(|w| ours(w.0)).map(|w| w.1));
         }
     }
@@ -4069,7 +4992,9 @@ fn walk_values(p: &Program, w: &[bool], body: Option<&Range>, regs: &[Reg]) -> H
 /// not its address; its address register may be its destination).
 fn reads_any(p: &Program, inst: &Inst, values: &HashSet<Value>) -> bool {
     let operands = crate::ir::operand_reads(p, inst);
-    inst.reads.iter().any(|&(r, v)| values.contains(&v) && operands.contains(&r))
+    inst.reads
+        .iter()
+        .any(|&(r, v)| values.contains(&v) && operands.contains(&r))
 }
 
 /// The checks of the structure's memory:
@@ -4104,21 +5029,32 @@ fn memory_check(
     let sites = entry.sites;
     let inside = |b: usize| walks.iter().any(|w| w[b]);
     let order = crate::ir::reverse_postorder(&p.blocks);
-    let kept = Kept { p, sites, walks, ranges, order: order.clone() };
+    let kept = Kept {
+        p,
+        sites,
+        walks,
+        ranges,
+        order: order.clone(),
+    };
     // The view each walk starts from.
     let mut views: Vec<HashSet<Value>> = Vec::new();
     for site in sites {
         let words = view_words(p, site.view_load())?;
         let mut from = words.clone();
-        while order.iter().fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c) {}
+        while order
+            .iter()
+            .fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c)
+        {}
         let (_, test) = inst_at(p, site.test).expect("checked in check_site");
         let feeds = match (&test.fields, site.bottom) {
-            (Fields::Image { addr, .. }, None) => {
-                addr.iter().flat_map(regs_of).take(2).any(|r| test.read(r).is_some_and(|v| from.contains(&v)))
-            }
-            (Fields::Image { rsrc, .. }, Some(_)) => {
-                regs_of(rsrc).first().is_some_and(|&r| test.read(r).is_some_and(|v| from.contains(&v)))
-            }
+            (Fields::Image { addr, .. }, None) => addr
+                .iter()
+                .flat_map(regs_of)
+                .take(2)
+                .any(|r| test.read(r).is_some_and(|v| from.contains(&v))),
+            (Fields::Image { rsrc, .. }, Some(_)) => regs_of(rsrc)
+                .first()
+                .is_some_and(|&r| test.read(r).is_some_and(|v| from.contains(&v))),
             _ => false,
         };
         if !feeds {
@@ -4133,25 +5069,39 @@ fn memory_check(
     // The listed loads, each where and what it must be.
     let mut at: HashMap<usize, (usize, Listed, usize, usize)> = HashMap::default();
     for (o, k, what) in listed_loads(sites) {
-        let (b, i) = unique_inst(p, o).ok_or_else(|| format!("no single instruction at the listed load {o:#x}"))?;
+        let (b, i) = unique_inst(p, o)
+            .ok_or_else(|| format!("no single instruction at the listed load {o:#x}"))?;
         let load = &p.blocks[b].insts[i];
         // (a matrix's or corners' elements a load of several dwords, the width checked below)
         let committed = |f: Field| {
             load.name() == "global_load_dword"
-                || f.extended() && matches!(load.name(), "global_load_dwordx2" | "global_load_dwordx3" | "global_load_dwordx4")
+                || f.extended()
+                    && matches!(
+                        load.name(),
+                        "global_load_dwordx2" | "global_load_dwordx3" | "global_load_dwordx4"
+                    )
         };
         let ok = match what {
-            Listed::Root => !inside(b) && matches!(load.name(), "global_load_dword" | "s_load_dword"),
+            Listed::Root => {
+                !inside(b) && matches!(load.name(), "global_load_dword" | "s_load_dword")
+            }
             Listed::Committed(f) => !inside(b) && committed(f),
             Listed::Candidate(_) => {
-                ranges[k].as_ref().is_some_and(|r| r.contains(b, i)) && load.name() == "global_load_dword"
+                ranges[k].as_ref().is_some_and(|r| r.contains(b, i))
+                    && load.name() == "global_load_dword"
             }
         };
         if !ok {
             return Err(match what {
-                Listed::Root => format!("the root load at {o:#x} is not a global_load_dword or s_load_dword outside the walk"),
-                Listed::Committed(_) => format!("the field load at {o:#x} is not a global_load_dword outside the walks"),
-                Listed::Candidate(_) => format!("the candidate's field load at {o:#x} is not a global_load_dword in its body"),
+                Listed::Root => format!(
+                    "the root load at {o:#x} is not a global_load_dword or s_load_dword outside the walk"
+                ),
+                Listed::Committed(_) => {
+                    format!("the field load at {o:#x} is not a global_load_dword outside the walks")
+                }
+                Listed::Candidate(_) => format!(
+                    "the candidate's field load at {o:#x} is not a global_load_dword in its body"
+                ),
             });
         }
         // One VGPR, or for a matrix's or corners' elements one each, within the 12 or 9.
@@ -4161,33 +5111,54 @@ fn memory_check(
             _ => 1,
         };
         if what != Listed::Root
-            && (load.writes.is_empty() || load.writes.len() > width || load.writes.iter().any(|w| !matches!(w.0, Reg::V(_))))
+            && (load.writes.is_empty()
+                || load.writes.len() > width
+                || load.writes.iter().any(|w| !matches!(w.0, Reg::V(_))))
         {
-            return Err(format!("the field load at {o:#x} writes other than its field's VGPRs"));
+            return Err(format!(
+                "the field load at {o:#x} writes other than its field's VGPRs"
+            ));
         }
         if at.insert(o, (k, what, b, i)).is_some() {
             return Err(format!("the load at {o:#x} is listed twice"));
         }
     }
     let loaded = |pick: &dyn Fn(usize, Listed) -> bool| -> HashSet<Value> {
-        at.values().filter(|&&(k, what, _, _)| pick(k, what)).map(|&(_, _, b, i)| p.blocks[b].insts[i].writes[0].1).collect()
+        at.values()
+            .filter(|&&(k, what, _, _)| pick(k, what))
+            .map(|&(_, _, b, i)| p.blocks[b].insts[i].writes[0].1)
+            .collect()
     };
     // The node pointers: those the walk's part outside the body leaves in the committed
     // outputs, and in the candidate registers.
     let pointer_regs = |list: &[(u8, Meaning)], reg: fn(u8) -> Reg| -> Vec<Reg> {
-        list.iter().filter(|o| o.1.pointer()).map(|o| reg(o.0)).collect()
+        list.iter()
+            .filter(|o| o.1.pointer())
+            .map(|o| reg(o.0))
+            .collect()
     };
     let committed: Vec<HashSet<Value>> = sites
         .iter()
         .enumerate()
-        .map(|(k, s)| walk_values(p, &walks[k], ranges[k].as_ref(), &pointer_regs(s.outputs, Reg::V)))
+        .map(|(k, s)| {
+            walk_values(
+                p,
+                &walks[k],
+                ranges[k].as_ref(),
+                &pointer_regs(s.outputs, Reg::V),
+            )
+        })
         .collect();
     let candidate: Vec<HashSet<Value>> = sites
         .iter()
         .enumerate()
         .map(|(k, s)| {
             let regs = s.body.as_ref().map_or_else(Vec::new, |b| {
-                [pointer_regs(b.candidates, Reg::V), pointer_regs(b.scalars, Reg::S)].concat()
+                [
+                    pointer_regs(b.candidates, Reg::V),
+                    pointer_regs(b.scalars, Reg::S),
+                ]
+                .concat()
             });
             walk_values(p, &walks[k], ranges[k].as_ref(), &regs)
         })
@@ -4211,7 +5182,11 @@ fn memory_check(
         }
         let memory = matches!(
             inst.fields,
-            Fields::Smem { .. } | Fields::Flat { .. } | Fields::Buffer { .. } | Fields::Image { .. } | Fields::Ds { .. }
+            Fields::Smem { .. }
+                | Fields::Flat { .. }
+                | Fields::Buffer { .. }
+                | Fields::Image { .. }
+                | Fields::Ds { .. }
         );
         if memory && !at.contains_key(&inst.machine.offset) {
             return Err(format!(
@@ -4221,7 +5196,10 @@ fn memory_check(
             ));
         }
         if matches!(inst.fields, Fields::Exp { .. }) {
-            return Err(format!("an export at {:#x} of a structure address", inst.machine.offset));
+            return Err(format!(
+                "an export at {:#x} of a structure address",
+                inst.machine.offset
+            ));
         }
     }
     // Each listed load's address from its own site: a root from its view (followed outside
@@ -4233,19 +5211,30 @@ fn memory_check(
             Listed::Root => (views[k].clone(), "view"),
             Listed::Committed(_) => {
                 let g = group(k);
-                let mut from: HashSet<Value> = g.iter().flat_map(|&s| committed[s].iter().copied()).collect();
-                from.extend(loaded(&|s, w| g.contains(&s) && w == Listed::Committed(Field::Base)));
+                let mut from: HashSet<Value> = g
+                    .iter()
+                    .flat_map(|&s| committed[s].iter().copied())
+                    .collect();
+                from.extend(loaded(&|s, w| {
+                    g.contains(&s) && w == Listed::Committed(Field::Base)
+                }));
                 (from, "committed pointers")
             }
             Listed::Candidate(_) => {
                 let mut from = candidate[k].clone();
-                from.extend(loaded(&|s, w| s == k && w == Listed::Candidate(Field::Base)));
+                from.extend(loaded(&|s, w| {
+                    s == k && w == Listed::Candidate(Field::Base)
+                }));
                 (from, "candidate's pointers")
             }
         };
         let derived = if what == Listed::Root {
             let mut from = from;
-            while order.iter().filter(|&&b| !inside(b)).fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c) {}
+            while order
+                .iter()
+                .filter(|&&b| !inside(b))
+                .fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c)
+            {}
             reads_any(p, &p.blocks[b].insts[i], &from)
         } else {
             let from = kept.derive(lanes, &from);
@@ -4253,8 +5242,12 @@ fn memory_check(
         };
         if !derived {
             return Err(match what {
-                Listed::Root => format!("the root load at {o:#x} does not take its address from its site's view"),
-                _ => format!("the load at {o:#x} does not take its address from its site's {whose}"),
+                Listed::Root => format!(
+                    "the root load at {o:#x} does not take its address from its site's view"
+                ),
+                _ => {
+                    format!("the load at {o:#x} does not take its address from its site's {whose}")
+                }
             });
         }
     }
@@ -4281,19 +5274,31 @@ fn pointer_uses(
 ) -> Result<(), String> {
     // Values made from a pointer; those that are not the pointer itself (a copy, or a join
     // with values not made from one); compare results that only choose. Each with its lanes.
-    let mut made: HashMap<Value, Bool> =
-        committed.iter().chain(candidate).flatten().chain(bases).map(|&v| (v, Bool::TRUE)).collect();
+    let mut made: HashMap<Value, Bool> = committed
+        .iter()
+        .chain(candidate)
+        .flatten()
+        .chain(bases)
+        .map(|&v| (v, Bool::TRUE))
+        .collect();
     let mut inexact: HashMap<Value, Bool> = bases.iter().map(|&v| (v, Bool::TRUE)).collect();
     let mut chooser: HashMap<Value, Bool> = HashMap::default();
     // Values that are a node pointer's kind ([`pointer_kind`]) where it is the pointer
     // itself; a compare of one that is a kind test reads it as the status test reads the
     // pointer. (As the facts, only for the programs whose sites give matrix or corner fields.)
     let mut kinds: HashMap<Value, Bool> = HashMap::default();
-    let compare = |inst: &Inst| inst.name().starts_with("v_cmp") || inst.name().starts_with("s_cmp") || inst.name().starts_with("s_bitcmp");
-    let select_condition = |inst: &Inst, r: Reg| {
-        (inst.name() == "v_cndmask_b32" || inst.name().starts_with("s_cselect")) && data_sources(inst).is_some_and(|d| !d.contains(&r))
+    let compare = |inst: &Inst| {
+        inst.name().starts_with("v_cmp")
+            || inst.name().starts_with("s_cmp")
+            || inst.name().starts_with("s_bitcmp")
     };
-    let union = |lanes: &mut Lanes, all: &[(Reg, Bool)]| all.iter().fold(Bool::FALSE, |u, &(_, c)| lanes.or(u, c));
+    let select_condition = |inst: &Inst, r: Reg| {
+        (inst.name() == "v_cndmask_b32" || inst.name().starts_with("s_cselect"))
+            && data_sources(inst).is_some_and(|d| !d.contains(&r))
+    };
+    let union = |lanes: &mut Lanes, all: &[(Reg, Bool)]| {
+        all.iter().fold(Bool::FALSE, |u, &(_, c)| lanes.or(u, c))
+    };
     let mut changed = true;
     while changed && !lanes.b.overflowed() {
         changed = false;
@@ -4312,13 +5317,23 @@ fn pointer_uses(
                     changed |= raise(lanes, &mut kinds, ph.value, c);
                 }
             }
-            for (i, inst) in block.insts.iter().enumerate().filter(|(i, _)| kept.inst(b, *i)) {
+            for (i, inst) in block
+                .insts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| kept.inst(b, *i))
+            {
                 // (no lane runs `inst` against what its guard's compares are known by)
-                let known = facts.as_mut().map_or(Bool::TRUE, |f| f.at(p, kept, lanes, b, i));
+                let known = facts
+                    .as_mut()
+                    .map_or(Bool::TRUE, |f| f.at(p, kept, lanes, b, i));
                 let operands = reads_of(p, inst);
                 let read = lanes.used(&made, inst, b, &operands);
-                let conditions: Vec<(Reg, Bool)> =
-                    lanes.used(&chooser, inst, b, &operands).into_iter().filter(|&(r, _)| select_condition(inst, r)).collect();
+                let conditions: Vec<(Reg, Bool)> = lanes
+                    .used(&chooser, inst, b, &operands)
+                    .into_iter()
+                    .filter(|&(r, _)| select_condition(inst, r))
+                    .collect();
                 let chosen = union(lanes, &conditions);
                 if let Some(r) = pointer_kind(inst).filter(|_| facts.is_some()) {
                     let all = lanes.used(&made, inst, b, &[r]);
@@ -4335,11 +5350,15 @@ fn pointer_uses(
                 // (each read a status test, or a kind test of a kind in every lane it is read)
                 let mut tests = Vec::with_capacity(read.len());
                 for &(r, c) in &read {
-                    let test = status_test(inst, r) || facts.is_some() && kind_test(inst, r) && {
-                        let k = lanes.used(&kinds, inst, b, &[r]).first().map_or(Bool::FALSE, |u| u.1);
-                        let other = lanes.not(k);
-                        lanes.and(c, other) == Bool::FALSE
-                    };
+                    let test = status_test(inst, r)
+                        || facts.is_some() && kind_test(inst, r) && {
+                            let k = lanes
+                                .used(&kinds, inst, b, &[r])
+                                .first()
+                                .map_or(Bool::FALSE, |u| u.1);
+                            let other = lanes.not(k);
+                            lanes.and(c, other) == Bool::FALSE
+                        };
                     tests.push(test);
                 }
                 let (mut new_made, mut new_inexact) = (Bool::FALSE, Bool::FALSE);
@@ -4419,12 +5438,17 @@ fn pointer_uses(
                 continue;
             }
             let ok = if status_test(inst, r) {
-                let c = lanes.used(&inexact, inst, b, &[r]).first().map_or(Bool::FALSE, |u| u.1);
+                let c = lanes
+                    .used(&inexact, inst, b, &[r])
+                    .first()
+                    .map_or(Bool::FALSE, |u| u.1);
                 !lanes.runs(b, i, c)
             } else {
                 compare(inst)
                     || data_sources(inst).is_some_and(|d| d.contains(&r))
-                    || at.get(&o).is_some_and(|&(_, what, _, _)| what != Listed::Root)
+                    || at
+                        .get(&o)
+                        .is_some_and(|&(_, what, _, _)| what != Listed::Root)
             };
             if !ok {
                 return Err(format!(
@@ -4454,7 +5478,15 @@ struct Facts {
 impl Facts {
     /// [`Lanes::runs`], with what the compares guarding instruction `i` of block `blk` are
     /// known by.
-    fn runs(&mut self, p: &Program, kept: &Kept, lanes: &mut Lanes, blk: usize, i: usize, c: Bool) -> bool {
+    fn runs(
+        &mut self,
+        p: &Program,
+        kept: &Kept,
+        lanes: &mut Lanes,
+        blk: usize,
+        i: usize,
+        c: Bool,
+    ) -> bool {
         if !lanes.runs(blk, i, c) {
             return false;
         }
@@ -4491,11 +5523,29 @@ impl Facts {
         f
     }
 
-    fn compare_fact(&mut self, p: &Program, kept: &Kept, lanes: &mut Lanes, v: Value) -> Option<Bool> {
+    fn compare_fact(
+        &mut self,
+        p: &Program,
+        kept: &Kept,
+        lanes: &mut Lanes,
+        v: Value,
+    ) -> Option<Bool> {
         let blk = *lanes.defs.get(&v)?;
-        let inst = p.blocks[blk].insts.iter().find(|inst| inst.writes.iter().any(|w| w.1 == v))?;
-        let Fields::Valu(f) = &inst.fields else { return None };
-        if f.abs != 0 || f.neg != 0 || f.opsel != 0 || f.clamp || f.omod != 0 || f.sdwa.is_some() || f.dpp.is_some() {
+        let inst = p.blocks[blk]
+            .insts
+            .iter()
+            .find(|inst| inst.writes.iter().any(|w| w.1 == v))?;
+        let Fields::Valu(f) = &inst.fields else {
+            return None;
+        };
+        if f.abs != 0
+            || f.neg != 0
+            || f.opsel != 0
+            || f.clamp
+            || f.omod != 0
+            || f.sdwa.is_some()
+            || f.dpp.is_some()
+        {
             return None;
         }
         let eq = match inst.name() {
@@ -4504,7 +5554,9 @@ impl Facts {
             _ => return None,
         };
         let (k, reg) = match f.src[..] {
-            [x, Operand::Vector { reg, dwords: 1 }] | [Operand::Vector { reg, dwords: 1 }, x] => (constant(&x)?, reg),
+            [x, Operand::Vector { reg, dwords: 1 }] | [Operand::Vector { reg, dwords: 1 }, x] => {
+                (constant(&x)?, reg)
+            }
             _ => return None,
         };
         let u = inst.read(Reg::V(reg))?;
@@ -4590,15 +5642,24 @@ impl Facts {
 /// a plain `v_and_b32`): a triangle's pointer has kind 0 to 3 (which of a node's triangles),
 /// the query's 1 has kind 1.
 fn pointer_kind(inst: &Inst) -> Option<Reg> {
-    let Fields::Valu(v) = &inst.fields else { return None };
-    if inst.name() != "v_and_b32" || v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+    let Fields::Valu(v) = &inst.fields else {
+        return None;
+    };
+    if inst.name() != "v_and_b32"
+        || v.abs != 0
+        || v.neg != 0
+        || v.opsel != 0
+        || v.clamp
+        || v.omod != 0
+        || v.sdwa.is_some()
+        || v.dpp.is_some()
+    {
         return None;
     }
     // (inline constant 7: code 135)
     match v.src[..] {
-        [Operand::Const(135), Operand::Vector { reg, dwords: 1 }] | [Operand::Vector { reg, dwords: 1 }, Operand::Const(135)] => {
-            Some(Reg::V(reg))
-        }
+        [Operand::Const(135), Operand::Vector { reg, dwords: 1 }]
+        | [Operand::Vector { reg, dwords: 1 }, Operand::Const(135)] => Some(Reg::V(reg)),
         _ => None,
     }
 }
@@ -4608,13 +5669,29 @@ fn pointer_kind(inst: &Inst) -> Option<Reg> {
 /// query's pointer gives what the walk's gives.
 fn kind_test(inst: &Inst, r: Reg) -> bool {
     let Reg::V(reg) = r else { return false };
-    let Fields::Valu(v) = &inst.fields else { return false };
-    if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    if v.abs != 0
+        || v.neg != 0
+        || v.opsel != 0
+        || v.clamp
+        || v.omod != 0
+        || v.sdwa.is_some()
+        || v.dpp.is_some()
+    {
         return false;
     }
     let name = inst.name();
-    let Some(rest) = name.strip_prefix("v_cmpx_").or_else(|| name.strip_prefix("v_cmp_")) else { return false };
-    let Some((op, ty)) = rest.split_once('_') else { return false };
+    let Some(rest) = name
+        .strip_prefix("v_cmpx_")
+        .or_else(|| name.strip_prefix("v_cmp_"))
+    else {
+        return false;
+    };
+    let Some((op, ty)) = rest.split_once('_') else {
+        return false;
+    };
     if !matches!(ty, "u32" | "i32") {
         return false;
     }
@@ -4665,9 +5742,14 @@ fn unknown_bits(
     at: &HashMap<usize, (usize, Listed, usize, usize)>,
 ) -> Result<(), String> {
     // (a body the query does not run, kept by a site for the other checks, gives no field)
-    let ran = |k: usize, what: Listed| !matches!(what, Listed::Candidate(_)) || !kept.sites[k].opaque_query();
-    let mut loads: Vec<(usize, Listed, usize, usize)> =
-        at.iter().filter(|(_, l)| ran(l.0, l.1)).map(|(&o, &(_, what, b, i))| (o, what, b, i)).collect();
+    let ran = |k: usize, what: Listed| {
+        !matches!(what, Listed::Candidate(_)) || !kept.sites[k].opaque_query()
+    };
+    let mut loads: Vec<(usize, Listed, usize, usize)> = at
+        .iter()
+        .filter(|(_, l)| ran(l.0, l.1))
+        .map(|(&o, &(_, what, b, i))| (o, what, b, i))
+        .collect();
     loads.sort_unstable_by_key(|l| l.0);
     let insts: Vec<(usize, usize)> = kept.insts().map(|(b, i, _)| (b, i)).collect();
     // (a load's value, or a right shift of it by a constant or an integer add or subtract of
@@ -4698,8 +5780,17 @@ fn unknown_bits(
                         changed |= raise(lanes, &mut holds, ph.value, c);
                     }
                 }
-                for (k, inst) in block.insts.iter().enumerate().filter(|(k, _)| kept.inst(blk, *k)) {
-                    let new = if (blk, k) == (b, i) { Bool::TRUE } else { Bool::FALSE };
+                for (k, inst) in block
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| kept.inst(blk, *k))
+                {
+                    let new = if (blk, k) == (b, i) {
+                        Bool::TRUE
+                    } else {
+                        Bool::FALSE
+                    };
                     for &(r, w) in &inst.writes {
                         let c = lanes.written(&holds, inst, blk, k, r, new);
                         changed |= raise(lanes, &mut holds, w, c);
@@ -4724,18 +5815,33 @@ fn unknown_bits(
             }
             for r in read {
                 let Fields::Valu(valu) = &inst.fields else {
-                    return Err(format!("the field load at {o:#x} ({field:?}) is read at {:#x} other than by an ALU instruction", inst.machine.offset));
+                    return Err(format!(
+                        "the field load at {o:#x} ({field:?}) is read at {:#x} other than by an ALU instruction",
+                        inst.machine.offset
+                    ));
                 };
                 let this = |op: &Operand| regs_of(op).first() == Some(&r);
-                let plain = valu.abs == 0 && valu.neg == 0 && valu.opsel == 0 && valu.sdwa.is_none() && valu.dpp.is_none();
+                let plain = valu.abs == 0
+                    && valu.neg == 0
+                    && valu.opsel == 0
+                    && valu.sdwa.is_none()
+                    && valu.dpp.is_none();
                 let k = |n: usize| valu.src.get(n).and_then(constant);
                 let drops = plain
                     && match (inst.name(), &valu.src[..]) {
-                        ("v_and_b32", [a, c]) if this(a) => constant(c).is_some_and(|c| c & unknown == 0),
-                        ("v_and_b32", [c, a]) if this(a) => constant(c).is_some_and(|c| c & unknown == 0),
-                        ("v_lshrrev_b32", [_, a]) if this(a) => k(0).is_some_and(|s| s < 32 && unknown >> s == 0),
+                        ("v_and_b32", [a, c]) if this(a) => {
+                            constant(c).is_some_and(|c| c & unknown == 0)
+                        }
+                        ("v_and_b32", [c, a]) if this(a) => {
+                            constant(c).is_some_and(|c| c & unknown == 0)
+                        }
+                        ("v_lshrrev_b32", [_, a]) if this(a) => {
+                            k(0).is_some_and(|s| s < 32 && unknown >> s == 0)
+                        }
                         ("v_bfe_u32", [a, _, _]) if this(a) => match (k(1), k(2)) {
-                            (Some(off), Some(width)) if off < 32 && width < 32 => (unknown >> off) & ((1u32 << width) - 1) == 0,
+                            (Some(off), Some(width)) if off < 32 && width < 32 => {
+                                (unknown >> off) & ((1u32 << width) - 1) == 0
+                            }
                             _ => false,
                         },
                         _ => false,
@@ -4774,7 +5880,12 @@ fn unknown_bits(
 fn low_bits(inst: &Inst, valu: &crate::gfx10::Valu, unknown: u32) -> Option<u32> {
     let plain = valu.abs == 0 && valu.neg == 0 && valu.opsel == 0 && !valu.clamp && valu.omod == 0;
     let plain = plain && valu.sdwa.is_none() && valu.dpp.is_none() && valu.src.len() == 2;
-    (plain && matches!(inst.name(), "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32") && unknown != 0)
+    (plain
+        && matches!(
+            inst.name(),
+            "v_add_nc_u32" | "v_sub_nc_u32" | "v_subrev_nc_u32"
+        )
+        && unknown != 0)
         .then(|| !((1u32 << unknown.trailing_zeros()) - 1))
 }
 
@@ -4784,7 +5895,12 @@ pub(crate) fn apply(plan: &Plan, p: &Program) -> Result<Program, ShaderError> {
 }
 
 /// [`apply`] on the blocks without phis (registers named, values renamed afterwards).
-fn edit(plan: &Plan, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Result<(), &'static str> {
+fn edit(
+    plan: &Plan,
+    blocks: &mut Vec<Block>,
+    wave64: bool,
+    vgprs: u16,
+) -> Result<(), &'static str> {
     let find = |blocks: &[Block], offset: usize| blocks.iter().position(|b| b.offset == offset);
     for planned in &plan.sites {
         let site = planned.site;
@@ -4799,7 +5915,13 @@ fn edit(plan: &Plan, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Resul
             let q = planned.synthetic(Kind::Query);
             // (one query at E lists field loads only where it gives extended fields)
             for &(o, field) in site.loads {
-                replace_load(blocks, o, field_source(field, planned.fields), wave64, vgprs)?;
+                replace_load(
+                    blocks,
+                    o,
+                    field_source(field, planned.fields),
+                    wave64,
+                    vgprs,
+                )?;
             }
             blocks[e].insts = vec![q.inst(site.entry, wave64)];
             blocks[e].exit = Exit::Jump(x);
@@ -4809,7 +5931,11 @@ fn edit(plan: &Plan, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Resul
         }
     }
     // (a program whose spares are only extended fields' blocks sets them too)
-    if let Some(planned) = plan.sites.iter().find(|s| s.body.is_some() || s.site.extended_fields()) {
+    if let Some(planned) = plan
+        .sites
+        .iter()
+        .find(|s| s.body.is_some() || s.site.extended_fields())
+    {
         init(planned, plan.spares, blocks, wave64);
     }
     drop_unreachable(blocks);
@@ -4818,7 +5944,12 @@ fn edit(plan: &Plan, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Resul
 
 /// The program's spare registers, `n` from the shared ones, 0 at its start.
 fn init(planned: &Planned, n: u8, blocks: &mut [Block], wave64: bool) {
-    let i = Synthetic { kind: Kind::Init, site: planned.ordinal, spare: planned.spare, fields: n };
+    let i = Synthetic {
+        kind: Kind::Init,
+        site: planned.ordinal,
+        spare: planned.spare,
+        fields: n,
+    };
     let start = blocks[0].offset;
     blocks[0].insts.insert(0, i.inst(start, wave64));
 }
@@ -4832,13 +5963,21 @@ enum Source {
 
 /// What a listed load of `field` becomes, the query's field registers from `fields`.
 fn field_source(field: Field, fields: u8) -> Source {
-    field.slot().map_or(Source::Const(field.constant()), |k| Source::Reg(fields + k))
+    field
+        .slot()
+        .map_or(Source::Const(field.constant()), |k| Source::Reg(fields + k))
 }
 
 /// The listed load at `offset` (in every block holding it) replaced by a copy of `from`
 /// into its destination: `v_mov_b32` or `s_mov_b32`; a load of several dwords by one copy a
 /// dword, of `from` and the registers after it.
-fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool, vgprs: u16) -> Result<(), &'static str> {
+fn replace_load(
+    blocks: &mut [Block],
+    offset: usize,
+    from: Source,
+    wave64: bool,
+    vgprs: u16,
+) -> Result<(), &'static str> {
     let mut found = false;
     for block in blocks.iter_mut() {
         let mut i = 0;
@@ -4867,7 +6006,6 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
                         encoding: Encoding::Vop1,
                         opcode: 1,
                         words: vec![0x7E00_0000 | u32::from(dst) << 17 | 1 << 9 | src],
-
                     },
                     // s_mov_b32 s<dst>, constant
                     (Reg::S(dst), Source::Const(_)) if dst < 106 => Instruction {
@@ -4875,7 +6013,6 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
                         encoding: Encoding::Sop1,
                         opcode: 3,
                         words: vec![0xBE80_0000 | u32::from(dst) << 16 | 3 << 8 | src],
-
                     },
                     _ => return Err("listed load destination"),
                 };
@@ -4894,9 +6031,24 @@ fn replace_load(blocks: &mut [Block], offset: usize, from: Source, wave64: bool,
 }
 
 /// An instruction we encode, checked to decode as `name`.
-fn encoded(words: Vec<u32>, encoding: Encoding, opcode: u16, name: &str, offset: usize, wave64: bool, vgprs: u16) -> Result<Inst, &'static str> {
-    let machine = Instruction { offset, encoding, opcode, words };
-    let inst = crate::ir::inst_of(machine, wave64, vgprs).map_err(|_| "an instruction the substitution encodes")?.ok_or("an instruction the substitution encodes")?;
+fn encoded(
+    words: Vec<u32>,
+    encoding: Encoding,
+    opcode: u16,
+    name: &str,
+    offset: usize,
+    wave64: bool,
+    vgprs: u16,
+) -> Result<Inst, &'static str> {
+    let machine = Instruction {
+        offset,
+        encoding,
+        opcode,
+        words,
+    };
+    let inst = crate::ir::inst_of(machine, wave64, vgprs)
+        .map_err(|_| "an instruction the substitution encodes")?
+        .ok_or("an instruction the substitution encodes")?;
     if inst.name() != name {
         return Err("an instruction the substitution encodes decodes otherwise");
     }
@@ -4908,28 +6060,60 @@ fn encoded(words: Vec<u32>, encoding: Encoding, opcode: u16, name: &str, offset:
 /// candidate's registers) and the body from C; the body goes from J to the commit and back
 /// to P; where the query is done, P goes to X' (the committed hit's registers) and X. The
 /// listed field loads become copies of the field registers.
-fn body_loop(planned: &Planned, range: &Range, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Result<(), &'static str> {
+fn body_loop(
+    planned: &Planned,
+    range: &Range,
+    blocks: &mut Vec<Block>,
+    wave64: bool,
+    vgprs: u16,
+) -> Result<(), &'static str> {
     let site = planned.site;
     let body = site.body.as_ref().ok_or("body")?;
     let (e, x) = (planned.e, planned.x);
     let s = planned.synthetic(Kind::Candidate);
     for &(o, field) in site.loads {
-        replace_load(blocks, o, field_source(field, planned.fields), wave64, vgprs)?;
+        replace_load(
+            blocks,
+            o,
+            field_source(field, planned.fields),
+            wave64,
+            vgprs,
+        )?;
     }
     for &(o, field) in body.loads {
-        replace_load(blocks, o, field_source(field, s.spare + CANDIDATE_FIELDS), wave64, vgprs)?;
+        replace_load(
+            blocks,
+            o,
+            field_source(field, s.spare + CANDIDATE_FIELDS),
+            wave64,
+            vgprs,
+        )?;
     }
     let n = blocks.len();
     let (head, cand, commit, out) = (n, n + 1, n + 2, n + 3);
-    let block = |offset: usize, insts: Vec<Inst>, exit: Exit| Block { offset, preds: Vec::new(), phis: Vec::new(), insts, exit };
+    let block = |offset: usize, insts: Vec<Inst>, exit: Exit| Block {
+        offset,
+        preds: Vec::new(),
+        phis: Vec::new(),
+        insts,
+        exit,
+    };
     // The body from C to J.
     let (c, j) = (range.c, range.j);
     let into = if c.1 == 0 {
         c.0
     } else {
-        let end = if c.0 == j.0 { j.1 } else { blocks[c.0].insts.len() };
+        let end = if c.0 == j.0 {
+            j.1
+        } else {
+            blocks[c.0].insts.len()
+        };
         let tail = blocks[c.0].insts[c.1..end].to_vec();
-        let exit = if c.0 == j.0 { Exit::Jump(commit) } else { blocks[c.0].exit };
+        let exit = if c.0 == j.0 {
+            Exit::Jump(commit)
+        } else {
+            blocks[c.0].exit
+        };
         blocks.push(block(body.c, tail, exit));
         n + 4
     };
@@ -4939,13 +6123,28 @@ fn body_loop(planned: &Planned, range: &Range, blocks: &mut Vec<Block>, wave64: 
     }
     // E, P, P', the commit and X'; where the walk never writes VCC, K keeps it from E to X'
     // (s_mov_b32 / s_mov_b64 s<K>, vcc at E, and back at X').
-    let (op, name) = if wave64 { (4, "s_mov_b64") } else { (3, "s_mov_b32") };
+    let (op, name) = if wave64 {
+        (4, "s_mov_b64")
+    } else {
+        (3, "s_mov_b32")
+    };
     let vcc = u32::from(crate::ir::VCC);
     let mov = |dst: u32, src: u32, offset: usize| {
-        encoded(vec![0xBE80_0000 | dst << 16 | op << 8 | src], Encoding::Sop1, op as u16, name, offset, wave64, vgprs)
+        encoded(
+            vec![0xBE80_0000 | dst << 16 | op << 8 | src],
+            Encoding::Sop1,
+            op as u16,
+            name,
+            offset,
+            wave64,
+            vgprs,
+        )
     };
     let (save, restore) = match planned.vcc {
-        Some(k) => (vec![mov(u32::from(k), vcc, site.entry)?], vec![mov(vcc, u32::from(k), site.exit)?]),
+        Some(k) => (
+            vec![mov(u32::from(k), vcc, site.entry)?],
+            vec![mov(vcc, u32::from(k), site.exit)?],
+        ),
         None => (Vec::new(), Vec::new()),
     };
     blocks[e].insts = vec![planned.synthetic(Kind::Trace).inst(site.entry, wave64)];
@@ -4953,15 +6152,46 @@ fn body_loop(planned: &Planned, range: &Range, blocks: &mut Vec<Block>, wave64: 
     blocks[e].exit = Exit::Jump(head);
     let flag = u32::from(planned.synthetic(Kind::Proceed).spare + PROCEED);
     // v_cmp_ne_u32_e32 vcc, 0, v<flag>; s_cbranch_vccz (to X')
-    let test = encoded(vec![0x7C00_0000 | 0xC5 << 17 | flag << 9 | 128], Encoding::Vopc, 0xC5, "v_cmp_ne_u32", site.entry, wave64, vgprs)?;
-    let branch = encoded(vec![0xBF80_0000 | 6 << 16], Encoding::Sopp, 6, "s_cbranch_vccz", site.entry, wave64, vgprs)?;
+    let test = encoded(
+        vec![0x7C00_0000 | 0xC5 << 17 | flag << 9 | 128],
+        Encoding::Vopc,
+        0xC5,
+        "v_cmp_ne_u32",
+        site.entry,
+        wave64,
+        vgprs,
+    )?;
+    let branch = encoded(
+        vec![0xBF80_0000 | 6 << 16],
+        Encoding::Sopp,
+        6,
+        "s_cbranch_vccz",
+        site.entry,
+        wave64,
+        vgprs,
+    )?;
     let proceed = planned.synthetic(Kind::Proceed).inst(site.entry, wave64);
     let commit = planned.synthetic(Kind::Commit).inst(body.j, wave64);
     let mut added = vec![
-        block(site.entry, vec![proceed, test, branch], Exit::Branch { taken: out, not_taken: cand }),
+        block(
+            site.entry,
+            vec![proceed, test, branch],
+            Exit::Branch {
+                taken: out,
+                not_taken: cand,
+            },
+        ),
         block(body.c, vec![s.inst(body.c, wave64)], Exit::Jump(into)),
         block(body.j, vec![commit], Exit::Jump(head)),
-        block(site.exit, [vec![planned.synthetic(Kind::Committed).inst(site.exit, wave64)], restore].concat(), Exit::Jump(x)),
+        block(
+            site.exit,
+            [
+                vec![planned.synthetic(Kind::Committed).inst(site.exit, wave64)],
+                restore,
+            ]
+            .concat(),
+            Exit::Jump(x),
+        ),
     ];
     if let Some(regs) = planned.waterfall {
         // Once per instance: P' narrows EXEC to the lanes with a candidate (EXEC saved); W
@@ -4972,27 +6202,81 @@ fn body_loop(planned: &Planned, range: &Range, blocks: &mut Vec<Block>, wave64: 
             return Err("a waterfall body in a wave64 program");
         }
         let [saved, left, first, lanes] = regs.map(u32::from);
-        let key = u32::from(s.spare + CANDIDATE_FIELDS) + u32::from(Field::InstanceIndex.slot().ok_or("key")?);
+        let key = u32::from(s.spare + CANDIDATE_FIELDS)
+            + u32::from(Field::InstanceIndex.slot().ok_or("key")?);
         let exec = 126u32;
-        let at = |words: Vec<u32>, encoding: Encoding, opcode: u16, name: &str, offset: usize| encoded(words, encoding, opcode, name, offset, wave64, vgprs);
+        let at = |words: Vec<u32>, encoding: Encoding, opcode: u16, name: &str, offset: usize| {
+            encoded(words, encoding, opcode, name, offset, wave64, vgprs)
+        };
         let (wf, back) = (n + 4 + usize::from(c.1 != 0), n + 5 + usize::from(c.1 != 0));
         // s_mov_b32 s<saved>, exec_lo; v_cmpx_ne_u32 exec_lo, 0, v<flag>
-        added[1].insts.push(at(vec![0xBE80_0300 | saved << 16 | exec], Encoding::Sop1, 3, "s_mov_b32", body.c)?);
-        added[1].insts.push(at(vec![0x7C00_0000 | 0xD5 << 17 | flag << 9 | 128], Encoding::Vopc, 0xD5, "v_cmpx_ne_u32", body.c)?);
+        added[1].insts.push(at(
+            vec![0xBE80_0300 | saved << 16 | exec],
+            Encoding::Sop1,
+            3,
+            "s_mov_b32",
+            body.c,
+        )?);
+        added[1].insts.push(at(
+            vec![0x7C00_0000 | 0xD5 << 17 | flag << 9 | 128],
+            Encoding::Vopc,
+            0xD5,
+            "v_cmpx_ne_u32",
+            body.c,
+        )?);
         added[1].exit = Exit::Jump(wf);
         // v_readfirstlane_b32 s<first>, v<key>; v_cmp_eq_u32 s<lanes>, s<first>, v<key>;
         // s_and_saveexec_b32 s<left>, s<lanes>
         let w_insts = vec![
-            at(vec![0x7E00_0400 | first << 17 | (256 + key)], Encoding::Vop1, 2, "v_readfirstlane_b32", body.c)?,
-            at(vec![0xD4C2_0000 | lanes, first | (256 + key) << 9], Encoding::Vop3, 0xC2, "v_cmp_eq_u32", body.c)?,
-            at(vec![0xBE80_3C00 | left << 16 | lanes], Encoding::Sop1, 0x3C, "s_and_saveexec_b32", body.c)?,
+            at(
+                vec![0x7E00_0400 | first << 17 | (256 + key)],
+                Encoding::Vop1,
+                2,
+                "v_readfirstlane_b32",
+                body.c,
+            )?,
+            at(
+                vec![0xD4C2_0000 | lanes, first | (256 + key) << 9],
+                Encoding::Vop3,
+                0xC2,
+                "v_cmp_eq_u32",
+                body.c,
+            )?,
+            at(
+                vec![0xBE80_3C00 | left << 16 | lanes],
+                Encoding::Sop1,
+                0x3C,
+                "s_and_saveexec_b32",
+                body.c,
+            )?,
         ];
         // after the commit: s_andn2_b32 exec_lo, s<left>, exec_lo; s_cbranch_execnz (to W)
-        added[2].insts.push(at(vec![0x8000_0000 | 0x14 << 23 | exec << 16 | exec << 8 | left], Encoding::Sop2, 0x14, "s_andn2_b32", body.j)?);
-        added[2].insts.push(at(vec![0xBF89_0000], Encoding::Sopp, 9, "s_cbranch_execnz", body.j)?);
-        added[2].exit = Exit::Branch { taken: wf, not_taken: back };
+        added[2].insts.push(at(
+            vec![0x8000_0000 | 0x14 << 23 | exec << 16 | exec << 8 | left],
+            Encoding::Sop2,
+            0x14,
+            "s_andn2_b32",
+            body.j,
+        )?);
+        added[2].insts.push(at(
+            vec![0xBF89_0000],
+            Encoding::Sopp,
+            9,
+            "s_cbranch_execnz",
+            body.j,
+        )?);
+        added[2].exit = Exit::Branch {
+            taken: wf,
+            not_taken: back,
+        };
         // s_mov_b32 exec_lo, s<saved>
-        let b_insts = vec![at(vec![0xBEFE_0300 | saved], Encoding::Sop1, 3, "s_mov_b32", body.j)?];
+        let b_insts = vec![at(
+            vec![0xBEFE_0300 | saved],
+            Encoding::Sop1,
+            3,
+            "s_mov_b32",
+            body.j,
+        )?];
         let tail: Vec<Block> = blocks.drain(n..).collect();
         blocks.append(&mut added);
         blocks.extend(tail);
@@ -5036,7 +6320,10 @@ fn drop_unreachable(blocks: &mut Vec<Block>) {
         }
         block.exit = match block.exit {
             Exit::Jump(t) => Exit::Jump(new[t]),
-            Exit::Branch { taken, not_taken } => Exit::Branch { taken: new[taken], not_taken: new[not_taken] },
+            Exit::Branch { taken, not_taken } => Exit::Branch {
+                taken: new[taken],
+                not_taken: new[not_taken],
+            },
             other => other,
         };
         blocks.push(block);
@@ -5063,7 +6350,8 @@ fn unrolled(entry: &Entry, p: &Program) -> Result<Option<Program>, String> {
         let at = |why: &str| format!("the loop at {head:#x}: {why}");
         let passes = loop_passes(&q, head).map_err(at)?;
         let (wave64, vgprs) = (q.wave64, q.vgprs);
-        q = crate::ir::rebuilt(&q, |blocks| unroll_edit(&passes, blocks, wave64, vgprs)).map_err(|e| at(&e.to_string()))?;
+        q = crate::ir::rebuilt(&q, |blocks| unroll_edit(&passes, blocks, wave64, vgprs))
+            .map_err(|e| at(&e.to_string()))?;
     }
     Ok(Some(q))
 }
@@ -5091,14 +6379,23 @@ struct Passes {
 fn loop_passes(p: &Program, offset: usize) -> Result<Passes, &'static str> {
     let n = p.blocks.len();
     let heads: Vec<usize> = (0..n).filter(|&b| p.blocks[b].offset == offset).collect();
-    let [h] = heads[..] else { return Err("no one block at the head") };
+    let [h] = heads[..] else {
+        return Err("no one block at the head");
+    };
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut index = vec![usize::MAX; n];
     for (k, &b) in order.iter().enumerate() {
         index[b] = k;
     }
-    let latches: Vec<usize> = p.blocks[h].preds.iter().copied().filter(|&q| index[q] != usize::MAX && index[q] >= index[h]).collect();
-    let [l] = latches[..] else { return Err("not one back edge") };
+    let latches: Vec<usize> = p.blocks[h]
+        .preds
+        .iter()
+        .copied()
+        .filter(|&q| index[q] != usize::MAX && index[q] >= index[h])
+        .collect();
+    let [l] = latches[..] else {
+        return Err("not one back edge");
+    };
     let mut inside = vec![false; n];
     inside[h] = true;
     let mut work = vec![l];
@@ -5107,21 +6404,33 @@ fn loop_passes(p: &Program, offset: usize) -> Result<Passes, &'static str> {
             work.extend(p.blocks[x].preds.iter().copied());
         }
     }
-    let blocks: Vec<usize> = std::iter::once(h).chain((0..n).filter(|&b| inside[b] && b != h)).collect();
+    let blocks: Vec<usize> = std::iter::once(h)
+        .chain((0..n).filter(|&b| inside[b] && b != h))
+        .collect();
     let mut out = None;
     for &b in &blocks {
         if b != h && p.blocks[b].preds.iter().any(|&q| !inside[q]) {
             return Err("entered other than at its head");
         }
-        for s in p.blocks[b].exit.successors().into_iter().filter(|&s| !inside[s]) {
+        for s in p.blocks[b]
+            .exit
+            .successors()
+            .into_iter()
+            .filter(|&s| !inside[s])
+        {
             if b != l || out.replace(s).is_some() {
                 return Err("left other than from its latch");
             }
         }
     }
     let out = out.ok_or("never left")?;
-    let Exit::Branch { taken, .. } = p.blocks[l].exit else { return Err("the latch does not branch") };
-    let branch = p.blocks[l].insts.last().ok_or("the latch does not branch")?;
+    let Exit::Branch { taken, .. } = p.blocks[l].exit else {
+        return Err("the latch does not branch");
+    };
+    let branch = p.blocks[l]
+        .insts
+        .last()
+        .ok_or("the latch does not branch")?;
     // (the SCC that goes round again)
     let again = match branch.name() {
         "s_cbranch_scc1" => taken == h,
@@ -5136,8 +6445,16 @@ fn loop_passes(p: &Program, offset: usize) -> Result<Passes, &'static str> {
             }
         }
     }
-    let back = p.blocks[h].preds.iter().position(|&q| q == l).ok_or("the back edge")?;
-    let phis: Vec<&crate::ir::Phi> = p.blocks[h].phis.iter().filter(|ph| matches!(ph.reg, Reg::S(_))).collect();
+    let back = p.blocks[h]
+        .preds
+        .iter()
+        .position(|&q| q == l)
+        .ok_or("the back edge")?;
+    let phis: Vec<&crate::ir::Phi> = p.blocks[h]
+        .phis
+        .iter()
+        .filter(|ph| matches!(ph.reg, Reg::S(_)))
+        .collect();
     let mut env: HashMap<Value, u32> = HashMap::default();
     for ph in &phis {
         let from: Vec<Option<u32>> = ph
@@ -5163,15 +6480,26 @@ fn loop_passes(p: &Program, offset: usize) -> Result<Passes, &'static str> {
                     || i + 1 == insts.len()
                         && matches!(inst.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
                         && matches!(p.blocks[b].exit, Exit::Branch { .. });
-                if let Some(scc) = inst.read(Reg::Scc).filter(|_| decides).and_then(|v| scalar_value(p, &defs, v, &env, 64)) {
+                if let Some(scc) = inst
+                    .read(Reg::Scc)
+                    .filter(|_| decides)
+                    .and_then(|v| scalar_value(p, &defs, v, &env, 64))
+                {
                     now.insert((b, i), scc != 0);
                 }
             }
         }
-        let scc = *now.get(&(l, p.blocks[l].insts.len() - 1)).ok_or("the latch's SCC is not known in every pass")?;
+        let scc = *now
+            .get(&(l, p.blocks[l].insts.len() - 1))
+            .ok_or("the latch's SCC is not known in every pass")?;
         known.push(now);
         if scc != again {
-            return Ok(Passes { blocks, latch: l, out, known });
+            return Ok(Passes {
+                blocks,
+                latch: l,
+                out,
+                known,
+            });
         }
         env = phis
             .iter()
@@ -5184,16 +6512,26 @@ fn loop_passes(p: &Program, offset: usize) -> Result<Passes, &'static str> {
 /// The value of scalar value `v` (SCC as 0 or 1) where it is fixed: made by scalar ALU
 /// instructions (moves, adds, shifts, bitwise operations, selects, compares) of constants and
 /// of the values `env` knows, followed back `depth` steps at most.
-fn scalar_value(p: &Program, defs: &HashMap<Value, (usize, usize)>, v: Value, env: &HashMap<Value, u32>, depth: u32) -> Option<u32> {
+fn scalar_value(
+    p: &Program,
+    defs: &HashMap<Value, (usize, usize)>,
+    v: Value,
+    env: &HashMap<Value, u32>,
+    depth: u32,
+) -> Option<u32> {
     if let Some(&c) = env.get(&v) {
         return Some(c);
     }
     let &(b, i) = defs.get(&v).filter(|_| depth > 0)?;
     let inst = &p.blocks[b].insts[i];
-    let Fields::Sop { src, .. } = &inst.fields else { return None };
+    let Fields::Sop { src, .. } = &inst.fields else {
+        return None;
+    };
     let arg = |n: usize| -> Option<u32> {
         match *src.get(n)? {
-            Operand::Scalar { code, dwords: 1 } => scalar_value(p, defs, inst.read(Reg::S(code))?, env, depth - 1),
+            Operand::Scalar { code, dwords: 1 } => {
+                scalar_value(p, defs, inst.read(Reg::S(code))?, env, depth - 1)
+            }
             ref op => constant(op),
         }
     };
@@ -5237,19 +6575,44 @@ fn scalar_value(p: &Program, defs: &HashMap<Value, (usize, usize)>, v: Value, en
 }
 
 /// [`unrolled`]'s edit of the blocks (without phis) for one loop.
-fn unroll_edit(passes: &Passes, blocks: &mut Vec<Block>, wave64: bool, vgprs: u16) -> Result<(), &'static str> {
+fn unroll_edit(
+    passes: &Passes,
+    blocks: &mut Vec<Block>,
+    wave64: bool,
+    vgprs: u16,
+) -> Result<(), &'static str> {
     let count = passes.known.len();
     let (base, size) = (blocks.len(), passes.blocks.len());
-    let place: HashMap<usize, usize> = passes.blocks.iter().enumerate().map(|(k, &b)| (b, k)).collect();
+    let place: HashMap<usize, usize> = passes
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(k, &b)| (b, k))
+        .collect();
     // (copy `k` of loop block `b`; copy 0 is the block itself)
-    let copy = |k: usize, b: usize| if k == 0 { b } else { base + (k - 1) * size + place[&b] };
-    let within = |k: usize, s: usize| if place.contains_key(&s) { copy(k, s) } else { s };
+    let copy = |k: usize, b: usize| {
+        if k == 0 {
+            b
+        } else {
+            base + (k - 1) * size + place[&b]
+        }
+    };
+    let within = |k: usize, s: usize| {
+        if place.contains_key(&s) {
+            copy(k, s)
+        } else {
+            s
+        }
+    };
     for k in 1..count {
         for &b in &passes.blocks {
             let mut c = blocks[b].clone();
             c.exit = match c.exit {
                 Exit::Jump(t) => Exit::Jump(within(k, t)),
-                Exit::Branch { taken, not_taken } => Exit::Branch { taken: within(k, taken), not_taken: within(k, not_taken) },
+                Exit::Branch { taken, not_taken } => Exit::Branch {
+                    taken: within(k, taken),
+                    not_taken: within(k, not_taken),
+                },
                 other => other,
             };
             blocks.push(c);
@@ -5262,8 +6625,14 @@ fn unroll_edit(passes: &Passes, blocks: &mut Vec<Block>, wave64: bool, vgprs: u1
             if inst.name() == "s_cselect_b32" {
                 blocks[at].insts[i] = picked(inst, scc, wave64, vgprs)?;
             } else if b != passes.latch {
-                let Exit::Branch { taken, not_taken } = blocks[at].exit else { return Err("a branch taken apart") };
-                let to = if scc == (inst.name() == "s_cbranch_scc1") { taken } else { not_taken };
+                let Exit::Branch { taken, not_taken } = blocks[at].exit else {
+                    return Err("a branch taken apart");
+                };
+                let to = if scc == (inst.name() == "s_cbranch_scc1") {
+                    taken
+                } else {
+                    not_taken
+                };
                 blocks[at].insts.pop();
                 blocks[at].exit = Exit::Jump(to);
             }
@@ -5271,7 +6640,11 @@ fn unroll_edit(passes: &Passes, blocks: &mut Vec<Block>, wave64: bool, vgprs: u1
         // (the latch: on to the next pass's head, or out after the last)
         let l = copy(k, passes.latch);
         blocks[l].insts.pop();
-        blocks[l].exit = Exit::Jump(if k + 1 < count { copy(k + 1, passes.blocks[0]) } else { passes.out });
+        blocks[l].exit = Exit::Jump(if k + 1 < count {
+            copy(k + 1, passes.blocks[0])
+        } else {
+            passes.out
+        });
     }
     Ok(())
 }
@@ -5286,12 +6659,24 @@ fn picked(inst: &Inst, scc: bool, wave64: bool, vgprs: u16) -> Result<Inst, &'st
     if code == 255 {
         out.push(*words.get(1).ok_or("a select taken apart")?);
     }
-    encoded(out, Encoding::Sop1, 3, "s_mov_b32", inst.machine.offset, wave64, vgprs)
+    encoded(
+        out,
+        Encoding::Sop1,
+        3,
+        "s_mov_b32",
+        inst.machine.offset,
+        wave64,
+        vgprs,
+    )
 }
 
 /// `p`, the program in `c`, with its sites substituted when it is listed and every check
 /// passes; the outcome is logged by program.
-pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
+pub fn substituted(
+    c: &crate::Container,
+    native: &crate::NativeProgram,
+    p: &Program,
+) -> Option<Program> {
     let _zone = larp_tracy::zone!("shader: ray-query sites");
     let hash = super::by_hash::hash(c);
     report_derived(hash, native, p);
@@ -5302,15 +6687,24 @@ pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Prog
         }
         Ok((plan, unrolled)) => match apply(&plan, unrolled.as_ref().unwrap_or(p)) {
             Ok(q) if !loops_kept(native, unrolled.as_ref().unwrap_or(p), &q) => {
-                note(hash, "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries");
+                note(
+                    hash,
+                    "translated with its walks: a per-lane resource loop proven on the program is not proven with the queries",
+                );
                 None
             }
             Ok(q) => {
-                note(hash, &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()));
+                note(
+                    hash,
+                    &format!("{} sites as host ray queries, {}", plan.len(), plan.mode()),
+                );
                 Some(q)
             }
             Err(e) => {
-                note(hash, &format!("translated with its walks: the substitution: {e}"));
+                note(
+                    hash,
+                    &format!("translated with its walks: the substitution: {e}"),
+                );
                 None
             }
         },
@@ -5323,10 +6717,12 @@ fn report_derived(hash: u64, native: &crate::NativeProgram, p: &Program) {
     // The sites as the finder reads them, said for every program with a node test (`derive`): a line each.
     // (`LARP_SITES_DERIVE=brief`: the verdict alone.)
     static DERIVE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let derive = *DERIVE.get_or_init(|| match std::env::var("LARP_SITES_DERIVE").as_deref().map(str::trim) {
-        Ok("1") => 1,
-        Ok("brief") => 2,
-        _ => 0,
+    let derive = *DERIVE.get_or_init(|| {
+        match std::env::var("LARP_SITES_DERIVE").as_deref().map(str::trim) {
+            Ok("1") => 1,
+            Ok("brief") => 2,
+            _ => 0,
+        }
     });
     if derive != 0 {
         derive::dump(hash, p);
@@ -5352,8 +6748,13 @@ fn loops_kept(native: &crate::NativeProgram, p: &Program, q: &Program) -> bool {
         Some(res.waterfall.compares.iter().copied().collect())
     };
     let Some(before) = proven(p) else { return true };
-    let offsets: BTreeSet<usize> = before.iter().map(|&(b, i)| p.blocks[b].insts[i].machine.offset).collect();
-    let Some(after) = proven(q) else { return offsets.is_empty() };
+    let offsets: BTreeSet<usize> = before
+        .iter()
+        .map(|&(b, i)| p.blocks[b].insts[i].machine.offset)
+        .collect();
+    let Some(after) = proven(q) else {
+        return offsets.is_empty();
+    };
     q.blocks.iter().enumerate().all(|(b, block)| {
         block
             .insts
@@ -5368,7 +6769,6 @@ pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
 }
 
-
 /// Insert a query into the compute fixture used in rayquery's binding test.
 #[cfg(test)]
 pub(in crate::emit) fn fixture_query(p: &Program, ordinal: u32) -> Program {
@@ -5376,14 +6776,24 @@ pub(in crate::emit) fn fixture_query(p: &Program, ordinal: u32) -> Program {
     let views = program_views(program_of(ordinal).unwrap().1);
     let waterfall = site.body.as_ref().is_some_and(|b| !b.scalars.is_empty());
     let planned = Planned {
-        ordinal, site, spare: 128, fields: 128 + SHARED_SPARES,
-        e: 1, x: 3, body: None, vcc: None,
+        ordinal,
+        site,
+        spare: 128,
+        fields: 128 + SHARED_SPARES,
+        e: 1,
+        x: 3,
+        body: None,
+        vcc: None,
         waterfall: waterfall.then_some([96, 97, 98, 99]),
     };
     crate::ir::rebuilt(p, |blocks| {
         let setup = &mut blocks[0];
         let tail = setup.insts.split_off(setup.insts.len() - 3);
-        let load = setup.insts.iter().position(|i| i.name() == "s_load_dwordx8").unwrap();
+        let load = setup
+            .insts
+            .iter()
+            .position(|i| i.name() == "s_load_dwordx8")
+            .unwrap();
         let template = setup.insts.remove(load);
         for view in &views {
             let mut inst = template.clone();
@@ -5391,13 +6801,34 @@ pub(in crate::emit) fn fixture_query(p: &Program, ordinal: u32) -> Program {
             setup.insts.push(inst);
         }
         setup.exit = Exit::Jump(1);
-        let block = |offset, insts, exit| Block { offset, insts, exit, phis: vec![], preds: vec![] };
+        let block = |offset, insts, exit| Block {
+            offset,
+            insts,
+            exit,
+            phis: vec![],
+            preds: vec![],
+        };
         blocks.push(block(site.entry, vec![], Exit::Jump(2)));
         blocks.push(block(site.test, vec![], Exit::Jump(3)));
         blocks.push(block(site.exit, tail, Exit::End));
-        init(&planned, SHARED_SPARES + site.committed_field_count(), blocks, false);
+        init(
+            &planned,
+            SHARED_SPARES + site.committed_field_count(),
+            blocks,
+            false,
+        );
         if let Some(body) = &site.body {
-            let copy = |at, dst| encoded(vec![0x7e00_0200 | u32::from(dst) << 17], Encoding::Vop1, 1, "v_mov_b32", at, false, 128);
+            let copy = |at, dst| {
+                encoded(
+                    vec![0x7e00_0200 | u32::from(dst) << 17],
+                    Encoding::Vop1,
+                    1,
+                    "v_mov_b32",
+                    at,
+                    false,
+                    128,
+                )
+            };
             for &(at, _) in body.loads {
                 blocks[2].insts.push(copy(at, 110)?);
             }
@@ -5406,17 +6837,22 @@ pub(in crate::emit) fn fixture_query(p: &Program, ordinal: u32) -> Program {
                 blocks[3].insts.insert(0, copy(at, 110)?);
             }
             let range = Range {
-                c: (2, 0), j: (2, blocks[2].insts.len()),
-                blocks: vec![false, false, true, false], waterfall,
+                c: (2, 0),
+                j: (2, blocks[2].insts.len()),
+                blocks: vec![false, false, true, false],
+                waterfall,
             };
             body_loop(&planned, &range, blocks, false, 128)?;
         } else {
-            blocks[1].insts.push(planned.synthetic(Kind::Query).inst(site.entry, false));
+            blocks[1]
+                .insts
+                .push(planned.synthetic(Kind::Query).inst(site.entry, false));
             blocks[1].exit = Exit::Jump(3);
             drop_unreachable(blocks);
         }
         Ok(())
-    }).unwrap()
+    })
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -5433,7 +6869,12 @@ mod tests {
         scalars: &[(40, Meaning::Instance), (41, Meaning::Offset)],
     };
 
-    fn site(entry: usize, loads: &'static [(usize, Field)], body: Option<Body>, group: &'static [usize]) -> Site {
+    fn site(
+        entry: usize,
+        loads: &'static [(usize, Field)],
+        body: Option<Body>,
+        group: &'static [usize],
+    ) -> Site {
         Site {
             entry,
             exit: entry + 0x400,
@@ -5457,15 +6898,33 @@ mod tests {
     fn builtin_inventory_and_candidate_counters() {
         assert_eq!(LISTED.len(), 64);
         assert_eq!(PROGRAMS, 64 + local::MAX);
-        assert_eq!(LISTED.iter().map(|entry| entry.sites.len()).sum::<usize>(), 397);
-        assert_eq!(LISTED.iter().map(|entry| entry.hash).collect::<HashSet<_>>().len(), 64);
+        assert_eq!(
+            LISTED.iter().map(|entry| entry.sites.len()).sum::<usize>(),
+            397
+        );
+        assert_eq!(
+            LISTED
+                .iter()
+                .map(|entry| entry.hash)
+                .collect::<HashSet<_>>()
+                .len(),
+            64
+        );
         let mut count = 0;
         for (ordinal, site) in LISTED.iter().flat_map(|e| e.sites).enumerate() {
             if site.opaque_query() {
                 continue;
             }
-            let trace = Synthetic { kind: Kind::Trace, site: ordinal as u32, spare: 128, fields: 160 };
-            let step = Synthetic { kind: Kind::Proceed, ..trace };
+            let trace = Synthetic {
+                kind: Kind::Trace,
+                site: ordinal as u32,
+                spare: 128,
+                fields: 160,
+            };
+            let step = Synthetic {
+                kind: Kind::Proceed,
+                ..trace
+            };
             assert!(!trace.candidate_fields().contains(&trace.proceed_count()));
             assert_ne!(step.proceed(), step.proceed_count());
             assert!(trace.effects(1).1.contains(&step.proceed_count()));
@@ -5481,35 +6940,75 @@ mod tests {
     #[test]
     fn fixed_binding_programs_emit_inline_queries() {
         use crate::emit::lower::{self, int_image_load_tests::dxil_names};
-        use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
         use crate::emit::validator::Validator;
-        let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        let mut validator =
+            Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
         let mut validated = 0;
-        for (ordinal, (e, site)) in LISTED.iter().flat_map(|e| e.sites.iter().map(move |s| (e, s))).enumerate() {
+        for (ordinal, (e, site)) in LISTED
+            .iter()
+            .flat_map(|e| e.sites.iter().map(move |s| (e, s)))
+            .enumerate()
+        {
             if host_bindings(e).is_err() {
                 continue;
             }
             let ordinal = ordinal as u32;
             let output = site.outputs[0].0;
             let words = [
-                0xbe85_0380, 0xbe87_0380, // high table words
-                0xf408_1902, 0xfa00_0000, // UAV s[100:103], above all candidate scalars
-                0xf40c_0403, 0xfa00_0000, // view template s[16:23]
-                0x7e02_0200, 0x7e04_0201, 0x7e06_0202, 0x7e08_0203,
+                0xbe85_0380,
+                0xbe87_0380, // high table words
+                0xf408_1902,
+                0xfa00_0000, // UAV s[100:103], above all candidate scalars
+                0xf40c_0403,
+                0xfa00_0000, // view template s[16:23]
+                0x7e02_0200,
+                0x7e04_0201,
+                0x7e06_0202,
+                0x7e08_0203,
                 0x7e00_0300 | u32::from(output), // v_mov_b32 v0, output
-                0xe070_0000, 0x8019_0000, 0xbf81_0000, // buffer_store_dword and end
+                0xe070_0000,
+                0x8019_0000,
+                0xbf81_0000, // buffer_store_dword and end
             ];
             let root = |root, sgprs, user_data, slot| RootParam {
-                root, table_offset_dwords: 0, sgprs, base_register: 0, user_data, slot,
+                root,
+                table_offset_dwords: 0,
+                sgprs,
+                base_register: 0,
+                user_data,
+                slot,
             };
             let view = |kind, dwords, user_data, slot| UsedResource {
-                kind, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords, user_data, slot,
+                kind,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords,
+                user_data,
+                slot,
             };
             let native = NativeProgram {
-                stage: HwStage::Cs, wave64: false, vgprs: 128,
-                layout: vec![root(RootType::Constants, 4, 0, 0), root(RootType::Table, 1, 4, 1), root(RootType::Table, 1, 6, 2)],
-                used: vec![view(ResourceType::Uav, 4, 4, 1), view(ResourceType::Srv, 8, 6, 2)],
-                io: StageIo::Cs(ComputeIo { rsrc2: 7 << 1, threads: [1, 1, 1] }),
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 128,
+                layout: vec![
+                    root(RootType::Constants, 4, 0, 0),
+                    root(RootType::Table, 1, 4, 1),
+                    root(RootType::Table, 1, 6, 2),
+                ],
+                used: vec![
+                    view(ResourceType::Uav, 4, 4, 1),
+                    view(ResourceType::Srv, 8, 6, 2),
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 7 << 1,
+                    threads: [1, 1, 1],
+                }),
                 code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
             };
             let p = crate::ir::build(&native.code, false, native.vgprs).unwrap();
@@ -5519,12 +7018,28 @@ mod tests {
             let res = crate::resource::track(&q, &native.layout, native.stage, Some(&st)).unwrap();
             let io = crate::io::raise(&q, &native).unwrap();
             let mut dxil = lower::lower(&lower::Parts {
-                native: &native, p: &q, st: &st, io: &io, res: &res,
-                inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
-            }).unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash)).dxil;
-            assert!(dxil_names(&dxil).iter().any(|n| n == "dx.op.rayQuery_TraceRayInline"), "{:016x}", e.hash);
+                native: &native,
+                p: &q,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+            .unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash))
+            .dxil;
+            assert!(
+                dxil_names(&dxil)
+                    .iter()
+                    .any(|n| n == "dx.op.rayQuery_TraceRayInline"),
+                "{:016x}",
+                e.hash
+            );
             if let Some(v) = validator.as_mut() {
-                v.validate(&mut dxil).unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash));
+                v.validate(&mut dxil)
+                    .unwrap_or_else(|why| panic!("{:016x}: {why}", e.hash));
             }
             validated += 1;
         }
@@ -5534,7 +7049,11 @@ mod tests {
     #[test]
     fn the_table_fits_the_count_buffer() {
         let sites: usize = table().iter().map(|e| e.sites.len()).sum();
-        assert!(sites as u32 <= RT_COUNTS / 4, "{sites} sites, room for {}", RT_COUNTS / 4);
+        assert!(
+            sites as u32 <= RT_COUNTS / 4,
+            "{sites} sites, room for {}",
+            RT_COUNTS / 4
+        );
     }
 
     #[test]
@@ -5564,10 +7083,22 @@ mod tests {
         assert_eq!(u16::from(fields[2]), 100 + u16::from(CANDIDATE_FIELDS));
         assert_eq!(fields[3], fields[0] + FIELD_REGS);
         // Eighteen sites with bodies and loads, in six groups: under v256 from v88.
-        let many: Vec<Site> = (0..18).map(|k| site(0x1000 * (k + 1), if k % 3 == 0 { LOADS } else { &[] }, Some(BODY), &[])).collect();
+        let many: Vec<Site> = (0..18)
+            .map(|k| {
+                site(
+                    0x1000 * (k + 1),
+                    if k % 3 == 0 { LOADS } else { &[] },
+                    Some(BODY),
+                    &[],
+                )
+            })
+            .collect();
         assert!(spares_of(&many, 88).is_ok());
         // Past v255: refused.
-        assert_eq!(spares_of(&many, 219).unwrap().1, SHARED_SPARES + 6 * FIELD_REGS);
+        assert_eq!(
+            spares_of(&many, 219).unwrap().1,
+            SHARED_SPARES + 6 * FIELD_REGS
+        );
         assert!(spares_of(&many, 220).is_err());
         // No body: no spares.
         let plain = [site(0x1000, &[], None, &[])];
@@ -5576,15 +7107,39 @@ mod tests {
 
     #[test]
     fn groups_name_each_other() {
-        assert!(group_check(&[site(0x1000, &[], Some(BODY), &[1]), site(0x2000, &[], Some(BODY), &[0])]).is_ok());
+        assert!(
+            group_check(&[
+                site(0x1000, &[], Some(BODY), &[1]),
+                site(0x2000, &[], Some(BODY), &[0])
+            ])
+            .is_ok()
+        );
         // (itself; a site the program does not have; not named back; twice)
         assert!(group_check(&[site(0x1000, &[], Some(BODY), &[0])]).is_err());
         assert!(group_check(&[site(0x1000, &[], Some(BODY), &[3])]).is_err());
-        assert!(group_check(&[site(0x1000, &[], Some(BODY), &[1]), site(0x2000, &[], Some(BODY), &[])]).is_err());
-        assert!(group_check(&[site(0x1000, &[], Some(BODY), &[1, 1]), site(0x2000, &[], Some(BODY), &[0])]).is_err());
+        assert!(
+            group_check(&[
+                site(0x1000, &[], Some(BODY), &[1]),
+                site(0x2000, &[], Some(BODY), &[])
+            ])
+            .is_err()
+        );
+        assert!(
+            group_check(&[
+                site(0x1000, &[], Some(BODY), &[1, 1]),
+                site(0x2000, &[], Some(BODY), &[0])
+            ])
+            .is_err()
+        );
         // Committed field loads in a group with a site without a body: refused.
         const LOADS: &[(usize, Field)] = &[(0x900, Field::Base)];
-        assert!(group_check(&[site(0x1000, LOADS, Some(BODY), &[1]), site(0x2000, &[], None, &[0])]).is_err());
+        assert!(
+            group_check(&[
+                site(0x1000, LOADS, Some(BODY), &[1]),
+                site(0x2000, &[], None, &[0])
+            ])
+            .is_err()
+        );
     }
 
     /// One query at E with committed field loads: refused where its query writes no field
@@ -5599,26 +7154,50 @@ mod tests {
         assert!(group_check(std::slice::from_ref(&plain)).is_err());
         assert!(meanings_check(&plain).is_err());
         let mut extended = site(0x1000, LOADS, None, &[]);
-        extended.outputs = &[(20, Meaning::Hit), (21, Meaning::Instance), (22, Meaning::HitKind)];
+        extended.outputs = &[
+            (20, Meaning::Hit),
+            (21, Meaning::Instance),
+            (22, Meaning::HitKind),
+        ];
         assert!(extended.opaque_query() && extended.extended_fields() && writes_fields(&extended));
         assert!(group_check(std::slice::from_ref(&extended)).is_ok());
         assert!(meanings_check(&extended).is_ok());
         let sites = [extended];
         let (fields, n) = spares_of(&sites, 100).unwrap();
-        assert_eq!((fields[0], n), (100 + SHARED_SPARES, SHARED_SPARES + EXTENDED_FIELD_REGS));
+        assert_eq!(
+            (fields[0], n),
+            (100 + SHARED_SPARES, SHARED_SPARES + EXTENDED_FIELD_REGS)
+        );
         // (in a group with a site whose query gives none: refused, as before)
         let mut a = site(0x1000, LOADS, None, &[1]);
         a.outputs = sites[0].outputs;
         assert!(group_check(&[a, site(0x2000, &[], None, &[0])]).is_err());
         // The deferred gathers' sites are such queries (wave64 and wave32), and the distant LOD
         // light's four (`b0f711280e298008`).
-        for hash in [0xc446_97c4_f620_d86e, 0xbe1e_7049_f0bd_75d0, 0x645f_9200_02a6_a43f, 0x47c4_6db3_87f3_0d7e] {
-            let s = &table().iter().find(|e| e.hash == hash).expect("the deferred gather's entry").sites[0];
-            assert!(s.body.is_none() && !s.loads.is_empty() && s.extended_fields() && writes_fields(s));
+        for hash in [
+            0xc446_97c4_f620_d86e,
+            0xbe1e_7049_f0bd_75d0,
+            0x645f_9200_02a6_a43f,
+            0x47c4_6db3_87f3_0d7e,
+        ] {
+            let s = &table()
+                .iter()
+                .find(|e| e.hash == hash)
+                .expect("the deferred gather's entry")
+                .sites[0];
+            assert!(
+                s.body.is_none() && !s.loads.is_empty() && s.extended_fields() && writes_fields(s)
+            );
         }
-        let lod = table().iter().find(|e| e.hash == 0xb0f7_1128_0e29_8008).expect("the distant LOD light's entry");
+        let lod = table()
+            .iter()
+            .find(|e| e.hash == 0xb0f7_1128_0e29_8008)
+            .expect("the distant LOD light's entry");
         assert_eq!(lod.sites.len(), 4);
-        assert!(lod.sites.iter().all(|s| s.body.is_none() && !s.loads.is_empty() && s.extended_fields() && s.group.is_empty()));
+        assert!(lod.sites.iter().all(|s| s.body.is_none()
+            && !s.loads.is_empty()
+            && s.extended_fields()
+            && s.group.is_empty()));
         assert!(group_check(lod.sites).is_ok());
     }
 
@@ -5665,7 +7244,11 @@ mod tests {
         s.outputs = &[(20, Meaning::Hit), (8, Meaning::Facing)];
         assert!(meanings_check(&s).is_err());
         s.body = None;
-        s.outputs = &[(20, Meaning::Hit), (21, Meaning::Instance), (8, Meaning::Facing)];
+        s.outputs = &[
+            (20, Meaning::Hit),
+            (21, Meaning::Instance),
+            (8, Meaning::Facing),
+        ];
         assert!(meanings_check(&s).is_err());
     }
 
@@ -5741,16 +7324,41 @@ mod tests {
             for (k, s) in walks.iter().enumerate() {
                 let body = s.body.as_ref().expect("a body");
                 assert!(s.bottom.is_some() && !s.opaque_query() && s.extended_fields());
-                assert_eq!((s.flags, s.mask), (CULL_BACK_FACING_TRIANGLES, mask_s(mask)));
-                assert_eq!(body.scalars.iter().filter(|c| c.1 == Meaning::Instance).count(), 1);
-                assert_eq!(body.scalars.iter().filter(|c| c.1 == Meaning::Offset).count(), 3);
+                assert_eq!(
+                    (s.flags, s.mask),
+                    (CULL_BACK_FACING_TRIANGLES, mask_s(mask))
+                );
+                assert_eq!(
+                    body.scalars
+                        .iter()
+                        .filter(|c| c.1 == Meaning::Instance)
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    body.scalars
+                        .iter()
+                        .filter(|c| c.1 == Meaning::Offset)
+                        .count(),
+                    3
+                );
                 assert!(meanings_check(s).is_ok());
-                assert_eq!(s.loads.is_empty(), s.group.iter().any(|&m| m < k), "{hash:#x} site {k}");
+                assert_eq!(
+                    s.loads.is_empty(),
+                    s.group.iter().any(|&m| m < k),
+                    "{hash:#x} site {k}"
+                );
             }
             let body = last.body.as_ref().expect("a body");
             assert!(last.bottom.is_some() && !last.extended_fields() && last.group.is_empty());
             assert_eq!((last.flags, last.mask), (FORCE_NON_OPAQUE, 0xff));
-            assert_eq!(body.candidates.iter().filter(|c| c.1 == Meaning::Facing).count(), 1);
+            assert_eq!(
+                body.candidates
+                    .iter()
+                    .filter(|c| c.1 == Meaning::Facing)
+                    .count(),
+                1
+            );
             assert!(meanings_check(last).is_ok());
             assert_eq!(e.unread, if n == 7 { &[47u8][..] } else { &[][..] });
         }
@@ -5764,11 +7372,24 @@ mod tests {
         assert!(s.ray_inputs().contains(&Reg::V(43)));
         assert!(s.inputs().contains(&Reg::V(43)));
         // (the trace's synthetic instruction reads it: the 8RPP sun shadows' first far walk)
-        let first: usize = table().iter().take_while(|e| e.hash != 0x7ec1_22fc_9eed_f367).map(|e| e.sites.len()).sum();
-        let far = &table().iter().find(|e| e.hash == 0x7ec1_22fc_9eed_f367).unwrap().sites[2];
+        let first: usize = table()
+            .iter()
+            .take_while(|e| e.hash != 0x7ec1_22fc_9eed_f367)
+            .map(|e| e.sites.len())
+            .sum();
+        let far = &table()
+            .iter()
+            .find(|e| e.hash == 0x7ec1_22fc_9eed_f367)
+            .unwrap()
+            .sites[2];
         let reg = Reg::V(far.lane_flags.unwrap());
         for kind in [Kind::Trace, Kind::Query] {
-            let synthetic = Synthetic { kind, site: first as u32 + 2, spare: 200, fields: 0 };
+            let synthetic = Synthetic {
+                kind,
+                site: first as u32 + 2,
+                spare: 200,
+                fields: 0,
+            };
             assert!(synthetic.operand_reads(1).contains(&reg));
         }
     }
@@ -5788,10 +7409,15 @@ mod tests {
         for entry in LISTED {
             check_parameters(entry).unwrap_or_else(|why| panic!("{:016x}: {why}", entry.hash));
             if host_bindings(entry).is_err() {
-                let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join(format!("../../shaders/replace/{:016x}.compute.views", entry.hash));
+                let views = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                    "../../shaders/replace/{:016x}.compute.views",
+                    entry.hash
+                ));
                 let bindings = std::fs::read_to_string(views).unwrap();
-                assert_eq!(bindings.lines().any(|line| line.trim() == "heap"), heap_views(entry.hash));
+                assert_eq!(
+                    bindings.lines().any(|line| line.trim() == "heap"),
+                    heap_views(entry.hash)
+                );
                 unsupported.push(entry.hash);
             }
             for site in entry.sites {
@@ -5800,15 +7426,28 @@ mod tests {
         }
         // These programs also ship with hardware RT replacements. A fixed
         // table slot cannot stand in for the heap descriptor selected by a light.
-        assert_eq!(unsupported, [
-            0x002e_93a6_cc2a_a355, 0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85,
-            0x07c9_3bfb_77fe_cebb, 0xdbdb_f362_9872_7135, 0xcaf9_6a32_2914_5fa6,
-        ]);
+        assert_eq!(
+            unsupported,
+            [
+                0x002e_93a6_cc2a_a355,
+                0x0e64_f14f_ae06_0d04,
+                0x96cc_b14e_f981_fd85,
+                0x07c9_3bfb_77fe_cebb,
+                0xdbdb_f362_9872_7135,
+                0xcaf9_6a32_2914_5fa6,
+            ]
+        );
         let unsupported = |view, own_lanes| {
             let mut s = site(0x1000, &[], None, &[]);
             s.view = view;
             let sites = Box::leak(vec![s].into_boxed_slice());
-            let e = Entry { hash: 0, sites, unread: &[], own_lanes, unrolled: &[] };
+            let e = Entry {
+                hash: 0,
+                sites,
+                unread: &[],
+                own_lanes,
+                unrolled: &[],
+            };
             host_compatible(&e).is_err()
         };
         assert!(unsupported(heap(0x10), &[]));
@@ -5821,7 +7460,12 @@ mod tests {
     /// takes slot 0. Likewise for each trace of `_FullAdaptive`.
     #[test]
     fn heap_views_take_no_structure_slot() {
-        for hash in [0x002e_93a6_cc2a_a355, 0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0x07c9_3bfb_77fe_cebb] {
+        for hash in [
+            0x002e_93a6_cc2a_a355,
+            0x0e64_f14f_ae06_0d04,
+            0x96cc_b14e_f981_fd85,
+            0x07c9_3bfb_77fe_cebb,
+        ] {
             assert!(heap_views(hash));
             let first = first_ordinal(hash);
             let e = table().iter().find(|e| e.hash == hash).unwrap();
@@ -5858,10 +7502,23 @@ mod tests {
     #[test]
     fn committed_outputs_are_at_entry_in_a_body_before_any_commit() {
         let mut s = site(0x1000, &[], Some(BODY), &[]);
-        s.outputs = &[(20, Meaning::Hit), (21, Meaning::HitKind), (22, Meaning::Zero), (23, Meaning::CommittedTOrEntry)];
-        assert!(s.entry_in_body(Reg::V(20)) && s.entry_in_body(Reg::V(21)) && s.entry_in_body(Reg::V(23)));
+        s.outputs = &[
+            (20, Meaning::Hit),
+            (21, Meaning::HitKind),
+            (22, Meaning::Zero),
+            (23, Meaning::CommittedTOrEntry),
+        ];
+        assert!(
+            s.entry_in_body(Reg::V(20))
+                && s.entry_in_body(Reg::V(21))
+                && s.entry_in_body(Reg::V(23))
+        );
         // (a count, a register that is no output, a scalar)
-        assert!(!s.entry_in_body(Reg::V(22)) && !s.entry_in_body(Reg::V(24)) && !s.entry_in_body(Reg::S(20)));
+        assert!(
+            !s.entry_in_body(Reg::V(22))
+                && !s.entry_in_body(Reg::V(24))
+                && !s.entry_in_body(Reg::S(20))
+        );
         s.flags = CULL_BACK_FACING_TRIANGLES;
         assert!(!s.entry_in_body(Reg::V(21)));
     }
@@ -5871,13 +7528,30 @@ mod tests {
     #[test]
     fn unread_registers_are_no_outputs() {
         for e in table() {
-            assert!(e.unread.iter().all(|&r| e.sites.iter().all(|s| !s.output(Reg::V(r)))), "{:#x}", e.hash);
+            assert!(
+                e.unread
+                    .iter()
+                    .all(|&r| e.sites.iter().all(|s| !s.output(Reg::V(r)))),
+                "{:#x}",
+                e.hash
+            );
         }
-        let unread: Vec<_> = LISTED.iter().filter(|e| !e.unread.is_empty()).map(|e| e.hash).collect();
-        assert_eq!(unread, [
-            0x002e_93a6_cc2a_a355, 0x07c9_3bfb_77fe_cebb, 0x4e81_6e1e_f600_ddcf,
-            0x381e_f164_94cc_782d, 0x8e5d_070d_8d47_93ea, 0xdbdb_f362_9872_7135,
-        ]);
+        let unread: Vec<_> = LISTED
+            .iter()
+            .filter(|e| !e.unread.is_empty())
+            .map(|e| e.hash)
+            .collect();
+        assert_eq!(
+            unread,
+            [
+                0x002e_93a6_cc2a_a355,
+                0x07c9_3bfb_77fe_cebb,
+                0x4e81_6e1e_f600_ddcf,
+                0x381e_f164_94cc_782d,
+                0x8e5d_070d_8d47_93ea,
+                0xdbdb_f362_9872_7135,
+            ]
+        );
     }
 
     /// The console compiler's loop over the lanes' values, as the shadow programs read a
@@ -5923,14 +7597,36 @@ mod tests {
         for e in LISTED {
             for &at in e.own_lanes {
                 assert!(own_lane_read(first_ordinal(e.hash), at));
-                assert!(e.sites.iter().filter_map(|s| s.body.as_ref()).any(|b| (b.c..b.j).contains(&at)), "{:#x}: {at:#x}", e.hash);
+                assert!(
+                    e.sites
+                        .iter()
+                        .filter_map(|s| s.body.as_ref())
+                        .any(|b| (b.c..b.j).contains(&at)),
+                    "{:#x}: {at:#x}",
+                    e.hash
+                );
             }
             for &at in e.unrolled {
-                assert!(e.sites.iter().all(|s| at > s.exit), "{:#x}: {at:#x}", e.hash);
+                assert!(
+                    e.sites.iter().all(|s| at > s.exit),
+                    "{:#x}: {at:#x}",
+                    e.hash
+                );
             }
         }
-        let listing: Vec<u64> = LISTED.iter().filter(|e| !e.own_lanes.is_empty() || !e.unrolled.is_empty()).map(|e| e.hash).collect();
-        assert_eq!(listing, [0x0e64_f14f_ae06_0d04, 0x96cc_b14e_f981_fd85, 0xcaf9_6a32_2914_5fa6]);
+        let listing: Vec<u64> = LISTED
+            .iter()
+            .filter(|e| !e.own_lanes.is_empty() || !e.unrolled.is_empty())
+            .map(|e| e.hash)
+            .collect();
+        assert_eq!(
+            listing,
+            [
+                0x0e64_f14f_ae06_0d04,
+                0x96cc_b14e_f981_fd85,
+                0xcaf9_6a32_2914_5fa6
+            ]
+        );
     }
 
     /// A first lane's read the entry makes the lane's own: a vector instruction's operand in the
@@ -5943,7 +7639,12 @@ mod tests {
         };
         let check = |p: &Program| {
             let n = p.blocks[0].insts.len();
-            let range = Range { c: (0, 0), j: (0, n), blocks: vec![true; p.blocks.len()], waterfall: true };
+            let range = Range {
+                c: (0, 0),
+                j: (0, n),
+                blocks: vec![true; p.blocks.len()],
+                waterfall: true,
+            };
             own_lane_check(p, &range, &[0])
         };
         // v_readfirstlane_b32 s8, v1; v_mad_u32_u24 v2, s8, v2, v3; s_endpgm
@@ -5956,7 +7657,12 @@ mod tests {
         assert!(check(&scalar).is_err());
         // (not listed: not checked)
         let n = scalar.blocks[0].insts.len();
-        let range = Range { c: (0, 0), j: (0, n), blocks: vec![true; scalar.blocks.len()], waterfall: true };
+        let range = Range {
+            c: (0, 0),
+            j: (0, n),
+            blocks: vec![true; scalar.blocks.len()],
+            waterfall: true,
+        };
         assert_eq!(own_lane_check(&scalar, &range, &[]), Ok(()));
     }
 
@@ -5966,25 +7672,55 @@ mod tests {
     /// through that.
     #[test]
     fn a_lanes_own_value_is_not_the_waves() {
-        let body = Body { c: 0, j: 0x100, decision: 9, commit: Commit::Eq(u32::MAX), candidates: &[], loads: &[], scalars: &[] };
+        let body = Body {
+            c: 0,
+            j: 0x100,
+            decision: 9,
+            commit: Commit::Eq(u32::MAX),
+            candidates: &[],
+            loads: &[],
+            scalars: &[],
+        };
         let s = site(0x200, &[], None, &[]);
         let check = |words: &[u32], own: &[usize]| {
             let p = program(&[words, &[0xBF81_0000]].concat(), false);
             let n = p.blocks[0].insts.len();
-            let range = Range { c: (0, 0), j: (0, n), blocks: vec![true; p.blocks.len()], waterfall: true };
+            let range = Range {
+                c: (0, 0),
+                j: (0, n),
+                blocks: vec![true; p.blocks.len()],
+                waterfall: true,
+            };
             first_lane_check(&s, &body, &p, &vec![true; p.blocks.len()], &range, own)
         };
         // v_mov_b32 v1, s20; v_readfirstlane_b32 s8, v1; v_mov_b32 v2, s8;
         // v_readfirstlane_b32 s9, v2
         let copy = [0x7E02_0214, 0x7E10_0501, 0x7E04_0208, 0x7E12_0502];
         assert_eq!(check(&copy, &[]), Ok(()));
-        assert!(check(&copy, &[4]).unwrap_err().contains("at 0xc reads what v_readfirstlane_b32 at 0x4 makes"));
+        assert!(
+            check(&copy, &[4])
+                .unwrap_err()
+                .contains("at 0xc reads what v_readfirstlane_b32 at 0x4 makes")
+        );
         // v_mov_b32 v77, s20; v_readfirstlane_b32 s0, v77; s_load_dwordx4 s[0:3], s[8:9], s0;
         // s_waitcnt lgkmcnt(0); buffer_load_dword v77, v0, s[0:3], 0 offset:12;
         // v_readfirstlane_b32 s14, v77
-        let pick = [0x7E9A_0214, 0x7E00_054D, 0xF408_0004, 0x0000_0000, 0xBF8C_C07F, 0xE030_000C, 0x8000_4D00, 0x7E1C_054D];
+        let pick = [
+            0x7E9A_0214,
+            0x7E00_054D,
+            0xF408_0004,
+            0x0000_0000,
+            0xBF8C_C07F,
+            0xE030_000C,
+            0x8000_4D00,
+            0x7E1C_054D,
+        ];
         assert_eq!(check(&pick, &[]), Ok(()));
-        assert!(check(&pick, &[4]).unwrap_err().contains("reads what s_load_dwordx4 at 0x8 makes"));
+        assert!(
+            check(&pick, &[4])
+                .unwrap_err()
+                .contains("reads what s_load_dwordx4 at 0x8 makes")
+        );
     }
 
     /// A lane's own read in a wave64 program: its uses' EXEC within the read's in each half of
@@ -5995,10 +7731,20 @@ mod tests {
         let check = |between: &[u32]| {
             // v_readfirstlane_b32 s8, v1; s_and_saveexec_b64 s[0:1], s[2:3]; between;
             // v_mad_u32_u24 v2, s8, v2, v3; s_endpgm
-            let words: Vec<u32> = [&[0x7E10_0501, 0xBE80_2402], between, &[0xD543_0002, 0x040E_0408, 0xBF81_0000]].concat();
+            let words: Vec<u32> = [
+                &[0x7E10_0501, 0xBE80_2402],
+                between,
+                &[0xD543_0002, 0x040E_0408, 0xBF81_0000],
+            ]
+            .concat();
             let p = program(&words, true);
             let n = p.blocks[0].insts.len();
-            let range = Range { c: (0, 0), j: (0, n), blocks: vec![true; p.blocks.len()], waterfall: false };
+            let range = Range {
+                c: (0, 0),
+                j: (0, n),
+                blocks: vec![true; p.blocks.len()],
+                waterfall: false,
+            };
             own_lane_check(&p, &range, &[0])
         };
         // (the AND's EXEC; EXEC put back as saved, by the pair or by its low half)
@@ -6007,7 +7753,11 @@ mod tests {
         assert_eq!(check(&[0xBEFE_0300]), Ok(())); // s_mov_b32 exec_lo, s0
         // (a pair or a high half not known within the read's)
         assert!(check(&[0xBEFE_0402]).is_err()); // s_mov_b64 exec, s[2:3]
-        assert!(check(&[0xBEFF_0302]).unwrap_err().contains("EXEC not known within")); // s_mov_b32 exec_hi, s2
+        assert!(
+            check(&[0xBEFF_0302])
+                .unwrap_err()
+                .contains("EXEC not known within")
+        ); // s_mov_b32 exec_hi, s2
     }
 
     /// A lane's own read that picks a descriptor (caf96a3229145fa6 at 0x2de8): the load it is
@@ -6025,7 +7775,12 @@ mod tests {
         };
         let check = |p: &Program, whole: bool| {
             let n = if whole { p.blocks[0].insts.len() } else { 1 };
-            let range = Range { c: (0, 0), j: (0, n), blocks: vec![true; p.blocks.len()], waterfall: false };
+            let range = Range {
+                c: (0, 0),
+                j: (0, n),
+                blocks: vec![true; p.blocks.len()],
+                waterfall: false,
+            };
             own_lane_check(p, &range, &[0])
         };
         for wave64 in [false, true] {
@@ -6033,13 +7788,25 @@ mod tests {
             assert!(picks_descriptor(&fetch, &fetch.blocks[0].insts[0]));
             assert_eq!(check(&fetch, true), Ok(()), "wave64 {wave64}");
             // (the load outside the body)
-            assert!(check(&fetch, false).unwrap_err().contains("descriptor load"));
+            assert!(
+                check(&fetch, false)
+                    .unwrap_err()
+                    .contains("descriptor load")
+            );
             // (a dword read as a number: s_mov_b32 s5, s1)
             let number = build(&[0xBE85_0301], wave64);
-            assert!(check(&number, true).unwrap_err().contains("other than as a buffer load's resource"));
+            assert!(
+                check(&number, true)
+                    .unwrap_err()
+                    .contains("other than as a buffer load's resource")
+            );
             // (a dword as a buffer load's offset: buffer_load_dword v77, v0, s[4:7], s0 offset:12)
             let offset = build(&[0xE030_000C, 0x0001_4D00], wave64);
-            assert!(check(&offset, true).unwrap_err().contains("other than as a buffer load's resource"));
+            assert!(
+                check(&offset, true)
+                    .unwrap_err()
+                    .contains("other than as a buffer load's resource")
+            );
         }
     }
 
@@ -6062,25 +7829,57 @@ mod tests {
             let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             crate::ir::build(&code, false, 128).expect("ir::build")
         };
-        let entry = |unrolled: &'static [usize]| Entry { hash: 0, unread: &[], own_lanes: &[], unrolled, sites: &[] };
+        let entry = |unrolled: &'static [usize]| Entry {
+            hash: 0,
+            unread: &[],
+            own_lanes: &[],
+            unrolled,
+            sites: &[],
+        };
         // s4 from 0 by 1 to 2: two passes, the select picking EXEC in the first and 0 in the second
         let p = build(0xBE84_0380, 0x8104_8104, 0xBF06_8204);
         let passes = loop_passes(&p, 4).expect("a fixed loop");
         assert_eq!(passes.known.len(), 2);
         let (h, i) = unique_inst(&p, 8).expect("the select");
-        assert_eq!((passes.known[0].get(&(h, i)), passes.known[1].get(&(h, i))), (Some(&true), Some(&false)));
-        let q = unrolled(&entry(&[4]), &p).expect("unrolled").expect("a program");
-        let at = |o: usize| -> Vec<&Inst> { q.blocks.iter().flat_map(|b| &b.insts).filter(|i| i.machine.offset == o).collect() };
+        assert_eq!(
+            (passes.known[0].get(&(h, i)), passes.known[1].get(&(h, i))),
+            (Some(&true), Some(&false))
+        );
+        let q = unrolled(&entry(&[4]), &p)
+            .expect("unrolled")
+            .expect("a program");
+        let at = |o: usize| -> Vec<&Inst> {
+            q.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter(|i| i.machine.offset == o)
+                .collect()
+        };
         let moves = at(8);
         assert_eq!(moves.len(), 2);
         assert!(moves.iter().all(|i| i.name() == "s_mov_b32"));
-        assert_eq!(moves.iter().filter(|i| i.read(Reg::S(EXEC)).is_some()).count(), 1);
+        assert_eq!(
+            moves
+                .iter()
+                .filter(|i| i.read(Reg::S(EXEC)).is_some())
+                .count(),
+            1
+        );
         assert_eq!(at(12).len(), 2);
         assert!(at(28).is_empty());
         let order = crate::ir::reverse_postorder(&q.blocks);
         let place = |b: usize| order.iter().position(|&x| x == b).expect("reached");
-        assert!(q.blocks.iter().enumerate().all(|(b, block)| block.exit.successors().iter().all(|&s| place(s) > place(b))));
-        assert_eq!(unrolled(&entry(&[]), &p).expect("nothing to take apart"), None);
+        assert!(
+            q.blocks.iter().enumerate().all(|(b, block)| block
+                .exit
+                .successors()
+                .iter()
+                .all(|&s| place(s) > place(b)))
+        );
+        assert_eq!(
+            unrolled(&entry(&[]), &p).expect("nothing to take apart"),
+            None
+        );
         // s4 from s0: no fixed count; s4 from 0 by 2 never 3: no end within the passes taken apart
         assert!(loop_passes(&build(0xBE84_0300, 0x8104_8104, 0xBF06_8204), 4).is_err());
         assert!(loop_passes(&build(0xBE84_0380, 0x8104_8204, 0xBF06_8304), 4).is_err());
@@ -6125,26 +7924,51 @@ mod tests {
             lane_loop(p, b, &p.blocks[b].insts[i])
         };
         let p = build(RETRY);
-        assert_eq!(p.blocks.iter().flat_map(|b| &b.insts).find(|i| i.machine.offset == 0x24).unwrap().name(), "s_andn2_wrexec_b64");
+        assert_eq!(
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.machine.offset == 0x24)
+                .unwrap()
+                .name(),
+            "s_andn2_wrexec_b64"
+        );
         assert!(opens(&p));
         // (s_andn2_wrexec_b32 s4, s4: half of the mask)
         assert!(!opens(&build(0xBE84_4704)));
         // Such a read in a wave64 body passes; one that opens no loop does not, nor a body run
         // once per instance.
         let n = p.blocks.len();
-        let mut range = Range { c: (0, 0), j: (n - 1, usize::MAX), blocks: vec![true; n], waterfall: false };
+        let mut range = Range {
+            c: (0, 0),
+            j: (n - 1, usize::MAX),
+            blocks: vec![true; n],
+            waterfall: false,
+        };
         assert!(wave64_body_check(&p, &range, &[], &[]).is_ok());
         let plain = program(&[0x7E04_0545, 0xBF81_0000], true); // v_readfirstlane_b32 s2, v69
-        let one = Range { c: (0, 0), j: (0, usize::MAX), blocks: vec![true; plain.blocks.len()], waterfall: false };
+        let one = Range {
+            c: (0, 0),
+            j: (0, usize::MAX),
+            blocks: vec![true; plain.blocks.len()],
+            waterfall: false,
+        };
         let why = wave64_body_check(&plain, &one, &[], &[]).unwrap_err();
-        assert!(why.starts_with("wave64: the first lane's read at 0x0"), "{why}");
+        assert!(
+            why.starts_with("wave64: the first lane's read at 0x0"),
+            "{why}"
+        );
         // (one resource tracking proves per lane passes)
         let read = plain.blocks[0].insts[0].writes[0].1;
         assert!(wave64_body_check(&plain, &one, &[read], &[]).is_ok());
         // (nor one the entry makes the lane's own)
         assert!(wave64_body_check(&plain, &one, &[], &[0]).is_ok());
         range.waterfall = true;
-        assert!(wave64_body_check(&p, &range, &[], &[]).unwrap_err().contains("once per instance"));
+        assert!(
+            wave64_body_check(&p, &range, &[], &[])
+                .unwrap_err()
+                .contains("once per instance")
+        );
     }
 
     /// EXEC at X in a wave64 program: X restoring the pair, or the walk carrying E's EXEC in
@@ -6198,10 +8022,22 @@ mod tests {
             ],
             true,
         );
-        let (head, back, end) = (block_at(&p, 4).unwrap(), block_at(&p, 0x10).unwrap(), block_at(&p, 0x18).unwrap());
+        let (head, back, end) = (
+            block_at(&p, 4).unwrap(),
+            block_at(&p, 0x10).unwrap(),
+            block_at(&p, 0x18).unwrap(),
+        );
         let start = block_at(&p, 0).unwrap();
-        assert!(candidate_loops(&p).iter().all(|&b| !b), "no Proceed, no candidate loop");
-        let proceed = Synthetic { kind: Kind::Proceed, site: 0, spare: 0, fields: 0 };
+        assert!(
+            candidate_loops(&p).iter().all(|&b| !b),
+            "no Proceed, no candidate loop"
+        );
+        let proceed = Synthetic {
+            kind: Kind::Proceed,
+            site: 0,
+            spare: 0,
+            fields: 0,
+        };
         p.blocks[head].insts[0].machine = proceed.machine(4);
         let inside = candidate_loops(&p);
         assert!(inside[head] && inside[back]);
@@ -6222,7 +8058,10 @@ mod tests {
     #[test]
     fn far_constants_are_d3d_flags() {
         // What the far sun-shadow walks or with their lanes' flags: 0x204.
-        assert_eq!(ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES, 0x204);
+        assert_eq!(
+            ACCEPT_FIRST_HIT_AND_END_SEARCH | SKIP_PROCEDURAL_PRIMITIVES,
+            0x204
+        );
         assert_eq!(CULL_NON_OPAQUE, 0x80);
     }
 
@@ -6237,18 +8076,29 @@ mod tests {
         // (v_add_nc_u32 v25, v27, v25 of 17829ac71aab4e8d at 0x1894: the committed contribution
         // plus the geometry index, then ANDed with 0x3fff)
         let add = vop2(0x25, "v_add_nc_u32", 25, 27, 25);
-        let Fields::Valu(v) = &add.fields else { panic!("a VALU instruction") };
-        assert_eq!(low_bits(&add, v, Field::Contribution.unknown()), Some(0xff00_0000));
+        let Fields::Valu(v) = &add.fields else {
+            panic!("a VALU instruction")
+        };
+        assert_eq!(
+            low_bits(&add, v, Field::Contribution.unknown()),
+            Some(0xff00_0000)
+        );
         assert_eq!(low_bits(&add, v, Field::Geometry.unknown()), Some(u32::MAX));
         let sub = vop2(0x26, "v_sub_nc_u32", 25, 27, 25);
-        let Fields::Valu(v) = &sub.fields else { panic!("a VALU instruction") };
+        let Fields::Valu(v) = &sub.fields else {
+            panic!("a VALU instruction")
+        };
         assert_eq!(low_bits(&sub, v, 0xff00_0000), Some(0xff00_0000));
         // (a bitwise operation, a float add: not one of them)
         let and = vop2(0x1b, "v_and_b32", 25, 27, 25);
-        let Fields::Valu(v) = &and.fields else { panic!("a VALU instruction") };
+        let Fields::Valu(v) = &and.fields else {
+            panic!("a VALU instruction")
+        };
         assert_eq!(low_bits(&and, v, 0xff00_0000), None);
         let fadd = vop2(0x03, "v_add_f32", 25, 27, 25);
-        let Fields::Valu(v) = &fadd.fields else { panic!("a VALU instruction") };
+        let Fields::Valu(v) = &fadd.fields else {
+            panic!("a VALU instruction")
+        };
         assert_eq!(low_bits(&fadd, v, 0xff00_0000), None);
     }
 
@@ -6257,7 +8107,11 @@ mod tests {
         let mut s = site(0x1000, &[], None, &[]);
         s.ray = [36, 24, 30, 32, ray_s(61), 63, ray_s(60)];
         let inputs = s.ray_inputs();
-        assert!(inputs.contains(&Reg::S(61)) && inputs.contains(&Reg::S(60)) && inputs.contains(&Reg::V(63)));
+        assert!(
+            inputs.contains(&Reg::S(61))
+                && inputs.contains(&Reg::S(60))
+                && inputs.contains(&Reg::V(63))
+        );
         assert!(!inputs.contains(&Reg::V(61)) && !inputs.contains(&Reg::V(60)));
         assert_eq!(ray_reg(36), Reg::V(36));
         assert_eq!(ray_reg(ray_s(106)), Reg::S(106));
@@ -6278,27 +8132,61 @@ mod tests {
     /// their direction partly or wholly in scalars) and the near and far walks with their bodies.
     #[test]
     fn the_distant_shadow_sites() {
-        let entry = |hash: u64| table().iter().find(|e| e.hash == hash).expect("the distant shadows' entry");
-        let (plain, leak, leak_temporal, temporal) =
-            (entry(0xa1b2_0bc4_7e3c_9597), entry(0xe8c9_6235_8d86_2e3f), entry(0xafee_a48b_bb99_13ad), entry(0x1782_9ac7_1aab_4e8d));
-        assert_eq!((plain.sites.len(), leak.sites.len(), leak_temporal.sites.len(), temporal.sites.len()), (4, 5, 3, 2));
+        let entry = |hash: u64| {
+            table()
+                .iter()
+                .find(|e| e.hash == hash)
+                .expect("the distant shadows' entry")
+        };
+        let (plain, leak, leak_temporal, temporal) = (
+            entry(0xa1b2_0bc4_7e3c_9597),
+            entry(0xe8c9_6235_8d86_2e3f),
+            entry(0xafee_a48b_bb99_13ad),
+            entry(0x1782_9ac7_1aab_4e8d),
+        );
+        assert_eq!(
+            (
+                plain.sites.len(),
+                leak.sites.len(),
+                leak_temporal.sites.len(),
+                temporal.sites.len()
+            ),
+            (4, 5, 3, 2)
+        );
         for contact in [&leak.sites[0], &leak_temporal.sites[0]] {
             assert!(contact.body.is_none() && contact.opaque_query());
-            assert_eq!(contact.flags, ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE);
+            assert_eq!(
+                contact.flags,
+                ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_NON_OPAQUE
+            );
             assert_eq!(contact.mask, 0x10);
         }
         assert_eq!(leak.sites[0].ray[4..], [ray_s(46), ray_s(45), ray_s(74)]);
         assert_eq!(leak_temporal.sites[0].ray[4..], [ray_s(61), 63, ray_s(60)]);
-        assert!(leak_temporal.sites[0].outputs.contains(&(8, Meaning::Stack)));
-        let walks = plain.sites.iter().chain(&leak.sites[1..]).chain(&leak_temporal.sites[1..]).chain(temporal.sites);
+        assert!(
+            leak_temporal.sites[0]
+                .outputs
+                .contains(&(8, Meaning::Stack))
+        );
+        let walks = plain
+            .sites
+            .iter()
+            .chain(&leak.sites[1..])
+            .chain(&leak_temporal.sites[1..])
+            .chain(temporal.sites);
         for s in walks {
             assert!(s.body.is_some() && !s.opaque_query() && s.group.is_empty());
-            assert_eq!(s.flags, ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES);
+            assert_eq!(
+                s.flags,
+                ACCEPT_FIRST_HIT_AND_END_SEARCH | CULL_BACK_FACING_TRIANGLES
+            );
             assert_eq!(s.mask, 0xa0);
             assert!(s.ray.iter().all(|&r| r & RAY_SGPR == 0));
         }
         // (no other entry's ray has a scalar element, nor any other site a stack output)
-        let others = table().iter().filter(|e| ![plain.hash, leak.hash, leak_temporal.hash, temporal.hash].contains(&e.hash));
+        let others = table().iter().filter(|e| {
+            ![plain.hash, leak.hash, leak_temporal.hash, temporal.hash].contains(&e.hash)
+        });
         for s in others.flat_map(|e| e.sites.iter()) {
             assert!(s.ray.iter().all(|&r| r & RAY_SGPR == 0));
             assert!(s.outputs.iter().all(|o| o.1 != Meaning::Stack));
@@ -6310,8 +8198,15 @@ mod tests {
     /// their groups' loads, listed with sites 1 and 3), the seventh's body run without them.
     #[test]
     fn the_v_buffer_sites_give_matrix_and_corner_fields() {
-        let first = table().iter().take_while(|e| e.hash != 0x6d7f_e774_5ab9_c6d8).map(|e| e.sites.len()).sum::<usize>();
-        let vbuffer = table().iter().find(|e| e.hash == 0x6d7f_e774_5ab9_c6d8).expect("the V-buffer's entry");
+        let first = table()
+            .iter()
+            .take_while(|e| e.hash != 0x6d7f_e774_5ab9_c6d8)
+            .map(|e| e.sites.len())
+            .sum::<usize>();
+        let vbuffer = table()
+            .iter()
+            .find(|e| e.hash == 0x6d7f_e774_5ab9_c6d8)
+            .expect("the V-buffer's entry");
         assert_eq!(vbuffer.sites.len(), 7);
         for s in &vbuffer.sites[..6] {
             assert!(s.body.is_some() && !s.opaque_query() && s.extended_fields());
@@ -6323,7 +8218,12 @@ mod tests {
             assert!(meanings_check(s).is_ok());
         }
         assert!(vbuffer.sites[4].loads.is_empty() && vbuffer.sites[5].loads.is_empty());
-        let x = Synthetic { kind: Kind::Committed, site: first as u32 + 4, spare: 82, fields: 88 };
+        let x = Synthetic {
+            kind: Kind::Committed,
+            site: first as u32 + 4,
+            spare: 82,
+            fields: 88,
+        };
         assert_eq!(x.committed_fields().len(), usize::from(EXTENDED_FIELD_REGS));
         assert!(has_body(first + 4) && has_bodies(0x6d7f_e774_5ab9_c6d8));
         let last = &vbuffer.sites[6];
@@ -6360,12 +8260,27 @@ mod tests {
             0xb0f7_1128_0e29_8008,
             0x0273_7aba_304c_298a,
         ];
-        let others = table().iter().filter(|e| !EXTENDED.contains(&e.hash)).flat_map(|e| e.sites.iter());
-        assert!(others.clone().all(|s| !s.extended_fields() && (s.body.is_none() || !s.opaque_query())));
+        let others = table()
+            .iter()
+            .filter(|e| !EXTENDED.contains(&e.hash))
+            .flat_map(|e| e.sites.iter());
+        assert!(
+            others
+                .clone()
+                .all(|s| !s.extended_fields() && (s.body.is_none() || !s.opaque_query()))
+        );
         // (an instance mask from a scalar: the V-buffers' and caf96a3229145fa6's, s41)
-        let collision = table().iter().find(|e| e.hash == 0xcaf9_6a32_2914_5fa6).expect("caf96a3229145fa6's entry");
+        let collision = table()
+            .iter()
+            .find(|e| e.hash == 0xcaf9_6a32_2914_5fa6)
+            .expect("caf96a3229145fa6's entry");
         assert!(collision.sites.iter().all(|s| s.mask == mask_s(41)));
-        assert!(others.clone().filter(|s| !collision.sites.iter().any(|c| std::ptr::eq(c, *s))).all(|s| s.mask & MASK_SGPR == 0));
+        assert!(
+            others
+                .clone()
+                .filter(|s| !collision.sites.iter().any(|c| std::ptr::eq(c, *s)))
+                .all(|s| s.mask & MASK_SGPR == 0)
+        );
         assert_eq!(Field::ObjectToWorld(0).slot(), Some(5));
         assert_eq!(Field::ObjectToWorld(11).slot(), Some(16));
         assert_eq!(Field::TriangleVertex(0).slot(), Some(17));
@@ -6373,10 +8288,20 @@ mod tests {
         assert_eq!(Field::TriangleOrder.slot(), None);
         assert_eq!(Field::TriangleOrder.constant(), 0x09);
         assert_eq!(Field::Scale.constant(), 0);
-        let q = Synthetic { kind: Kind::Query, site: first as u32, spare: 82, fields: 88 };
+        let q = Synthetic {
+            kind: Kind::Query,
+            site: first as u32,
+            spare: 82,
+            fields: 88,
+        };
         assert_eq!(q.committed_fields().len(), usize::from(EXTENDED_FIELD_REGS));
         assert_eq!(q.committed_fields().last(), Some(&Reg::V(113)));
-        let q = Synthetic { kind: Kind::Query, site: first as u32 + 6, spare: 82, fields: 88 };
+        let q = Synthetic {
+            kind: Kind::Query,
+            site: first as u32 + 6,
+            spare: 82,
+            fields: 88,
+        };
         assert_eq!(q.committed_fields().len(), usize::from(FIELD_REGS));
     }
 
@@ -6385,12 +8310,26 @@ mod tests {
     /// its sites 4 and 5 (every triangle non-opaque, a back face commits) as sites 1 and 2.
     #[test]
     fn the_screen_probe_sites_are_f22a_without_its_far_structure() {
-        let entry = |hash: u64| table().iter().find(|e| e.hash == hash).expect("the screen probes' entry");
+        let entry = |hash: u64| {
+            table()
+                .iter()
+                .find(|e| e.hash == hash)
+                .expect("the screen probes' entry")
+        };
         let (probes, far) = (entry(0x9ac4_b1d1_24bf_5473), entry(0xf22a_76fc_b967_ee59));
         assert_eq!(probes.sites.len(), 3);
-        for (s, f) in probes.sites.iter().zip([&far.sites[1], &far.sites[3], &far.sites[4]]) {
-            assert!(s.body.is_some() && !s.opaque_query() && s.group.is_empty() && s.bottom.is_none());
-            assert_eq!((s.flags, s.lane_flags, s.mask), (f.flags, f.lane_flags, f.mask));
+        for (s, f) in probes
+            .sites
+            .iter()
+            .zip([&far.sites[1], &far.sites[3], &far.sites[4]])
+        {
+            assert!(
+                s.body.is_some() && !s.opaque_query() && s.group.is_empty() && s.bottom.is_none()
+            );
+            assert_eq!(
+                (s.flags, s.lane_flags, s.mask),
+                (f.flags, f.lane_flags, f.mask)
+            );
             assert!(matches!(s.tmin, Tmin::Const(t) if t == 0.0));
             let meanings = |s: &Site| s.outputs.iter().map(|o| o.1).collect::<Vec<_>>();
             assert_eq!(meanings(s), meanings(f));
@@ -6406,7 +8345,10 @@ mod tests {
         }
         assert_eq!(probes.sites[0].flags, CULL_BACK_FACING_TRIANGLES);
         assert_eq!(probes.sites[0].mask, 0xda);
-        assert_eq!(probes.sites[0].body.as_ref().unwrap().commit, Commit::Eq(u32::MAX));
+        assert_eq!(
+            probes.sites[0].body.as_ref().unwrap().commit,
+            Commit::Eq(u32::MAX)
+        );
         for s in &probes.sites[1..] {
             assert_eq!((s.flags, s.mask), (FORCE_NON_OPAQUE, 0xff));
             assert_eq!(s.body.as_ref().unwrap().commit, Commit::Ne(0xfe));
@@ -6427,7 +8369,12 @@ mod tests {
     /// Mixed twin's only in the two salt words at 0x0 and 0xc, has its twin's sites.
     #[test]
     fn the_wave64_screen_probe_sites_are_9ac4_s_and_f22a_s() {
-        let entry = |hash: u64| table().iter().find(|e| e.hash == hash).expect("a screen probes' entry");
+        let entry = |hash: u64| {
+            table()
+                .iter()
+                .find(|e| e.hash == hash)
+                .expect("a screen probes' entry")
+        };
         let shape = |e: &Entry| {
             let fields = |l: &[(usize, Field)]| l.iter().map(|l| l.1).collect::<Vec<_>>();
             let kinds = |c: &[(u8, Meaning)]| c.iter().map(|c| c.1).collect::<Vec<_>>();
@@ -6436,18 +8383,36 @@ mod tests {
                 .iter()
                 .map(|s| {
                     let b = s.body.as_ref().expect("a body");
-                    let body = (b.commit, kinds(b.candidates), fields(b.loads), b.scalars.len());
+                    let body = (
+                        b.commit,
+                        kinds(b.candidates),
+                        fields(b.loads),
+                        b.scalars.len(),
+                    );
                     let site = (s.flags, s.lane_flags, s.mask, s.tmin, s.bottom, s.group);
-                    format!("{site:?} {:?} {:?} {body:?}", kinds(s.outputs), fields(s.loads))
+                    format!(
+                        "{site:?} {:?} {:?} {body:?}",
+                        kinds(s.outputs),
+                        fields(s.loads)
+                    )
                 })
                 .collect();
             let one_view = |s: &Site| e.sites.iter().map(|t| s.view == t.view).collect::<Vec<_>>();
             let views: Vec<Vec<bool>> = e.sites.iter().map(one_view).collect();
             (sites, views, e.unread)
         };
-        assert_eq!(shape(entry(0xf76a_be01_1ea6_78b3)), shape(entry(0x9ac4_b1d1_24bf_5473)));
-        assert_eq!(shape(entry(0xd5f6_125b_5272_3fc9)), shape(entry(0xf22a_76fc_b967_ee59)));
-        let twins = [(0x0f93_82de_7390_1605, 0xf76a_be01_1ea6_78b3), (0xca91_c139_2fd0_98a4, 0xd5f6_125b_5272_3fc9)];
+        assert_eq!(
+            shape(entry(0xf76a_be01_1ea6_78b3)),
+            shape(entry(0x9ac4_b1d1_24bf_5473))
+        );
+        assert_eq!(
+            shape(entry(0xd5f6_125b_5272_3fc9)),
+            shape(entry(0xf22a_76fc_b967_ee59))
+        );
+        let twins = [
+            (0x0f93_82de_7390_1605, 0xf76a_be01_1ea6_78b3),
+            (0xca91_c139_2fd0_98a4, 0xd5f6_125b_5272_3fc9),
+        ];
         for (twin, of) in twins {
             let (a, b) = (entry(twin), entry(of));
             assert_eq!(format!("{:?}", a.sites), format!("{:?}", b.sites));
@@ -6461,9 +8426,19 @@ mod tests {
     /// third view's query, whose body keeps the nearest front face.
     #[test]
     fn the_ray_binning_v_buffer_sites_are_6d7f_s() {
-        let first = table().iter().take_while(|e| e.hash != 0x41d9_4341_5588_0e8a).map(|e| e.sites.len()).sum::<usize>();
-        let binning = table().iter().find(|e| e.hash == 0x41d9_4341_5588_0e8a).expect("the ray-binning V-buffer's entry");
-        let vbuffer = table().iter().find(|e| e.hash == 0x6d7f_e774_5ab9_c6d8).expect("the V-buffer's entry");
+        let first = table()
+            .iter()
+            .take_while(|e| e.hash != 0x41d9_4341_5588_0e8a)
+            .map(|e| e.sites.len())
+            .sum::<usize>();
+        let binning = table()
+            .iter()
+            .find(|e| e.hash == 0x41d9_4341_5588_0e8a)
+            .expect("the ray-binning V-buffer's entry");
+        let vbuffer = table()
+            .iter()
+            .find(|e| e.hash == 0x6d7f_e774_5ab9_c6d8)
+            .expect("the V-buffer's entry");
         assert_eq!(binning.sites.len(), 3);
         let fields = |l: &[(usize, Field)]| l.iter().map(|l| l.1).collect::<Vec<_>>();
         let meanings = |l: &[(u8, Meaning)]| l.iter().map(|l| l.1).collect::<Vec<_>>();
@@ -6474,7 +8449,10 @@ mod tests {
             assert!(s.flags == v.flags && matches!(s.tmin, Tmin::Const(t) if t == 0.0));
             assert_eq!(meanings(s.outputs), meanings(v.outputs));
             let (b, w) = (s.body.as_ref().unwrap(), v.body.as_ref().unwrap());
-            assert_eq!((b.commit, meanings(b.candidates), fields(b.loads)), (w.commit, meanings(w.candidates), fields(w.loads)));
+            assert_eq!(
+                (b.commit, meanings(b.candidates), fields(b.loads)),
+                (w.commit, meanings(w.candidates), fields(w.loads))
+            );
             assert!(b.scalars.is_empty());
         }
         let (a, b) = (&binning.sites[0], &binning.sites[1]);
@@ -6485,18 +8463,34 @@ mod tests {
         assert_eq!(a.loads.len(), 32);
         let after = fields(&a.loads[..15]);
         assert_eq!(after, fields(&a.loads[15..30]));
-        assert_eq!([after, fields(&a.loads[30..])].concat(), fields(vbuffer.sites[1].loads));
-        assert_eq!((a.loads[6], a.loads[7]), ((0x1f34, Field::Scale), (0x1f3c, Field::TriangleOrder)));
+        assert_eq!(
+            [after, fields(&a.loads[30..])].concat(),
+            fields(vbuffer.sites[1].loads)
+        );
+        assert_eq!(
+            (a.loads[6], a.loads[7]),
+            ((0x1f34, Field::Scale), (0x1f3c, Field::TriangleOrder))
+        );
         // (one block of 26 for the group; the third writes into the shared candidate fields)
         let last = &binning.sites[2];
         assert!(!last.extended_fields() && last.committed_field_count() == FIELD_REGS);
         let (spares, n) = spares_of(binning.sites, 100).unwrap();
         assert_eq!(n, SHARED_SPARES + EXTENDED_FIELD_REGS);
-        assert_eq!((spares[0], spares[1], spares[2]), (100 + SHARED_SPARES, 100 + SHARED_SPARES, 100 + CANDIDATE_FIELDS));
+        assert_eq!(
+            (spares[0], spares[1], spares[2]),
+            (
+                100 + SHARED_SPARES,
+                100 + SHARED_SPARES,
+                100 + CANDIDATE_FIELDS
+            )
+        );
         // (two structure views: table +0x80 for the group, +0xe0 for the third)
         let views: Vec<_> = (0..3).map(|k| view_slot((first + k) as u32)).collect();
         assert_eq!(views, [Some(0), Some(0), Some(1)]);
         assert!((0..3).all(|k| has_body(first + k)));
-        assert_eq!(counter_site(first + 2), Some((0x41d9_4341_5588_0e8a, 2, 3, 0x4d20)));
+        assert_eq!(
+            counter_site(first + 2),
+            Some((0x41d9_4341_5588_0e8a, 2, 3, 0x4d20))
+        );
     }
 }

@@ -50,7 +50,11 @@ fn reach(p: &Program, from: usize, allowed: &[bool], back: bool) -> Vec<bool> {
     let mut work = vec![from];
     seen[from] = true;
     while let Some(b) = work.pop() {
-        let next = if back { p.blocks[b].preds.clone() } else { p.blocks[b].exit.successors().to_vec() };
+        let next = if back {
+            p.blocks[b].preds.clone()
+        } else {
+            p.blocks[b].exit.successors().to_vec()
+        };
         for s in next {
             if allowed[s] && !seen[s] {
                 seen[s] = true;
@@ -75,7 +79,13 @@ fn loops_around(p: &Program, reached: &[bool], t: usize) -> Vec<Vec<bool>> {
             return chain;
         }
         let heads: Vec<usize> = (0..p.blocks.len())
-            .filter(|&b| scc[b] && p.blocks[b].preds.iter().any(|&q| reached[q] && allowed[q] && !scc[q]))
+            .filter(|&b| {
+                scc[b]
+                    && p.blocks[b]
+                        .preds
+                        .iter()
+                        .any(|&q| reached[q] && allowed[q] && !scc[q])
+            })
             .collect();
         chain.push(scc.clone());
         if heads.is_empty() || heads.contains(&t) || chain.len() > 16 {
@@ -94,11 +104,15 @@ fn node_test(inst: &Inst) -> bool {
 
 /// The walk a loop is, if it is one: E, X and W.
 fn walk_of(p: &Program, reached: &[bool], scc: &[bool]) -> Option<(usize, usize, Vec<bool>)> {
-    let entries: Vec<usize> =
-        (0..p.blocks.len()).filter(|&b| scc[b] && p.blocks[b].preds.iter().any(|&q| reached[q] && !scc[q])).collect();
+    let entries: Vec<usize> = (0..p.blocks.len())
+        .filter(|&b| scc[b] && p.blocks[b].preds.iter().any(|&q| reached[q] && !scc[q]))
+        .collect();
     let [e] = entries[..] else { return None };
-    let mut exits: Vec<usize> =
-        (0..p.blocks.len()).filter(|&b| scc[b]).flat_map(|b| p.blocks[b].exit.successors()).filter(|&s| !scc[s]).collect();
+    let mut exits: Vec<usize> = (0..p.blocks.len())
+        .filter(|&b| scc[b])
+        .flat_map(|b| p.blocks[b].exit.successors())
+        .filter(|&s| !scc[s])
+        .collect();
     exits.sort_unstable();
     exits.dedup();
     // X is the block W, reached from E without passing it, leaves to and to no other: one of
@@ -116,11 +130,27 @@ fn walk_of(p: &Program, reached: &[bool], scc: &[bool]) -> Option<(usize, usize,
         let mut allowed = vec![true; p.blocks.len()];
         allowed[x] = false;
         let w = reach(p, e, &allowed, false);
-        let one_exit = (0..p.blocks.len()).filter(|&b| w[b]).all(|b| p.blocks[b].exit.successors().iter().all(|&s| w[s] || s == x));
-        let one_entry = (0..p.blocks.len()).filter(|&b| w[b] && b != e).all(|b| p.blocks[b].preds.iter().all(|&q| w[q] || !reached[q]));
-        let reaches = (0..p.blocks.len()).filter(|&b| w[b]).any(|b| p.blocks[b].exit.successors().contains(&x));
+        let one_exit = (0..p.blocks.len()).filter(|&b| w[b]).all(|b| {
+            p.blocks[b]
+                .exit
+                .successors()
+                .iter()
+                .all(|&s| w[s] || s == x)
+        });
+        let one_entry = (0..p.blocks.len())
+            .filter(|&b| w[b] && b != e)
+            .all(|b| p.blocks[b].preds.iter().all(|&q| w[q] || !reached[q]));
+        let reaches = (0..p.blocks.len())
+            .filter(|&b| w[b])
+            .any(|b| p.blocks[b].exit.successors().contains(&x));
         let size = w.iter().filter(|&&k| k).count();
-        if one_exit && one_entry && reaches && best.as_ref().is_none_or(|(_, _, old)| size < old.iter().filter(|&&k| k).count()) {
+        if one_exit
+            && one_entry
+            && reaches
+            && best
+                .as_ref()
+                .is_none_or(|(_, _, old)| size < old.iter().filter(|&&k| k).count())
+        {
             best = Some((e, x, w));
         }
     }
@@ -132,7 +162,11 @@ fn walk_of(p: &Program, reached: &[bool], scc: &[bool]) -> Option<(usize, usize,
         for _ in 0..8 {
             let block = &p.blocks[x];
             let next = block.exit.successors();
-            if next.len() == 1 && next[0] != x && !scc[next[0]] && block.insts.iter().all(|i| i.name() == "s_branch") {
+            if next.len() == 1
+                && next[0] != x
+                && !scc[next[0]]
+                && block.insts.iter().all(|i| i.name() == "s_branch")
+            {
                 x = next[0];
                 moved = true;
             } else {
@@ -160,7 +194,13 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
         .iter()
         .enumerate()
         .filter(|(b, _)| reached[*b])
-        .flat_map(|(b, block)| block.insts.iter().filter(|i| node_test(i)).map(move |i| (b, i.machine.offset, i.name() == "image_bvh64_intersect_ray")))
+        .flat_map(|(b, block)| {
+            block
+                .insts
+                .iter()
+                .filter(|i| node_test(i))
+                .map(move |i| (b, i.machine.offset, i.name() == "image_bvh64_intersect_ray"))
+        })
         .collect();
     if tests.is_empty() {
         return (Vec::new(), Vec::new());
@@ -171,14 +211,20 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
     for block in &p.blocks {
         for inst in block.insts.iter().filter(|i| i.name() == "s_load_dwordx4") {
             let mut from: HashSet<super::Value> = inst.writes.iter().map(|w| w.1).collect();
-            while order.iter().fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c) {}
+            while order
+                .iter()
+                .fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c)
+            {}
             views.push((inst.machine.offset, from));
         }
     }
     let mut found: Vec<Found> = Vec::new();
     let mut lost: Vec<usize> = Vec::new();
     for &(b, offset, wide) in &tests {
-        if found.iter().any(|f| f.test == offset || f.bottom == Some(offset)) {
+        if found
+            .iter()
+            .any(|f| f.test == offset || f.bottom == Some(offset))
+        {
             continue;
         }
         let want = if wide { 1 } else { 2 };
@@ -187,8 +233,12 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
             .into_iter()
             .filter_map(|scc| {
                 let (e, x, w) = walk_of(p, &reached, &scc)?;
-                let mut inside: Vec<usize> =
-                    (0..p.blocks.len()).filter(|&k| w[k]).flat_map(|k| p.blocks[k].insts.iter()).filter(|i| node_test(i)).map(|i| i.machine.offset).collect();
+                let mut inside: Vec<usize> = (0..p.blocks.len())
+                    .filter(|&k| w[k])
+                    .flat_map(|k| p.blocks[k].insts.iter())
+                    .filter(|i| node_test(i))
+                    .map(|i| i.machine.offset)
+                    .collect();
                 inside.sort_unstable();
                 inside.dedup();
                 (inside.len() == want && inside.contains(&offset)).then_some((e, x, inside))
@@ -198,12 +248,30 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
             if std::env::var_os("LARP_SITES_DERIVE_WHY").is_some() {
                 for (n, scc) in loops_around(p, &reached, b).iter().enumerate() {
                     let blocks: Vec<usize> = (0..p.blocks.len()).filter(|&k| scc[k]).collect();
-                    let entries: Vec<String> = blocks.iter().filter(|&&k| p.blocks[k].preds.iter().any(|&q| reached[q] && !scc[q])).map(|&k| format!("{:#x}", p.blocks[k].offset)).collect();
-                    let mut exits: Vec<String> = blocks.iter().flat_map(|&k| p.blocks[k].exit.successors()).filter(|&s| !scc[s]).map(|s| format!("{:#x}", p.blocks[s].offset)).collect();
+                    let entries: Vec<String> = blocks
+                        .iter()
+                        .filter(|&&k| p.blocks[k].preds.iter().any(|&q| reached[q] && !scc[q]))
+                        .map(|&k| format!("{:#x}", p.blocks[k].offset))
+                        .collect();
+                    let mut exits: Vec<String> = blocks
+                        .iter()
+                        .flat_map(|&k| p.blocks[k].exit.successors())
+                        .filter(|&s| !scc[s])
+                        .map(|s| format!("{:#x}", p.blocks[s].offset))
+                        .collect();
                     exits.sort();
                     exits.dedup();
-                    let tests: Vec<String> = blocks.iter().flat_map(|&k| p.blocks[k].insts.iter()).filter(|i| node_test(i)).map(|i| format!("{:#x}", i.machine.offset)).collect();
-                    eprintln!("RT-DERIVE-WHY test {offset:#x} loop {n}: {} blocks, entries {entries:?}, exits {exits:?}, tests {tests:?}, walk {}", blocks.len(), walk_of(p, &reached, scc).is_some());
+                    let tests: Vec<String> = blocks
+                        .iter()
+                        .flat_map(|&k| p.blocks[k].insts.iter())
+                        .filter(|i| node_test(i))
+                        .map(|i| format!("{:#x}", i.machine.offset))
+                        .collect();
+                    eprintln!(
+                        "RT-DERIVE-WHY test {offset:#x} loop {n}: {} blocks, entries {entries:?}, exits {exits:?}, tests {tests:?}, walk {}",
+                        blocks.len(),
+                        walk_of(p, &reached, scc).is_some()
+                    );
                 }
             }
             lost.push(offset);
@@ -214,14 +282,23 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
         let feeds = |test: &Inst, from: &HashSet<super::Value>| match &test.fields {
             Fields::Image { addr, rsrc, .. } if wide => {
                 let _ = rsrc;
-                addr.iter().flat_map(regs_of).take(2).any(|r| test.read(r).is_some_and(|v| from.contains(&v)))
+                addr.iter()
+                    .flat_map(regs_of)
+                    .take(2)
+                    .any(|r| test.read(r).is_some_and(|v| from.contains(&v)))
             }
-            Fields::Image { rsrc, .. } => regs_of(rsrc).first().is_some_and(|&r| test.read(r).is_some_and(|v| from.contains(&v))),
+            Fields::Image { rsrc, .. } => regs_of(rsrc)
+                .first()
+                .is_some_and(|&r| test.read(r).is_some_and(|v| from.contains(&v))),
             _ => false,
         };
         let top = inside[0];
-        let Some((_, test)) = inst_at(p, top) else { continue };
-        let Fields::Image { addr, .. } = &test.fields else { continue };
+        let Some((_, test)) = inst_at(p, top) else {
+            continue;
+        };
+        let Fields::Image { addr, .. } = &test.fields else {
+            continue;
+        };
         let regs: Vec<u8> = addr
             .iter()
             .flat_map(regs_of)
@@ -231,22 +308,47 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
             })
             .collect();
         let skip = if wide { 2 } else { 1 };
-        let Some(ray) = regs.get(skip..skip + 7).and_then(|r| <[u8; 7]>::try_from(r).ok()) else {
+        let Some(ray) = regs
+            .get(skip..skip + 7)
+            .and_then(|r| <[u8; 7]>::try_from(r).ok())
+        else {
             lost.push(offset);
             continue;
         };
-        let seen: Vec<usize> = views.iter().filter(|(_, from)| feeds(test, from)).map(|(o, _)| *o).collect();
+        let seen: Vec<usize> = views
+            .iter()
+            .filter(|(_, from)| feeds(test, from))
+            .map(|(o, _)| *o)
+            .collect();
         let entry = p.blocks[e].offset;
-        let view = seen.iter().copied().filter(|&o| o < entry).max().or_else(|| seen.iter().copied().min());
+        let view = seen
+            .iter()
+            .copied()
+            .filter(|&o| o < entry)
+            .max()
+            .or_else(|| seen.iter().copied().min());
         let mut allowed = vec![true; p.blocks.len()];
         allowed[x] = false;
         let walk = reach(p, e, &allowed, false);
-        found.push(Found { entry, exit: p.blocks[x].offset, test: top, bottom: inside.get(1).copied(), ray, views: seen, view, roots: Vec::new(), root_views: Vec::new(), walk });
+        found.push(Found {
+            entry,
+            exit: p.blocks[x].offset,
+            test: top,
+            bottom: inside.get(1).copied(),
+            ray,
+            views: seen,
+            view,
+            roots: Vec::new(),
+            root_views: Vec::new(),
+            walk,
+        });
     }
     found.sort_by_key(|f| f.entry);
     // The root loads: outside every walk, a scalar or global dword load whose address comes from a
     // view's descriptor, followed outside the walks.
-    let in_walk: Vec<bool> = (0..p.blocks.len()).map(|b| found.iter().any(|f| f.walk[b])).collect();
+    let in_walk: Vec<bool> = (0..p.blocks.len())
+        .map(|b| found.iter().any(|f| f.walk[b]))
+        .collect();
     let inside = |b: usize| in_walk[b];
     let mut loads: Vec<(usize, usize)> = Vec::new();
     for (view, _) in &views {
@@ -255,13 +357,26 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
         if !found.iter().any(|f| f.views.contains(view)) {
             continue;
         }
-        let Some((_, load)) = inst_at(p, *view) else { continue };
+        let Some((_, load)) = inst_at(p, *view) else {
+            continue;
+        };
         let mut from: HashSet<super::Value> = load.writes.iter().map(|w| w.1).collect();
-        while order.iter().filter(|&&b| !inside(b)).fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c) {}
-        for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| reached[*b] && !inside(*b)) {
+        while order
+            .iter()
+            .filter(|&&b| !inside(b))
+            .fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c)
+        {}
+        for (b, block) in p
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(b, _)| reached[*b] && !inside(*b))
+        {
             let _ = b;
             for inst in &block.insts {
-                if matches!(inst.name(), "global_load_dword" | "s_load_dword") && inst.reads.iter().any(|(_, v)| from.contains(v)) {
+                if matches!(inst.name(), "global_load_dword" | "s_load_dword")
+                    && inst.reads.iter().any(|(_, v)| from.contains(v))
+                {
                     loads.push((*view, inst.machine.offset));
                 }
             }
@@ -273,7 +388,9 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
     // walk starts); the site's view is then that load's. (A root is loaded once and may serve
     // sites far below it.)
     for (view, offset) in loads {
-        let Some((_, load)) = inst_at(p, offset) else { continue };
+        let Some((_, load)) = inst_at(p, offset) else {
+            continue;
+        };
         // The pointer itself, through joins and copies outside the walks (not what is worked out
         // from it: the program's own loops would carry that into every walk).
         let mut from: HashSet<super::Value> = load.writes.iter().map(|w| w.1).collect();
@@ -286,7 +403,9 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
                     }
                 }
                 for inst in &p.blocks[b].insts {
-                    if inst.name().ends_with("_mov_b32") && inst.reads.iter().any(|(_, v)| from.contains(v)) {
+                    if inst.name().ends_with("_mov_b32")
+                        && inst.reads.iter().any(|(_, v)| from.contains(v))
+                    {
                         for w in &inst.writes {
                             grew |= from.insert(w.1);
                         }
@@ -299,8 +418,14 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
         }
         for f in found.iter_mut().filter(|f| f.views.contains(&view)) {
             let read = (0..p.blocks.len()).filter(|&b| f.walk[b]).any(|b| {
-                p.blocks[b].phis.iter().any(|ph| ph.args.iter().any(|a| from.contains(a)))
-                    || p.blocks[b].insts.iter().any(|i| i.reads.iter().any(|(_, v)| from.contains(v)))
+                p.blocks[b]
+                    .phis
+                    .iter()
+                    .any(|ph| ph.args.iter().any(|a| from.contains(a)))
+                    || p.blocks[b]
+                        .insts
+                        .iter()
+                        .any(|i| i.reads.iter().any(|(_, v)| from.contains(v)))
             });
             if read {
                 f.root_views.push((view, offset));
@@ -323,7 +448,11 @@ pub(super) fn find(p: &Program) -> (Vec<Found>, Vec<usize>) {
 pub(super) fn dump(hash: u64, p: &Program) {
     static WHICH: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let which = WHICH.get_or_init(|| {
-        std::env::var("LARP_SITES_DERIVE_DUMP").unwrap_or_default().split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()
+        std::env::var("LARP_SITES_DERIVE_DUMP")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|h| u64::from_str_radix(h.trim(), 16).ok())
+            .collect()
     });
     if !which.contains(&hash) {
         return;
@@ -336,18 +465,45 @@ pub(super) fn dump(hash: u64, p: &Program) {
             // (and the 0x140 bytes from X on: what the code after the walk does first)
             // (`LARP_SITES_DERIVE_DUMP_AFTER=<hex>`: that many bytes from X on instead)
             static AFTER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            let span = *AFTER.get_or_init(|| std::env::var("LARP_SITES_DERIVE_DUMP_AFTER").ok().and_then(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).unwrap_or(0x140));
+            let span = *AFTER.get_or_init(|| {
+                std::env::var("LARP_SITES_DERIVE_DUMP_AFTER")
+                    .ok()
+                    .and_then(|v| usize::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+                    .unwrap_or(0x140)
+            });
             let after = block.offset >= f.exit && block.offset < f.exit + span;
             if !(f.walk[b] || before || after) {
                 continue;
             }
-            let mark = if f.walk[b] { 'W' } else if after { 'X' } else { '-' };
+            let mark = if f.walk[b] {
+                'W'
+            } else if after {
+                'X'
+            } else {
+                '-'
+            };
             for inst in &block.insts {
-                lines.push((inst.machine.offset, format!("{mark} b{b} {:#07x} {}", inst.machine.offset, inst.machine.text(p.wave64))));
+                lines.push((
+                    inst.machine.offset,
+                    format!(
+                        "{mark} b{b} {:#07x} {}",
+                        inst.machine.offset,
+                        inst.machine.text(p.wave64)
+                    ),
+                ));
             }
             // (where the block goes)
-            let end = block.insts.last().map_or(block.offset, |i| i.machine.offset) + 1;
-            let to: Vec<String> = block.exit.successors().iter().map(|&t| format!("b{t}@{:#x}", p.blocks[t].offset)).collect();
+            let end = block
+                .insts
+                .last()
+                .map_or(block.offset, |i| i.machine.offset)
+                + 1;
+            let to: Vec<String> = block
+                .exit
+                .successors()
+                .iter()
+                .map(|&t| format!("b{t}@{:#x}", p.blocks[t].offset))
+                .collect();
             lines.push((end, format!("{mark} b{b}   -> {}", to.join(", "))));
         }
         lines.sort();
@@ -386,13 +542,35 @@ pub(super) struct Query {
 }
 
 fn query(p: &Program, f: &Found) -> Query {
-    let ops = |t: &str| -> Vec<String> { t.split_once(' ').map_or_else(Vec::new, |(_, o)| o.split(", ").map(|x| x.split(' ').next().unwrap_or("").to_string()).collect()) };
+    let ops = |t: &str| -> Vec<String> {
+        t.split_once(' ').map_or_else(Vec::new, |(_, o)| {
+            o.split(", ")
+                .map(|x| x.split(' ').next().unwrap_or("").to_string())
+                .collect()
+        })
+    };
     let name_of = |t: &str| t.split(' ').next().unwrap_or("").to_string();
     let blocks: Vec<usize> = (0..p.blocks.len()).filter(|&b| f.walk[b]).collect();
-    let text = |b: usize| -> Vec<(usize, String)> { p.blocks[b].insts.iter().map(|i| (i.machine.offset, i.machine.text(p.wave64))).collect() };
+    let text = |b: usize| -> Vec<(usize, String)> {
+        p.blocks[b]
+            .insts
+            .iter()
+            .map(|i| (i.machine.offset, i.machine.text(p.wave64)))
+            .collect()
+    };
     let tmax = format!("v{}", f.ray[0]);
-    let (mut masks, mut culls, mut opq, mut first, mut tmins) = (Vec::<(u32, usize)>::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut bit_regs, mut bit_tests, mut literal_masks) = (Vec::<String>::new(), Vec::<String>::new(), Vec::<(u32, usize)>::new());
+    let (mut masks, mut culls, mut opq, mut first, mut tmins) = (
+        Vec::<(u32, usize)>::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let (mut bit_regs, mut bit_tests, mut literal_masks) = (
+        Vec::<String>::new(),
+        Vec::<String>::new(),
+        Vec::<(u32, usize)>::new(),
+    );
     let mut seen_blocks: HashSet<usize> = HashSet::default();
     for &b in &blocks {
         // A block and its copies share their code: read each offset once.
@@ -405,7 +583,12 @@ fn query(p: &Program, f: &Found) -> Query {
             && c.starts_with("v_cmpx_eq_u32 exec_lo, 6, ")
             && br.starts_with("s_cbranch_execz")
         {
-            let next = p.blocks[b].exit.successors().into_iter().filter(|&s| p.blocks[s].offset > *o).min_by_key(|&s| p.blocks[s].offset);
+            let next = p.blocks[b]
+                .exit
+                .successors()
+                .into_iter()
+                .filter(|&s| p.blocks[s].offset > *o)
+                .min_by_key(|&s| p.blocks[s].offset);
             if let Some(n) = next {
                 let mut found_mask = None;
                 for (o, t) in text(n) {
@@ -426,7 +609,8 @@ fn query(p: &Program, f: &Found) -> Query {
         }
         for (k, (o, t)) in lines.iter().enumerate() {
             let (name, a) = (name_of(t), ops(t));
-            if name == "v_mul_i32_i24" && a.len() == 3 && matches!(a[1].as_str(), "0" | "1" | "-1") {
+            if name == "v_mul_i32_i24" && a.len() == 3 && matches!(a[1].as_str(), "0" | "1" | "-1")
+            {
                 culls.push((a[1].clone(), *o));
             }
             if name == "v_and_or_b32" && a.len() == 4 && a[2] == "3" {
@@ -436,7 +620,8 @@ fn query(p: &Program, f: &Found) -> Query {
                 // The OR may stand a few instructions on.
                 for (o2, t2) in lines.iter().skip(k + 1).take(4) {
                     let b2 = ops(t2);
-                    if t2.starts_with("v_or_b32") && b2.len() == 3 && b2[0] == a[0] && b2[2] == a[0] {
+                    if t2.starts_with("v_or_b32") && b2.len() == 3 && b2[0] == a[0] && b2[2] == a[0]
+                    {
                         opq.push((b2[1].clone(), *o2));
                         break;
                     }
@@ -452,7 +637,10 @@ fn query(p: &Program, f: &Found) -> Query {
             // tests the mask in scalar code, outside the instance block of the 64-bit form).
             if matches!(name.as_str(), "v_and_b32" | "s_and_b32") {
                 for x in &a {
-                    if let Some(h) = x.strip_prefix("lit(0x").and_then(|h| h.strip_suffix(')')).and_then(|h| u32::from_str_radix(h, 16).ok())
+                    if let Some(h) = x
+                        .strip_prefix("lit(0x")
+                        .and_then(|h| h.strip_suffix(')'))
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
                         && h & 0x00ff_ffff == 0
                         && h != 0
                     {
@@ -464,30 +652,56 @@ fn query(p: &Program, f: &Found) -> Query {
         // The block that compares a candidate's t with t max.
         let t_reg = lines.iter().find_map(|(_, t)| {
             let (name, a) = (name_of(t), ops(t));
-            (name.starts_with("v_cmp") && name.ends_with("_f32") && a.len() == 3 && (a[1] == tmax || a[2] == tmax)).then(|| if a[1] == tmax { a[2].clone() } else { a[1].clone() })
+            (name.starts_with("v_cmp")
+                && name.ends_with("_f32")
+                && a.len() == 3
+                && (a[1] == tmax || a[2] == tmax))
+                .then(|| {
+                    if a[1] == tmax {
+                        a[2].clone()
+                    } else {
+                        a[1].clone()
+                    }
+                })
         });
         if let Some(t_reg) = t_reg {
             let mut action = None;
             for (o, t) in &lines {
                 let (name, a) = (name_of(t), ops(t));
                 // The 64-bit form: the action 0 where the triangle is taken, in this block.
-                if name == "v_cndmask_b32" && a.len() == 4 && ((a[1] == "0" && a[2] == "3") || (a[1] == "3" && a[2] == "0")) {
+                if name == "v_cndmask_b32"
+                    && a.len() == 4
+                    && ((a[1] == "0" && a[2] == "3") || (a[1] == "3" && a[2] == "0"))
+                {
                     first.push(*o);
                 }
                 if name == "v_mov_b32" && a.len() == 2 && a[1] == "3" {
                     action = Some(a[0].clone());
                 }
-                if matches!(name.as_str(), "v_cmp_gt_f32" | "v_cmp_le_f32") && a.len() == 3 && a[2] == t_reg && a[1] != tmax {
+                if matches!(name.as_str(), "v_cmp_gt_f32" | "v_cmp_le_f32")
+                    && a.len() == 3
+                    && a[2] == t_reg
+                    && a[1] != tmax
+                {
                     tmins.push((a[1].clone(), *o));
                 }
-                if matches!(name.as_str(), "v_cmp_ge_f32" | "v_cmp_lt_f32") && a.len() == 3 && a[1] == t_reg && a[2] != tmax {
+                if matches!(name.as_str(), "v_cmp_ge_f32" | "v_cmp_lt_f32")
+                    && a.len() == 3
+                    && a[1] == t_reg
+                    && a[2] != tmax
+                {
                     tmins.push((a[2].clone(), *o));
                 }
             }
             // The 32-bit form: the action is 3 in this block and 0 in the block the taken
             // triangles go on to (the next in the code).
             if let (Some(action), Some((last, _))) = (action, lines.last()) {
-                let next = p.blocks[b].exit.successors().into_iter().filter(|&s| p.blocks[s].offset > *last).min_by_key(|&s| p.blocks[s].offset);
+                let next = p.blocks[b]
+                    .exit
+                    .successors()
+                    .into_iter()
+                    .filter(|&s| p.blocks[s].offset > *last)
+                    .min_by_key(|&s| p.blocks[s].offset);
                 if let Some(n) = next {
                     for (o, t) in text(n) {
                         if t == format!("v_mov_b32 {action}, 0") {
@@ -518,8 +732,18 @@ fn query(p: &Program, f: &Found) -> Query {
             if !matches!(name.as_str(), "v_cmp_lt_u32" | "v_cmp_gt_u32") || a.len() != 3 {
                 continue;
             }
-            let (lit, word) = if name == "v_cmp_lt_u32" { (&a[1], &a[2]) } else { (&a[2], &a[1]) };
-            let Some(kv) = lit.strip_prefix("lit(0x").and_then(|h| h.strip_suffix(')')).and_then(|h| u32::from_str_radix(h, 16).ok()) else { continue };
+            let (lit, word) = if name == "v_cmp_lt_u32" {
+                (&a[1], &a[2])
+            } else {
+                (&a[2], &a[1])
+            };
+            let Some(kv) = lit
+                .strip_prefix("lit(0x")
+                .and_then(|h| h.strip_suffix(')'))
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+            else {
+                continue;
+            };
             if kv < 0x00ff_ffff || !kv.wrapping_add(1).is_power_of_two() {
                 continue;
             }
@@ -530,10 +754,25 @@ fn query(p: &Program, f: &Found) -> Query {
                 lt.iter().enumerate().any(|(i, (_, u))| {
                     let la = ops(u);
                     name_of(u).starts_with("global_load_dword")
-                        && la.first().is_some_and(|d| d == word || d.starts_with(&format!("v[{wn}:")))
+                        && la
+                            .first()
+                            .is_some_and(|d| d == word || d.starts_with(&format!("v[{wn}:")))
                         && la.get(1).is_some_and(|ad| {
-                            let an = ad.trim_start_matches("v[").split(':').next().unwrap_or("").to_string();
-                            lt[..i].iter().rev().take(6).any(|(_, v)| name_of(v) == "v_or_b32" && ops(v) == vec![format!("v{an}"), "48".to_string(), format!("v{an}")])
+                            let an = ad
+                                .trim_start_matches("v[")
+                                .split(':')
+                                .next()
+                                .unwrap_or("")
+                                .to_string();
+                            lt[..i].iter().rev().take(6).any(|(_, v)| {
+                                name_of(v) == "v_or_b32"
+                                    && ops(v)
+                                        == vec![
+                                            format!("v{an}"),
+                                            "48".to_string(),
+                                            format!("v{an}"),
+                                        ]
+                            })
                         })
                 })
             });
@@ -553,10 +792,20 @@ fn query(p: &Program, f: &Found) -> Query {
             if name_of(t) != "s_lshl_b32" || a.len() != 3 || a[2] != "24" {
                 continue;
             }
-            let Some(m) = a[1].strip_prefix('s').and_then(|n| n.parse::<u8>().ok()) else { continue };
+            let Some(m) = a[1].strip_prefix('s').and_then(|n| n.parse::<u8>().ok()) else {
+                continue;
+            };
             // (the 32-bit form tests it in scalars: `s_and_b32 d, t, w`)
-            let used = tb.iter().skip(k + 1).take(6).any(|(_, u)| matches!(name_of(u).as_str(), "v_and_b32" | "s_and_b32") && ops(u).iter().skip(1).any(|x| *x == a[0]));
-            let written = blocks.iter().any(|&wb| p.blocks[wb].insts.iter().any(|i| i.write(Reg::S(m)).is_some()));
+            let used = tb.iter().skip(k + 1).take(6).any(|(_, u)| {
+                matches!(name_of(u).as_str(), "v_and_b32" | "s_and_b32")
+                    && ops(u).iter().skip(1).any(|x| *x == a[0])
+            });
+            let written = blocks.iter().any(|&wb| {
+                p.blocks[wb]
+                    .insts
+                    .iter()
+                    .any(|i| i.write(Reg::S(m)).is_some())
+            });
             if used && !written {
                 literal_masks.push((super::MASK_SGPR | u32::from(m), *o));
             }
@@ -565,7 +814,11 @@ fn query(p: &Program, f: &Found) -> Query {
     let mut scalar_mask = None;
     let mut seen_word: Vec<String> = Vec::new();
     if f.bottom.is_some() {
-        let mut all: Vec<(usize, String)> = blocks.iter().flat_map(|&b| text(b)).filter(|(o, _)| *o > f.test).collect();
+        let mut all: Vec<(usize, String)> = blocks
+            .iter()
+            .flat_map(|&b| text(b))
+            .filter(|(o, _)| *o > f.test)
+            .collect();
         all.sort();
         all.dedup();
         // The word tested is instance +48 as the walk loads it: the address is made by
@@ -583,38 +836,78 @@ fn query(p: &Program, f: &Found) -> Query {
                 if name == "s_or_b32" && a.len() == 3 && a[2] == "48" {
                     addr = Some(a[0].clone());
                     carried.clear();
-                } else if addr.as_ref().is_some_and(|ad| name == "v_mov_b32" && a.len() == 2 && a[1] == *ad) {
+                } else if addr
+                    .as_ref()
+                    .is_some_and(|ad| name == "v_mov_b32" && a.len() == 2 && a[1] == *ad)
+                {
                     carried.push(a[0].clone());
                 } else if name == "v_readfirstlane_b32" && a.len() == 2 && carried.contains(&a[1]) {
                     addr = Some(a[0].clone());
-                } else if a.first().is_some_and(|d| carried.contains(d)) && !(name == "v_cndmask_b32" && a[1..].contains(&a[0])) {
+                } else if a.first().is_some_and(|d| carried.contains(d))
+                    && !(name == "v_cndmask_b32" && a[1..].contains(&a[0]))
+                {
                     carried.retain(|c| *c != a[0]);
                 } else if let Some(ad) = &addr
                     && name.starts_with("s_load_dword")
                     && a.len() >= 2
-                    && (a[1] == *ad || a[1].starts_with(&format!("s[{}:", ad.trim_start_matches('s'))))
+                    && (a[1] == *ad
+                        || a[1].starts_with(&format!("s[{}:", ad.trim_start_matches('s'))))
                 {
-                    word = Some(a[0].strip_prefix("s[").and_then(|r| r.split(':').next()).map_or_else(|| a[0].clone(), |n| format!("s{n}")));
+                    word = Some(
+                        a[0].strip_prefix("s[")
+                            .and_then(|r| r.split(':').next())
+                            .map_or_else(|| a[0].clone(), |n| format!("s{n}")),
+                    );
                 }
                 continue;
             }
             let w = word.clone().unwrap_or_default();
-            let reads = a.iter().skip(if name.starts_with("s_cmp") || name.starts_with("s_bitcmp") { 0 } else { 1 }).any(|x| *x == w);
+            let reads = a
+                .iter()
+                .skip(
+                    if name.starts_with("s_cmp") || name.starts_with("s_bitcmp") {
+                        0
+                    } else {
+                        1
+                    },
+                )
+                .any(|x| *x == w);
             if reads {
-                let literal = a.iter().find_map(|x| x.strip_prefix("lit(0x").and_then(|h| h.strip_suffix(')')).and_then(|h| u32::from_str_radix(h, 16).ok()));
+                let literal = a.iter().find_map(|x| {
+                    x.strip_prefix("lit(0x")
+                        .and_then(|h| h.strip_suffix(')'))
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
+                });
                 let number = a.last().and_then(|x| x.parse::<u32>().ok());
                 let found = match name.as_str() {
-                    "s_and_b32" => literal.filter(|h| h & 0x00ff_ffff == 0 && *h != 0).map(|h| h >> 24),
-                    "s_cmp_lt_i32" | "s_cmp_ge_i32" | "s_cmp_gt_i32" | "s_cmp_le_i32" if a.len() == 2 && matches!(a[1].as_str(), "0" | "-1") => Some(0x80),
-                    "s_bitcmp1_b32" | "s_bitcmp0_b32" => number.filter(|n| (24..32).contains(n)).map(|n| 1 << (n - 24)),
+                    "s_and_b32" => literal
+                        .filter(|h| h & 0x00ff_ffff == 0 && *h != 0)
+                        .map(|h| h >> 24),
+                    "s_cmp_lt_i32" | "s_cmp_ge_i32" | "s_cmp_gt_i32" | "s_cmp_le_i32"
+                        if a.len() == 2 && matches!(a[1].as_str(), "0" | "-1") =>
+                    {
+                        Some(0x80)
+                    }
+                    "s_bitcmp1_b32" | "s_bitcmp0_b32" => number
+                        .filter(|n| (24..32).contains(n))
+                        .map(|n| 1 << (n - 24)),
                     // The word against a threshold of low ones (`s_cmp_lt_u32 K, w`, K made just
                     // before by `s_brev_b32 k, C` or a literal move): past it where a mask bit above
                     // K's is set.
                     "s_cmp_lt_u32" | "s_cmp_gt_u32" if a.len() == 2 => {
                         let other = if a[0] == w { &a[1] } else { &a[0] };
-                        let made = all[..k].iter().rev().map(|(_, u)| (name_of(u), ops(u))).find(|(_, b)| b.first() == Some(other));
+                        let made = all[..k]
+                            .iter()
+                            .rev()
+                            .map(|(_, u)| (name_of(u), ops(u)))
+                            .find(|(_, b)| b.first() == Some(other));
                         let k_value = made.and_then(|(n2, b)| {
-                            let lit = b.get(1).and_then(|x| x.strip_prefix("lit(0x").and_then(|h| h.strip_suffix(')')).and_then(|h| u32::from_str_radix(h, 16).ok()).or_else(|| x.parse::<i32>().ok().map(|v| v as u32)));
+                            let lit = b.get(1).and_then(|x| {
+                                x.strip_prefix("lit(0x")
+                                    .and_then(|h| h.strip_suffix(')'))
+                                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                    .or_else(|| x.parse::<i32>().ok().map(|v| v as u32))
+                            });
                             match n2.as_str() {
                                 "s_brev_b32" => lit.map(u32::reverse_bits),
                                 "s_mov_b32" => lit,
@@ -623,18 +916,38 @@ fn query(p: &Program, f: &Found) -> Query {
                         });
                         // (or K the compare's own literal)
                         let k_value = k_value.or(literal);
-                        k_value.filter(|k| *k >= 0x00ff_ffff && (k.wrapping_add(1)).is_power_of_two()).map(|k| !(k >> 24) & 0xff)
+                        k_value
+                            .filter(|k| *k >= 0x00ff_ffff && (k.wrapping_add(1)).is_power_of_two())
+                            .map(|k| !(k >> 24) & 0xff)
                     }
                     // A field of one bit: the literal is the width in the high half, the place in the low.
-                    "s_bfe_u32" => literal.filter(|h| h >> 16 == 1 && (24..32).contains(&(h & 0xffff))).map(|h| 1 << ((h & 0xffff) - 24)),
+                    "s_bfe_u32" => literal
+                        .filter(|h| h >> 16 == 1 && (24..32).contains(&(h & 0xffff)))
+                        .map(|h| 1 << ((h & 0xffff) - 24)),
                     // A shift right by 24 + n: the one bit n where the next use of the result takes
                     // its lowest bit (`s_and_b32 x, d, 1`), else every bit from n up.
-                    "s_lshr_b32" if a.len() == 3 && a[1] == w => number.filter(|n| (24..32).contains(n)).map(|n| {
-                        let d = &a[0];
-                        let next = all.iter().skip(k + 1).map(|(_, u)| (name_of(u), ops(u))).find(|(_, b)| b.iter().skip(1).any(|x| x == d) || (b.len() == 2 && b[0] == *d));
-                        let one_bit = next.is_some_and(|(n2, b)| n2 == "s_and_b32" && b.len() == 3 && b.iter().skip(1).any(|x| x == "1"));
-                        if one_bit { 1 << (n - 24) } else { (0xffu32 << (n - 24)) & 0xff }
-                    }),
+                    "s_lshr_b32" if a.len() == 3 && a[1] == w => {
+                        number.filter(|n| (24..32).contains(n)).map(|n| {
+                            let d = &a[0];
+                            let next = all
+                                .iter()
+                                .skip(k + 1)
+                                .map(|(_, u)| (name_of(u), ops(u)))
+                                .find(|(_, b)| {
+                                    b.iter().skip(1).any(|x| x == d) || (b.len() == 2 && b[0] == *d)
+                                });
+                            let one_bit = next.is_some_and(|(n2, b)| {
+                                n2 == "s_and_b32"
+                                    && b.len() == 3
+                                    && b.iter().skip(1).any(|x| x == "1")
+                            });
+                            if one_bit {
+                                1 << (n - 24)
+                            } else {
+                                (0xffu32 << (n - 24)) & 0xff
+                            }
+                        })
+                    }
                     _ => None,
                 };
                 if let Some(m) = found {
@@ -643,7 +956,10 @@ fn query(p: &Program, f: &Found) -> Query {
                 }
                 seen_word.push(format!("{t}@{o:#x}"));
             }
-            if !name.starts_with("s_cmp") && !name.starts_with("s_bitcmp") && a.first().is_some_and(|d| *d == w) {
+            if !name.starts_with("s_cmp")
+                && !name.starts_with("s_bitcmp")
+                && a.first().is_some_and(|d| *d == w)
+            {
                 break;
             }
         }
@@ -653,7 +969,12 @@ fn query(p: &Program, f: &Found) -> Query {
         if scalar_mask.is_none() && word.is_none() {
             let loaded = |w: &str| {
                 let n = w.trim_start_matches('s');
-                all.iter().any(|(_, t)| name_of(t).starts_with("s_load_dword") && ops(t).first().is_some_and(|d| d == w || d.starts_with(&format!("s[{n}:"))))
+                all.iter().any(|(_, t)| {
+                    name_of(t).starts_with("s_load_dword")
+                        && ops(t)
+                            .first()
+                            .is_some_and(|d| d == w || d.starts_with(&format!("s[{n}:")))
+                })
             };
             let mut bits: Vec<(u32, usize)> = Vec::new();
             for (k, (o, t)) in all.iter().enumerate() {
@@ -661,9 +982,17 @@ fn query(p: &Program, f: &Found) -> Query {
                 if name_of(t) != "s_lshr_b32" || a.len() != 3 || !loaded(&a[1]) {
                     continue;
                 }
-                let Some(n) = a[2].parse::<u32>().ok().filter(|n| (24..32).contains(n)) else { continue };
-                let and = all.get(k + 1).is_some_and(|(_, u)| name_of(u) == "s_and_b32" && ops(u).first() == Some(&a[0]) && ops(u).iter().skip(1).any(|x| x == "1"));
-                let cmp = all.get(k + 2).is_some_and(|(_, u)| name_of(u) == "s_cmp_eq_u32" && ops(u) == vec![a[0].clone(), "1".to_string()]);
+                let Some(n) = a[2].parse::<u32>().ok().filter(|n| (24..32).contains(n)) else {
+                    continue;
+                };
+                let and = all.get(k + 1).is_some_and(|(_, u)| {
+                    name_of(u) == "s_and_b32"
+                        && ops(u).first() == Some(&a[0])
+                        && ops(u).iter().skip(1).any(|x| x == "1")
+                });
+                let cmp = all.get(k + 2).is_some_and(|(_, u)| {
+                    name_of(u) == "s_cmp_eq_u32" && ops(u) == vec![a[0].clone(), "1".to_string()]
+                });
                 if and && cmp {
                     bits.push((1 << (n - 24), *o));
                 }
@@ -676,7 +1005,11 @@ fn query(p: &Program, f: &Found) -> Query {
             scalar_mask = Some((0xff, 0));
         }
     }
-    let picked: Vec<(u32, usize)> = literal_masks.iter().copied().filter(|m| m.0 & super::MASK_SGPR != 0).collect();
+    let picked: Vec<(u32, usize)> = literal_masks
+        .iter()
+        .copied()
+        .filter(|m| m.0 & super::MASK_SGPR != 0)
+        .collect();
     if !picked.is_empty() {
         masks = picked;
     } else if let Some(m) = scalar_mask {
@@ -710,7 +1043,14 @@ fn query(p: &Program, f: &Found) -> Query {
         _ if tests == 0 => super::FORCE_OPAQUE,
         _ => 0,
     });
-    let mut flags = cull.zip(opacity).map(|(c, o)| c | o | if first.is_empty() { 0 } else { super::ACCEPT_FIRST_HIT_AND_END_SEARCH });
+    let mut flags = cull.zip(opacity).map(|(c, o)| {
+        c | o
+            | if first.is_empty() {
+                0
+            } else {
+                super::ACCEPT_FIRST_HIT_AND_END_SEARCH
+            }
+    });
     // Flags per lane: the walk takes its cull from bits 4-5 of a register it does not write
     // (`v_bfe_i32 d, R, 4, 2`: 0, 1 or -1, D3D's cull flags as they lie), made before the walk as
     // `v_or_b32 R, lit(K), x`: K the flags every lane has, R the lane's.
@@ -725,7 +1065,12 @@ fn query(p: &Program, f: &Found) -> Query {
     }
     if let Some(r) = lane_flags {
         let reg = format!("v{r}");
-        let written = blocks.iter().any(|&b| p.blocks[b].insts.iter().any(|i| i.write(Reg::V(r)).is_some()));
+        let written = blocks.iter().any(|&b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .any(|i| i.write(Reg::V(r)).is_some())
+        });
         let mut made: Option<(usize, u32)> = None;
         for (b, block) in p.blocks.iter().enumerate().filter(|(b, _)| !f.walk[*b]) {
             if block.offset >= f.entry {
@@ -734,17 +1079,37 @@ fn query(p: &Program, f: &Found) -> Query {
             for (o, t) in text(b) {
                 let a = ops(&t);
                 if name_of(&t) == "v_or_b32" && a.len() == 3 && a[0] == reg {
-                    let k = a[1..].iter().find_map(|x| x.strip_prefix("lit(0x").and_then(|h| u32::from_str_radix(h.trim_end_matches(')'), 16).ok()));
-                    if let Some(k) = k && made.is_none_or(|m| o > m.0) {
+                    let k = a[1..].iter().find_map(|x| {
+                        x.strip_prefix("lit(0x")
+                            .and_then(|h| u32::from_str_radix(h.trim_end_matches(')'), 16).ok())
+                    });
+                    if let Some(k) = k
+                        && made.is_none_or(|m| o > m.0)
+                    {
                         // The other operand a select of two numbers: the bits both carry are
                         // every lane's too.
                         let x = a[1..].iter().find(|x| x.starts_with('v'));
-                        let both = x.and_then(|x| {
-                            text(b).into_iter().filter(|(o2, _)| *o2 < o).map(|(_, t)| (name_of(&t), ops(&t))).filter(|(n, b)| n == "v_cndmask_b32" && b.len() == 4 && b[0] == *x).last()
-                        }).and_then(|(_, b)| {
-                            let num = |x: &String| x.strip_prefix("lit(0x").and_then(|h| u32::from_str_radix(h.trim_end_matches(')'), 16).ok()).or_else(|| x.parse::<u32>().ok());
-                            Some(num(&b[1])? & num(&b[2])?)
-                        });
+                        let both = x
+                            .and_then(|x| {
+                                text(b)
+                                    .into_iter()
+                                    .filter(|(o2, _)| *o2 < o)
+                                    .map(|(_, t)| (name_of(&t), ops(&t)))
+                                    .filter(|(n, b)| {
+                                        n == "v_cndmask_b32" && b.len() == 4 && b[0] == *x
+                                    })
+                                    .last()
+                            })
+                            .and_then(|(_, b)| {
+                                let num = |x: &String| {
+                                    x.strip_prefix("lit(0x")
+                                        .and_then(|h| {
+                                            u32::from_str_radix(h.trim_end_matches(')'), 16).ok()
+                                        })
+                                        .or_else(|| x.parse::<u32>().ok())
+                                };
+                                Some(num(&b[1])? & num(&b[2])?)
+                            });
                         made = Some((o, k | both.unwrap_or(0)));
                     }
                 }
@@ -763,11 +1128,26 @@ fn query(p: &Program, f: &Found) -> Query {
     let mask = (ms.len() == 1).then(|| ms[0]);
     let tmin = one(&tmins).and_then(|t| match t.as_str() {
         "0" => Some(None),
-        r => r.strip_prefix('v').and_then(|n| n.parse::<u8>().ok()).map(|n| Some((n, tmins[0].1))),
+        r => r
+            .strip_prefix('v')
+            .and_then(|n| n.parse::<u8>().ok())
+            .map(|n| Some((n, tmins[0].1))),
     });
-    let masks_note = if seen_word.is_empty() { String::new() } else { format!(" (instance +48 read by {seen_word:?})") };
-    let seen = format!("masks {masks:x?}{masks_note} culls {culls:x?} opacity {opq:x?} opaque tests {tests} first-hit {first:x?} t min {tmins:x?}");
-    Query { flags, mask, tmin, lane_flags, seen }
+    let masks_note = if seen_word.is_empty() {
+        String::new()
+    } else {
+        format!(" (instance +48 read by {seen_word:?})")
+    };
+    let seen = format!(
+        "masks {masks:x?}{masks_note} culls {culls:x?} opacity {opq:x?} opaque tests {tests} first-hit {first:x?} t min {tmins:x?}"
+    );
+    Query {
+        flags,
+        mask,
+        tmin,
+        lane_flags,
+        seen,
+    }
 }
 
 /// A site's commit as the walk's code shows it (the 64-bit form): the candidate body, where it has
@@ -801,13 +1181,23 @@ pub(super) struct Committed {
 }
 
 fn committed(p: &Program, f: &Found) -> Committed {
-    let ops = |t: &str| -> Vec<String> { t.split_once(' ').map_or_else(Vec::new, |(_, o)| o.split(", ").map(|x| x.split(' ').next().unwrap_or("").to_string()).collect()) };
+    let ops = |t: &str| -> Vec<String> {
+        t.split_once(' ').map_or_else(Vec::new, |(_, o)| {
+            o.split(", ")
+                .map(|x| x.split(' ').next().unwrap_or("").to_string())
+                .collect()
+        })
+    };
     let name_of = |t: &str| t.split(' ').next().unwrap_or("").to_string();
     let vreg = |x: &str| x.strip_prefix('v').and_then(|n| n.parse::<u8>().ok());
     let mut all: Vec<(usize, usize, String)> = Vec::new();
     for b in (0..p.blocks.len()).filter(|&b| f.walk[b]) {
         for inst in &p.blocks[b].insts {
-            all.push((inst.machine.offset, p.blocks[b].offset, inst.machine.text(p.wave64)));
+            all.push((
+                inst.machine.offset,
+                p.blocks[b].offset,
+                inst.machine.text(p.wave64),
+            ));
         }
     }
     all.sort();
@@ -817,16 +1207,31 @@ fn committed(p: &Program, f: &Found) -> Committed {
     // The t block: the block of the compare with t max; r and t from it.
     let Some(tb) = all.iter().find_map(|(_, b, t)| {
         let (n, a) = (name_of(t), ops(t));
-        (n.starts_with("v_cmp") && n.ends_with("_f32") && a.len() == 3 && (a[1] == tmax || a[2] == tmax)).then_some(*b)
+        (n.starts_with("v_cmp")
+            && n.ends_with("_f32")
+            && a.len() == 3
+            && (a[1] == tmax || a[2] == tmax))
+            .then_some(*b)
     }) else {
         out.seen = "no compare with t max".into();
         return out;
     };
     let in_block = |b: usize| all.iter().filter(move |x| x.1 == b);
-    let rcp = in_block(tb).find_map(|(_, _, t)| (name_of(t) == "v_rcp_f32").then(|| ops(t)[0].clone()));
+    let rcp =
+        in_block(tb).find_map(|(_, _, t)| (name_of(t) == "v_rcp_f32").then(|| ops(t)[0].clone()));
     let t_reg = in_block(tb).find_map(|(_, _, t)| {
         let (n, a) = (name_of(t), ops(t));
-        (n.starts_with("v_cmp") && n.ends_with("_f32") && a.len() == 3 && (a[1] == tmax || a[2] == tmax)).then(|| if a[1] == tmax { a[2].clone() } else { a[1].clone() })
+        (n.starts_with("v_cmp")
+            && n.ends_with("_f32")
+            && a.len() == 3
+            && (a[1] == tmax || a[2] == tmax))
+            .then(|| {
+                if a[1] == tmax {
+                    a[2].clone()
+                } else {
+                    a[1].clone()
+                }
+            })
     });
     let (Some(rcp), Some(t_reg)) = (rcp, t_reg) else {
         out.seen = "no reciprocal or no t in the t block".into();
@@ -840,14 +1245,21 @@ fn committed(p: &Program, f: &Found) -> Committed {
         if n == "v_and_or_b32" && a.len() == 4 && a[2] == "1" {
             bit_regs.push(a[0].clone());
         }
-        if n == "v_cmpx_ne_u32" && a.len() == 3 && a[1] == "1" && bit_regs.contains(&a[2])
+        if n == "v_cmpx_ne_u32"
+            && a.len() == 3
+            && a[1] == "1"
+            && bit_regs.contains(&a[2])
             && let Some((bo, _, bt)) = all.get(k + 1)
             && bt.starts_with("s_cbranch_execz")
         {
             let _ = o;
             // The body starts at the block the branch falls into (its first instruction may be a
             // no-op the program's blocks leave out: the block's own offset).
-            let fall = (0..p.blocks.len()).filter(|&n| f.walk[n] && p.blocks[n].offset > *bo).map(|n| p.blocks[n].offset).min().unwrap_or(*bo + 4);
+            let fall = (0..p.blocks.len())
+                .filter(|&n| f.walk[n] && p.blocks[n].offset > *bo)
+                .map(|n| p.blocks[n].offset)
+                .min()
+                .unwrap_or(*bo + 4);
             setup = Some((*b, fall));
             break;
         }
@@ -858,11 +1270,20 @@ fn committed(p: &Program, f: &Found) -> Committed {
         for (_, _, t) in all.iter().filter(|x| x.0 > from) {
             let (n, a) = (name_of(t), ops(t));
             // (after a body the candidate's instance may be a scalar: the 32-bit form)
-            let reg = |x: &String| x.starts_with('v') || (x.starts_with('s') && x[1..].chars().all(|c| c.is_ascii_digit()));
-            let select = n == "v_cndmask_b32" && a.len() == 4 && a[1].starts_with('v') && reg(&a[2]) && (!own || a[0] == a[2] || a[0] == a[1]);
+            let reg = |x: &String| {
+                x.starts_with('v')
+                    || (x.starts_with('s') && x[1..].chars().all(|c| c.is_ascii_digit()))
+            };
+            let select = n == "v_cndmask_b32"
+                && a.len() == 4
+                && a[1].starts_with('v')
+                && reg(&a[2])
+                && (!own || a[0] == a[2] || a[0] == a[1]);
             if !select {
                 // (a select between constants among them is no pair, and does not end them)
-                if n == "v_cndmask_b32" || (pairs.is_empty() && (n.starts_with("v_cmp") || n.starts_with("s_"))) {
+                if n == "v_cndmask_b32"
+                    || (pairs.is_empty() && (n.starts_with("v_cmp") || n.starts_with("s_")))
+                {
                     continue;
                 }
                 break;
@@ -870,7 +1291,11 @@ fn committed(p: &Program, f: &Found) -> Committed {
             // own: the committed register is the destination and takes the other source; else the
             // candidate's register is the destination and the committed one the other source.
             if own {
-                let other = if a[0] == a[2] { a[1].clone() } else { a[2].clone() };
+                let other = if a[0] == a[2] {
+                    a[1].clone()
+                } else {
+                    a[2].clone()
+                };
                 if let Some(c) = vreg(&a[0]) {
                     pairs.push((c, other));
                 }
@@ -893,10 +1318,25 @@ fn committed(p: &Program, f: &Found) -> Committed {
             name_of(t) == "v_cmpx_ne_u32" && a.len() == 3 && a[1] == "1" && bit_regs.contains(&a[2])
         });
         if let Some((k0, (_, sb, _))) = test {
-            let block: Vec<&(usize, usize, String)> = all.iter().skip(k0).filter(|x| x.1 == *sb).collect();
-            let kind_at = block.iter().position(|(_, _, t)| name_of(t) == "v_cndmask_b32" && ops(t).get(1).is_some_and(|x| x == "lit(0x000000ff)"));
-            let decide = block.iter().position(|(_, _, t)| name_of(t) == "v_cmp_eq_u32" && ops(t).get(1).is_some_and(|x| x == "lit(0x000000fe)"));
-            let copies: Vec<(String, String)> = all.iter().filter(|x| x.1 == *sb).filter_map(|(_, _, t)| { let a = ops(t); (name_of(t) == "v_mov_b32" && a.len() == 2 && a[1].starts_with('v')).then(|| (a[0].clone(), a[1].clone())) }).collect();
+            let block: Vec<&(usize, usize, String)> =
+                all.iter().skip(k0).filter(|x| x.1 == *sb).collect();
+            let kind_at = block.iter().position(|(_, _, t)| {
+                name_of(t) == "v_cndmask_b32"
+                    && ops(t).get(1).is_some_and(|x| x == "lit(0x000000ff)")
+            });
+            let decide = block.iter().position(|(_, _, t)| {
+                name_of(t) == "v_cmp_eq_u32"
+                    && ops(t).get(1).is_some_and(|x| x == "lit(0x000000fe)")
+            });
+            let copies: Vec<(String, String)> = all
+                .iter()
+                .filter(|x| x.1 == *sb)
+                .filter_map(|(_, _, t)| {
+                    let a = ops(t);
+                    (name_of(t) == "v_mov_b32" && a.len() == 2 && a[1].starts_with('v'))
+                        .then(|| (a[0].clone(), a[1].clone()))
+                })
+                .collect();
             if let (Some(ka), Some(da)) = (kind_at, decide)
                 && ka < da
                 && let Some(kind) = vreg(&ops(&block[ka].2)[0])
@@ -904,10 +1344,16 @@ fn committed(p: &Program, f: &Found) -> Committed {
                 && let Some(c_at) = block.get(ka + 1)
             {
                 let pointer = |x: &String| copies.iter().any(|(_, s)| s == x);
-                let j_at = block.iter().enumerate().skip(da + 1).find(|(_, (_, _, t))| {
-                    let a = ops(t);
-                    name_of(t) == "v_cndmask_b32" && a.len() == 4 && (a[1] == t_reg || pointer(&a[1]))
-                });
+                let j_at = block
+                    .iter()
+                    .enumerate()
+                    .skip(da + 1)
+                    .find(|(_, (_, _, t))| {
+                        let a = ops(t);
+                        name_of(t) == "v_cndmask_b32"
+                            && a.len() == 4
+                            && (a[1] == t_reg || pointer(&a[1]))
+                    });
                 if let Some((jk, (j, _, _))) = j_at {
                     let mut first_pointer = true;
                     for (_, _, t) in block.iter().skip(jk) {
@@ -919,7 +1365,11 @@ fn committed(p: &Program, f: &Found) -> Committed {
                         if a[1] == t_reg {
                             out.outputs.push((cm, Meaning::CommittedTOrEntry));
                         } else if pointer(&a[1]) {
-                            let m = if first_pointer { Meaning::Hit } else { Meaning::Instance };
+                            let m = if first_pointer {
+                                Meaning::Hit
+                            } else {
+                                Meaning::Instance
+                            };
                             first_pointer = false;
                             out.outputs.push((cm, m));
                             if let Some(r) = vreg(&a[1]) {
@@ -940,19 +1390,28 @@ fn committed(p: &Program, f: &Found) -> Committed {
                     // sign `v_cmp_lt_f32 vcc, 0, r` reads: `Meaning::Facing`) and that scalar.
                     let winding = block[1..=ka].iter().find_map(|(_, _, t)| {
                         let a = ops(t);
-                        (name_of(t) == "v_bfe_u32" && a.len() == 4 && a[2] == "1" && a[3] == "1").then(|| a[1].strip_prefix('s').and_then(|n| n.parse::<u8>().ok())).flatten()
+                        (name_of(t) == "v_bfe_u32" && a.len() == 4 && a[2] == "1" && a[3] == "1")
+                            .then(|| a[1].strip_prefix('s').and_then(|n| n.parse::<u8>().ok()))
+                            .flatten()
                     });
                     let face = block[1..=ka].iter().find_map(|(_, _, t)| {
                         let a = ops(t);
-                        (name_of(t) == "v_cmp_lt_f32" && a.len() == 3 && a[1] == "0").then(|| vreg(&a[2])).flatten()
+                        (name_of(t) == "v_cmp_lt_f32" && a.len() == 3 && a[1] == "0")
+                            .then(|| vreg(&a[2]))
+                            .flatten()
                     });
                     // (so in every walk of the 32-bit form; where the flags are in a VGPR there, the
                     // lanes name it and it is a candidate read as 0)
-                    if let (true, Some(face), Some(first)) = (f.bottom.is_some(), face, block.get(1)) {
+                    if let (true, Some(face), Some(first)) =
+                        (f.bottom.is_some(), face, block.get(1))
+                    {
                         out.body = Some((first.0, *j, kind));
                         out.candidates.retain(|c| c.1 != Meaning::HitKind);
                         out.candidates.push((face, Meaning::Facing));
-                        out.scalars = winding.map(|sreg| (sreg, Meaning::Zero)).into_iter().collect();
+                        out.scalars = winding
+                            .map(|sreg| (sreg, Meaning::Zero))
+                            .into_iter()
+                            .collect();
                     }
                     out.seen = format!("short body; t {t_reg} kind v{kind} copies {copies:?}");
                     return out;
@@ -980,14 +1439,20 @@ fn committed(p: &Program, f: &Found) -> Committed {
                 })
         });
         if let Some((_, (_, jb, _))) = j_at
-            && let Some(jblock) = (0..p.blocks.len()).find(|&n| f.walk[n] && p.blocks[n].offset == *jb)
+            && let Some(jblock) =
+                (0..p.blocks.len()).find(|&n| f.walk[n] && p.blocks[n].offset == *jb)
             && let [after] = p.blocks[jblock].exit.successors()[..]
         {
             let set_up = (0..p.blocks.len())
                 .filter(|&n| f.walk[n] && p.blocks[n].offset < *jb)
                 .filter(|&n| {
                     let next = p.blocks[n].exit.successors();
-                    next.len() == 2 && next.contains(&after) && p.blocks[n].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz")
+                    next.len() == 2
+                        && next.contains(&after)
+                        && p.blocks[n]
+                            .insts
+                            .last()
+                            .is_some_and(|i| i.name() == "s_cbranch_execz")
                 })
                 .max_by_key(|&n| p.blocks[n].offset);
             if let Some(n) = set_up
@@ -1000,10 +1465,20 @@ fn committed(p: &Program, f: &Found) -> Committed {
     match setup {
         None => {
             // No body: the commit is in the t block, after the compare with t max.
-            let from = in_block(tb).filter(|(_, _, t)| t.contains(&tmax) && t.starts_with("v_cmp")).map(|x| x.0).max().unwrap_or(0);
+            let from = in_block(tb)
+                .filter(|(_, _, t)| t.contains(&tmax) && t.starts_with("v_cmp"))
+                .map(|x| x.0)
+                .max()
+                .unwrap_or(0);
             for (c, src) in pairs_after(from, true) {
                 // (the instance from a scalar: the 32-bit form)
-                let m = if src == t_reg { Meaning::CommittedTOrEntry } else if src.starts_with('s') { Meaning::Instance } else { Meaning::Hit };
+                let m = if src == t_reg {
+                    Meaning::CommittedTOrEntry
+                } else if src.starts_with('s') {
+                    Meaning::Instance
+                } else {
+                    Meaning::Hit
+                };
                 out.outputs.push((c, m));
             }
             // Or the lanes that take the triangle are left alone in EXEC (`s_and_saveexec` after
@@ -1013,7 +1488,10 @@ fn committed(p: &Program, f: &Found) -> Committed {
             // triangle's pointer and then the instance's (copies), and t (a copy of the
             // candidate's t). A later write of a register is what it holds.
             if out.outputs.is_empty() {
-                let narrowed = in_block(tb).filter(|(o, _, t)| *o > from && name_of(t).starts_with("s_and_saveexec")).map(|x| x.0).min();
+                let narrowed = in_block(tb)
+                    .filter(|(o, _, t)| *o > from && name_of(t).starts_with("s_and_saveexec"))
+                    .map(|x| x.0)
+                    .min();
                 if let Some(start) = narrowed {
                     let mut means: Vec<(u8, Meaning)> = Vec::new();
                     let set = |r: u8, m: Meaning, means: &mut Vec<(u8, Meaning)>| {
@@ -1024,27 +1502,55 @@ fn committed(p: &Program, f: &Found) -> Committed {
                     let mut pointers = 0;
                     for (_, _, t) in in_block(tb).filter(|x| x.0 > start) {
                         let (n, a) = (name_of(t), ops(t));
-                        let Some(d) = a.first().and_then(|x| vreg(x)) else { continue };
+                        let Some(d) = a.first().and_then(|x| vreg(x)) else {
+                            continue;
+                        };
                         match n.as_str() {
-                            "v_mov_b32" if a.len() == 2 && a[1] == "lit(0x000000fe)" => set(d, Meaning::HitKind, &mut means),
-                            "v_mov_b32" if a.len() == 2 && a[1] == t_reg => set(d, Meaning::CommittedTOrEntry, &mut means),
+                            "v_mov_b32" if a.len() == 2 && a[1] == "lit(0x000000fe)" => {
+                                set(d, Meaning::HitKind, &mut means)
+                            }
+                            "v_mov_b32" if a.len() == 2 && a[1] == t_reg => {
+                                set(d, Meaning::CommittedTOrEntry, &mut means)
+                            }
                             // (the instance from a scalar: the top level walked by the wave together)
-                            "v_mov_b32" if a.len() == 2 && a[1].starts_with('s') && a[1][1..].chars().all(|c| c.is_ascii_digit()) => set(d, Meaning::Instance, &mut means),
+                            "v_mov_b32"
+                                if a.len() == 2
+                                    && a[1].starts_with('s')
+                                    && a[1][1..].chars().all(|c| c.is_ascii_digit()) =>
+                            {
+                                set(d, Meaning::Instance, &mut means)
+                            }
                             "v_mov_b32" if a.len() == 2 && a[1].starts_with('v') => {
-                                set(d, if pointers == 0 { Meaning::Hit } else { Meaning::Instance }, &mut means);
+                                set(
+                                    d,
+                                    if pointers == 0 {
+                                        Meaning::Hit
+                                    } else {
+                                        Meaning::Instance
+                                    },
+                                    &mut means,
+                                );
                                 pointers += 1;
                             }
-                            "v_xor_b32" if a.len() == 3 && a[1..].iter().filter_map(|x| vreg(x)).any(|r| means.iter().any(|m| m.0 == r && m.1 == Meaning::HitKind)) => {
+                            "v_xor_b32"
+                                if a.len() == 3
+                                    && a[1..].iter().filter_map(|x| vreg(x)).any(|r| {
+                                        means.iter().any(|m| m.0 == r && m.1 == Meaning::HitKind)
+                                    }) =>
+                            {
                                 set(d, Meaning::HitKind, &mut means);
                             }
-                            "v_mul_legacy_f32" | "v_mul_f32" if a.len() == 3 && (a[1] == rcp || a[2] == rcp) => {
+                            "v_mul_legacy_f32" | "v_mul_f32"
+                                if a.len() == 3 && (a[1] == rcp || a[2] == rcp) =>
+                            {
                                 if let Some(num) = vreg(if a[1] == rcp { &a[2] } else { &a[1] }) {
                                     bary.push((d, num));
                                 }
                             }
                             // (the kind's own select keeps it the kind; any other write ends what the
                             // register held)
-                            "v_cndmask_b32" if means.iter().any(|m| m.0 == d && m.1 == Meaning::HitKind) => {}
+                            "v_cndmask_b32"
+                                if means.iter().any(|m| m.0 == d && m.1 == Meaning::HitKind) => {}
                             _ => means.retain(|x| x.0 != d),
                         }
                     }
@@ -1055,7 +1561,11 @@ fn committed(p: &Program, f: &Found) -> Committed {
                     }
                     // (the kind's working register is no output unless it is still the kind: a
                     // register XORed from it is)
-                    let kinds: Vec<u8> = means.iter().filter(|m| m.1 == Meaning::HitKind).map(|m| m.0).collect();
+                    let kinds: Vec<u8> = means
+                        .iter()
+                        .filter(|m| m.1 == Meaning::HitKind)
+                        .map(|m| m.0)
+                        .collect();
                     if kinds.len() > 1 {
                         let keep = *kinds.last().expect("two");
                         means.retain(|m| m.1 != Meaning::HitKind || m.0 == keep);
@@ -1079,7 +1589,10 @@ fn committed(p: &Program, f: &Found) -> Committed {
                 let (n, a) = (name_of(t), ops(t));
                 // (a register written again holds what it was written last: the block uses its
                 // working registers more than once)
-                if matches!(n.as_str(), "v_mul_legacy_f32" | "v_mul_f32") && a.len() == 3 && (a[1] == rcp || a[2] == rcp) {
+                if matches!(n.as_str(), "v_mul_legacy_f32" | "v_mul_f32")
+                    && a.len() == 3
+                    && (a[1] == rcp || a[2] == rcp)
+                {
                     if kind.as_ref() == Some(&a[0]) {
                         kind = None;
                     }
@@ -1097,7 +1610,10 @@ fn committed(p: &Program, f: &Found) -> Committed {
                 // through the XOR with the instance's winding bit, each into a register of its own
                 // or the same)
                 if let Some(k) = kind.clone() {
-                    let select = n == "v_cndmask_b32" && a.len() == 4 && a[1] == "lit(0x000000ff)" && a[2] == k;
+                    let select = n == "v_cndmask_b32"
+                        && a.len() == 4
+                        && a[1] == "lit(0x000000ff)"
+                        && a[2] == k;
                     let wound = n == "v_xor_b32" && a.len() == 3 && (a[1] == k || a[2] == k);
                     if select || wound {
                         kind = Some(a[0].clone());
@@ -1141,13 +1657,21 @@ fn committed(p: &Program, f: &Found) -> Committed {
             let selects = pairs_after(j, false);
             // A candidate's value may reach its select through a copy made in the set-up block:
             // each select's source as the register the walk made it in.
-            let origin = |r: &str| -> String { copies.iter().find(|(d, _)| d == r).map_or_else(|| r.to_string(), |(_, s)| s.clone()) };
+            let origin = |r: &str| -> String {
+                copies
+                    .iter()
+                    .find(|(d, _)| d == r)
+                    .map_or_else(|| r.to_string(), |(_, s)| s.clone())
+            };
             let known = |r: &String| *r == t_reg || bary.contains(r) || kind.as_ref() == Some(r);
             // The pointers, in the order the set-up block copies them: the triangle's, then the
             // instance's.
             let mut pointers: Vec<String> = Vec::new();
             for (_, src) in &copies {
-                if !known(src) && selects.iter().any(|(_, s)| origin(s) == *src || s == src) && !pointers.contains(src) {
+                if !known(src)
+                    && selects.iter().any(|(_, s)| origin(s) == *src || s == src)
+                    && !pointers.contains(src)
+                {
                     pointers.push(src.clone());
                 }
             }
@@ -1203,7 +1727,11 @@ fn committed(p: &Program, f: &Found) -> Committed {
             // an index of its 64-byte record (the instance's, where the body reads its fields).
             for (o, _, t) in &all {
                 let a = ops(t);
-                if *o >= c && *o < j && name_of(t) == "v_lshrrev_b32" && a.len() == 3 && a[1] == "3"
+                if *o >= c
+                    && *o < j
+                    && name_of(t) == "v_lshrrev_b32"
+                    && a.len() == 3
+                    && a[1] == "3"
                     && let Some(r) = vreg(&a[2])
                 {
                     out.shifted.push(r);
@@ -1220,7 +1748,11 @@ fn committed(p: &Program, f: &Found) -> Committed {
             let in_body = |o: usize| o >= c && o <= j;
             let mut offsets: Vec<u8> = Vec::new();
             for b in (0..p.blocks.len()).filter(|&b| f.walk[b]) {
-                for inst in p.blocks[b].insts.iter().filter(|i| in_body(i.machine.offset)) {
+                for inst in p.blocks[b]
+                    .insts
+                    .iter()
+                    .filter(|i| in_body(i.machine.offset))
+                {
                     for &(r, _) in &inst.reads {
                         if let Reg::S(n) = r
                             && n < crate::ir::VCC
@@ -1231,21 +1763,44 @@ fn committed(p: &Program, f: &Found) -> Committed {
                     }
                 }
             }
-            let walk_insts = || (0..p.blocks.len()).filter(|&b| f.walk[b]).flat_map(|b| p.blocks[b].insts.iter());
+            let walk_insts = || {
+                (0..p.blocks.len())
+                    .filter(|&b| f.walk[b])
+                    .flat_map(|b| p.blocks[b].insts.iter())
+            };
             offsets.retain(|&n| {
                 let r = Reg::S(n);
-                let made_outside = walk_insts().any(|i| !in_body(i.machine.offset) && i.write(r).is_some());
-                let written_inside = walk_insts().any(|i| in_body(i.machine.offset) && i.write(r).is_some());
+                let made_outside =
+                    walk_insts().any(|i| !in_body(i.machine.offset) && i.write(r).is_some());
+                let written_inside =
+                    walk_insts().any(|i| in_body(i.machine.offset) && i.write(r).is_some());
                 let arithmetic = walk_insts()
                     .filter(|i| in_body(i.machine.offset) && i.read(r).is_some())
-                    .all(|i| matches!(i.name(), "s_add_u32" | "s_addc_u32" | "s_add_i32" | "s_or_b32" | "s_and_b32" | "s_mov_b32"));
-                made_outside && !written_inside && arithmetic && !out.scalars.iter().any(|c| c.0 == n)
+                    .all(|i| {
+                        matches!(
+                            i.name(),
+                            "s_add_u32"
+                                | "s_addc_u32"
+                                | "s_add_i32"
+                                | "s_or_b32"
+                                | "s_and_b32"
+                                | "s_mov_b32"
+                        )
+                    });
+                made_outside
+                    && !written_inside
+                    && arithmetic
+                    && !out.scalars.iter().any(|c| c.0 == n)
             });
             offsets.sort_unstable();
-            out.scalars.extend(offsets.into_iter().map(|n| (n, Meaning::Offset)));
+            out.scalars
+                .extend(offsets.into_iter().map(|n| (n, Meaning::Offset)));
             out.scalars.sort_by_key(|c| (c.1 == Meaning::Instance, c.0));
             out.body = vreg(&decision).map(|d| (c, j, d));
-            out.seen = format!("t {t_reg} r {rcp} bary {bary:?} kind {kind:?} copies {copies:?} scalars {:?}", out.scalars);
+            out.seen = format!(
+                "t {t_reg} r {rcp} bary {bary:?} kind {kind:?} copies {copies:?} scalars {:?}",
+                out.scalars
+            );
         }
     }
     out
@@ -1275,36 +1830,69 @@ fn field_of(offset: Option<u32>, based: bool) -> Option<super::Field> {
 /// `v_or_b32 va, K, x` (or an add of K): K and x's value.
 fn address_offset(p: &Program, b: usize, i: usize) -> (Option<u32>, Option<super::Value>) {
     let text = p.blocks[b].insts[i].machine.text(p.wave64);
-    let Some(addr) = text.split_once(", v[").and_then(|x| x.1.split(':').next()) else { return (None, None) };
+    let Some(addr) = text.split_once(", v[").and_then(|x| x.1.split(':').next()) else {
+        return (None, None);
+    };
     let reg = format!("v{addr}");
     for inst in p.blocks[b].insts[..i].iter().rev() {
         let t = inst.machine.text(p.wave64);
-        let Some((name, rest)) = t.split_once(' ') else { continue };
-        let a: Vec<&str> = rest.split(", ").map(|x| x.split(' ').next().unwrap_or("")).collect();
+        let Some((name, rest)) = t.split_once(' ') else {
+            continue;
+        };
+        let a: Vec<&str> = rest
+            .split(", ")
+            .map(|x| x.split(' ').next().unwrap_or(""))
+            .collect();
         if a.first().copied() != Some(reg.as_str()) {
             continue;
         }
-        let number = |x: &&str| x.parse::<u32>().ok().or_else(|| x.strip_prefix("lit(0x").and_then(|h| h.strip_suffix(')')).and_then(|h| u32::from_str_radix(h, 16).ok()));
-        let source = a.iter().skip(1).filter_map(|x| x.strip_prefix('v').and_then(|n| n.parse::<u8>().ok())).find_map(|n| inst.read(Reg::V(n)));
+        let number = |x: &&str| {
+            x.parse::<u32>().ok().or_else(|| {
+                x.strip_prefix("lit(0x")
+                    .and_then(|h| h.strip_suffix(')'))
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+            })
+        };
+        let source = a
+            .iter()
+            .skip(1)
+            .filter_map(|x| x.strip_prefix('v').and_then(|n| n.parse::<u8>().ok()))
+            .find_map(|n| inst.read(Reg::V(n)));
         return match name {
             "v_or_b32" | "v_add_nc_u32" => (a.iter().skip(1).find_map(number), source),
             "v_add_co_u32" => (a.iter().skip(2).find_map(number), None),
             // The address made in scalars (the 32-bit form's candidate instance: `s_or_b32 s, base,
             // K`, then `v_mov_b32 va, s`): K and the base's value.
             "v_mov_b32" if a.get(1).is_some_and(|x| x.starts_with('s')) => {
-                let Some(sreg) = a[1].strip_prefix('s').and_then(|n| n.parse::<u8>().ok()) else { return (None, None) };
+                let Some(sreg) = a[1].strip_prefix('s').and_then(|n| n.parse::<u8>().ok()) else {
+                    return (None, None);
+                };
                 let at = inst.machine.offset;
-                for made in p.blocks[b].insts.iter().rev().filter(|m| m.machine.offset < at) {
+                for made in p.blocks[b]
+                    .insts
+                    .iter()
+                    .rev()
+                    .filter(|m| m.machine.offset < at)
+                {
                     if made.write(Reg::S(sreg)).is_none() {
                         continue;
                     }
                     let mt = made.machine.text(p.wave64);
-                    let Some((mname, mrest)) = mt.split_once(' ') else { break };
-                    let ma: Vec<&str> = mrest.split(", ").map(|x| x.split(' ').next().unwrap_or("")).collect();
+                    let Some((mname, mrest)) = mt.split_once(' ') else {
+                        break;
+                    };
+                    let ma: Vec<&str> = mrest
+                        .split(", ")
+                        .map(|x| x.split(' ').next().unwrap_or(""))
+                        .collect();
                     if !matches!(mname, "s_or_b32" | "s_add_u32" | "s_add_i32") {
                         break;
                     }
-                    let base = ma.iter().skip(1).filter_map(|x| x.strip_prefix('s').and_then(|n| n.parse::<u8>().ok())).find_map(|n| made.read(Reg::S(n)));
+                    let base = ma
+                        .iter()
+                        .skip(1)
+                        .filter_map(|x| x.strip_prefix('s').and_then(|n| n.parse::<u8>().ok()))
+                        .find_map(|n| made.read(Reg::S(n)));
                     return (ma.iter().skip(1).find_map(number), base);
                 }
                 (None, None)
@@ -1324,7 +1912,9 @@ fn field_at(p: &Program, b: usize, i: usize, tri: &HashSet<super::Value>) -> Opt
     let based = source.map_or_else(|| super::reads_any(p, inst, tri), |v| tri.contains(&v));
     match (inst.name(), offset, based) {
         // Four dwords from the instance's +0, +16 or +32: its object-to-world matrix, by element.
-        ("global_load_dwordx4", None | Some(0 | 16 | 32), false) => Some(super::Field::ObjectToWorld((offset.unwrap_or(0) / 4) as u8)),
+        ("global_load_dwordx4", None | Some(0 | 16 | 32), false) => {
+            Some(super::Field::ObjectToWorld((offset.unwrap_or(0) / 4) as u8))
+        }
         // Three dwords from the triangle's node: a corner (numbered by the caller: 0, 3, 6 in the
         // loads' order).
         ("global_load_dwordx3", _, true) => Some(super::Field::TriangleVertex(u8::MAX)),
@@ -1332,9 +1922,16 @@ fn field_at(p: &Program, b: usize, i: usize, tri: &HashSet<super::Value>) -> Opt
         // corners' order; of the bottom structure's header (the base alone, shifted) the scale.
         ("global_load_dword", Some(60), true) => {
             let made_by_add = source.is_some_and(|v| {
-                p.blocks.iter().flat_map(|bl| bl.insts.iter()).any(|x| x.writes.iter().any(|w| w.1 == v) && x.name().starts_with("v_add"))
+                p.blocks
+                    .iter()
+                    .flat_map(|bl| bl.insts.iter())
+                    .any(|x| x.writes.iter().any(|w| w.1 == v) && x.name().starts_with("v_add"))
             });
-            Some(if made_by_add { super::Field::TriangleOrder } else { super::Field::Scale })
+            Some(if made_by_add {
+                super::Field::TriangleOrder
+            } else {
+                super::Field::Scale
+            })
         }
         ("global_load_dword", ..) => field_of(offset, based),
         _ => None,
@@ -1343,30 +1940,54 @@ fn field_at(p: &Program, b: usize, i: usize, tri: &HashSet<super::Value>) -> Opt
 
 /// A site's field loads: (after X, in the body), each with its field where the address shows it,
 /// and for the loads after X the other sites whose pointers also reach them (a pair).
-type Loads = (Vec<(usize, Option<super::Field>)>, Vec<(usize, Option<super::Field>)>);
+type Loads = (
+    Vec<(usize, Option<super::Field>)>,
+    Vec<(usize, Option<super::Field>)>,
+);
 
 fn field_loads(p: &Program, found: &[Found], sites: &[super::Site]) -> Vec<Loads> {
-    let in_walk: Vec<bool> = (0..p.blocks.len()).map(|b| found.iter().any(|f| f.walk[b])).collect();
+    let in_walk: Vec<bool> = (0..p.blocks.len())
+        .map(|b| found.iter().any(|f| f.walk[b]))
+        .collect();
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut all = Vec::new();
     for (k, site) in sites.iter().enumerate() {
         let w = &found[k].walk;
-        let range = site.body.as_ref().and_then(|b| super::body_range(site, b, p, w).ok());
-        let regs = |list: &[(u8, Meaning)], m: Meaning| -> Vec<super::Reg> { list.iter().filter(|o| o.1 == m).map(|o| super::Reg::V(o.0)).collect() };
+        let range = site
+            .body
+            .as_ref()
+            .and_then(|b| super::body_range(site, b, p, w).ok());
+        let regs = |list: &[(u8, Meaning)], m: Meaning| -> Vec<super::Reg> {
+            list.iter()
+                .filter(|o| o.1 == m)
+                .map(|o| super::Reg::V(o.0))
+                .collect()
+        };
         // After X: what is worked out, outside the walks, from the committed pointers and from the
         // bases loaded through them.
         let mut unknown: Vec<String> = Vec::new();
         let mut tri: HashSet<super::Value> = HashSet::default();
-        let mut any = super::walk_values(p, w, range.as_ref(), &regs(site.outputs, Meaning::Instance));
-        any.extend(super::walk_values(p, w, range.as_ref(), &regs(site.outputs, Meaning::Hit)));
+        let mut any =
+            super::walk_values(p, w, range.as_ref(), &regs(site.outputs, Meaning::Instance));
+        any.extend(super::walk_values(
+            p,
+            w,
+            range.as_ref(),
+            &regs(site.outputs, Meaning::Hit),
+        ));
         let mut after: Vec<(usize, Option<super::Field>)> = Vec::new();
         let mut after_at: Vec<(usize, usize)> = Vec::new();
         loop {
-            while order.iter().filter(|&&b| !in_walk[b]).fold(false, |c, &b| follow(&p.blocks[b], &mut tri) | follow(&p.blocks[b], &mut any) | c) {}
+            while order.iter().filter(|&&b| !in_walk[b]).fold(false, |c, &b| {
+                follow(&p.blocks[b], &mut tri) | follow(&p.blocks[b], &mut any) | c
+            }) {}
             let mut grew = false;
             for &b in order.iter().filter(|&&b| !in_walk[b]) {
                 for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                    if !inst.name().starts_with("global_load_dword") || after.iter().any(|l| l.0 == inst.machine.offset) || !super::reads_any(p, inst, &any) {
+                    if !inst.name().starts_with("global_load_dword")
+                        || after.iter().any(|l| l.0 == inst.machine.offset)
+                        || !super::reads_any(p, inst, &any)
+                    {
                         continue;
                     }
                     let field = field_at(p, b, i, &tri);
@@ -1374,7 +1995,10 @@ fn field_loads(p: &Program, found: &[Found], sites: &[super::Site]) -> Vec<Loads
                     after_at.push((b, i));
                     if field == Some(super::Field::Base) {
                         // What is made from a base is the triangle's data (`tri`: from a base).
-                        grew |= inst.writes.iter().fold(false, |c, w| any.insert(w.1) | tri.insert(w.1) | c);
+                        grew |= inst
+                            .writes
+                            .iter()
+                            .fold(false, |c, w| any.insert(w.1) | tri.insert(w.1) | c);
                     }
                 }
             }
@@ -1384,12 +2008,17 @@ fn field_loads(p: &Program, found: &[Found], sites: &[super::Site]) -> Vec<Loads
         }
         // Each load's field once every base is known (a load met before its base was followed is
         // read again).
-        while order.iter().filter(|&&b| !in_walk[b]).fold(false, |c, &b| follow(&p.blocks[b], &mut tri) | c) {}
+        while order
+            .iter()
+            .filter(|&&b| !in_walk[b])
+            .fold(false, |c, &b| follow(&p.blocks[b], &mut tri) | c)
+        {}
         for (l, &(b, i)) in after.iter_mut().zip(&after_at) {
             // (a +60 taken for the instance's base before its own base was followed: the
             // triangle's corner order, or the structure's scale)
             if l.1 == Some(super::Field::Base)
-                && let Some(f @ (super::Field::TriangleOrder | super::Field::Scale)) = field_at(p, b, i, &tri)
+                && let Some(f @ (super::Field::TriangleOrder | super::Field::Scale)) =
+                    field_at(p, b, i, &tri)
             {
                 l.1 = Some(f);
             }
@@ -1414,24 +2043,48 @@ fn field_loads(p: &Program, found: &[Found], sites: &[super::Site]) -> Vec<Loads
         if let (Some(body), Some(range)) = (&site.body, &range) {
             let mut inside_at: Vec<(usize, usize)> = Vec::new();
             let mut tri: HashSet<super::Value> = HashSet::default();
-            let mut any = super::walk_values(p, w, Some(range), &regs(body.candidates, Meaning::Instance));
-            any.extend(super::walk_values(p, w, Some(range), &regs(body.candidates, Meaning::Hit)));
+            let mut any =
+                super::walk_values(p, w, Some(range), &regs(body.candidates, Meaning::Instance));
+            any.extend(super::walk_values(
+                p,
+                w,
+                Some(range),
+                &regs(body.candidates, Meaning::Hit),
+            ));
             // (the 32-bit form: the candidate's instance and its node offset in scalars)
-            let scalars: Vec<super::Reg> = body.scalars.iter().filter(|c| matches!(c.1, Meaning::Instance | Meaning::Offset)).map(|c| super::Reg::S(c.0)).collect();
+            let scalars: Vec<super::Reg> = body
+                .scalars
+                .iter()
+                .filter(|c| matches!(c.1, Meaning::Instance | Meaning::Offset))
+                .map(|c| super::Reg::S(c.0))
+                .collect();
             any.extend(super::walk_values(p, w, Some(range), &scalars));
             loop {
-                while order.iter().filter(|&&b| range.blocks[b]).fold(false, |c, &b| follow(&p.blocks[b], &mut tri) | follow(&p.blocks[b], &mut any) | c) {}
+                while order
+                    .iter()
+                    .filter(|&&b| range.blocks[b])
+                    .fold(false, |c, &b| {
+                        follow(&p.blocks[b], &mut tri) | follow(&p.blocks[b], &mut any) | c
+                    })
+                {}
                 let mut grew = false;
                 for &b in order.iter().filter(|&&b| range.blocks[b]) {
                     for (i, inst) in p.blocks[b].insts.iter().enumerate() {
-                        if !range.contains(b, i) || inst.name() != "global_load_dword" || inside.iter().any(|l| l.0 == inst.machine.offset) || !super::reads_any(p, inst, &any) {
+                        if !range.contains(b, i)
+                            || inst.name() != "global_load_dword"
+                            || inside.iter().any(|l| l.0 == inst.machine.offset)
+                            || !super::reads_any(p, inst, &any)
+                        {
                             continue;
                         }
                         let field = field_at(p, b, i, &tri);
                         inside.push((inst.machine.offset, field));
                         inside_at.push((b, i));
                         if field == Some(super::Field::Base) {
-                            grew |= inst.writes.iter().fold(false, |c, w| any.insert(w.1) | tri.insert(w.1) | c);
+                            grew |= inst
+                                .writes
+                                .iter()
+                                .fold(false, |c, w| any.insert(w.1) | tri.insert(w.1) | c);
                         }
                     }
                 }
@@ -1439,7 +2092,11 @@ fn field_loads(p: &Program, found: &[Found], sites: &[super::Site]) -> Vec<Loads
                     break;
                 }
             }
-            while order.iter().filter(|&&b| range.blocks[b]).fold(false, |c, &b| follow(&p.blocks[b], &mut tri) | c) {}
+            while order
+                .iter()
+                .filter(|&&b| range.blocks[b])
+                .fold(false, |c, &b| follow(&p.blocks[b], &mut tri) | c)
+            {}
             for (l, &(b, i)) in inside.iter_mut().zip(&inside_at) {
                 if l.1 != Some(super::Field::Base) {
                     l.1 = field_at(p, b, i, &tri);
@@ -1461,14 +2118,27 @@ fn field_loads(p: &Program, found: &[Found], sites: &[super::Site]) -> Vec<Loads
 /// The instruction that last wrote a load's address register in its block, as text.
 fn address_text(p: &Program, b: usize, i: usize) -> String {
     let text = p.blocks[b].insts[i].machine.text(p.wave64);
-    let Some(addr) = text.split_once(", v[").and_then(|x| x.1.split(':').next()) else { return text };
+    let Some(addr) = text.split_once(", v[").and_then(|x| x.1.split(':').next()) else {
+        return text;
+    };
     let reg = format!("v{addr},");
-    p.blocks[b].insts[..i].iter().rev().map(|x| x.machine.text(p.wave64)).find(|t| t.split(' ').nth(1) == Some(reg.as_str())).unwrap_or_else(|| format!("no write of v{addr} in the block before {text}"))
+    p.blocks[b].insts[..i]
+        .iter()
+        .rev()
+        .map(|x| x.machine.text(p.wave64))
+        .find(|t| t.split(' ').nth(1) == Some(reg.as_str()))
+        .unwrap_or_else(|| format!("no write of v{addr} in the block before {text}"))
 }
 
 /// Pairs: two sites whose committed pointers reach the same loads after both (one block reads
 /// either's hit). The loads stay with the first; the second lists none.
-fn pairs(loads: &mut [Loads], found: &[Found], pointers: &[Vec<u8>], bodies: &[bool], apart: &dyn Fn(usize, usize) -> bool) -> Vec<Vec<usize>> {
+fn pairs(
+    loads: &mut [Loads],
+    found: &[Found],
+    pointers: &[Vec<u8>],
+    bodies: &[bool],
+    apart: &dyn Fn(usize, usize) -> bool,
+) -> Vec<Vec<usize>> {
     // A group: sites that leave a committed pointer in the same register and after whose X
     // some of the same loads are reached (walks to one join: two, or the 32-bit shadow traces'
     // three); each names the others. A load stays with one of them (below).
@@ -1476,30 +2146,51 @@ fn pairs(loads: &mut [Loads], found: &[Found], pointers: &[Vec<u8>], bodies: &[b
     let mut of: Vec<usize> = (0..n).collect();
     for a in 0..n {
         for b in a + 1..n {
-            let shared = loads[a].0.iter().any(|x| loads[b].0.iter().any(|y| y.0 == x.0));
+            let shared = loads[a]
+                .0
+                .iter()
+                .any(|x| loads[b].0.iter().any(|y| y.0 == x.0));
             // (the same registers; or one of them, where neither walk is reached from the other's
             // X: two walks of which a lane runs one, each leaving its instance pointer in a
             // register of its own, and the code at the join reads the triangle's)
             let same = !pointers[a].is_empty() && pointers[a] == pointers[b];
-            if shared && (same || (pointers[a].iter().any(|r| pointers[b].contains(r)) && apart(a, b))) {
+            if shared
+                && (same || (pointers[a].iter().any(|r| pointers[b].contains(r)) && apart(a, b)))
+            {
                 let (x, y) = (of[a], of[b]);
                 of.iter_mut().filter(|g| **g == y).for_each(|g| *g = x);
             }
         }
     }
-    let pair: Vec<Vec<usize>> = (0..n).map(|k| (0..n).filter(|&m| m != k && of[m] == of[k]).collect()).collect();
+    let pair: Vec<Vec<usize>> = (0..n)
+        .map(|k| (0..n).filter(|&m| m != k && of[m] == of[k]).collect())
+        .collect();
     // A load two unpaired sites' pointers reach is listed once, with the first of them; a load of
     // some site's body is that body's alone.
     let in_bodies: Vec<usize> = loads.iter().flat_map(|l| l.1.iter().map(|x| x.0)).collect();
     // Of several sites after whose X a load is reached, it is the one whose X is nearest before it.
-    let holders: Vec<Vec<usize>> = loads.iter().map(|l| l.0.iter().map(|x| x.0).collect()).collect();
+    let holders: Vec<Vec<usize>> = loads
+        .iter()
+        .map(|l| l.0.iter().map(|x| x.0).collect())
+        .collect();
     for k in 0..loads.len() {
         loads[k].0.retain(|x| {
             if in_bodies.contains(&x.0) {
                 return false;
             }
-            let near = |j: usize| (found[j].exit <= x.0, if found[j].exit <= x.0 { found[j].exit } else { 0 });
-            let owner = (0..holders.len()).filter(|&j| holders[j].contains(&x.0)).max_by_key(|&j| (near(j), std::cmp::Reverse(j)));
+            let near = |j: usize| {
+                (
+                    found[j].exit <= x.0,
+                    if found[j].exit <= x.0 {
+                        found[j].exit
+                    } else {
+                        0
+                    },
+                )
+            };
+            let owner = (0..holders.len())
+                .filter(|&j| holders[j].contains(&x.0))
+                .max_by_key(|&j| (near(j), std::cmp::Reverse(j)));
             owner == Some(k)
         });
     }
@@ -1509,7 +2200,12 @@ fn pairs(loads: &mut [Loads], found: &[Found], pointers: &[Vec<u8>], bodies: &[b
         let first = pair[k].iter().copied().chain([k]).min().unwrap_or(k);
         let without_body = pair[k].iter().copied().chain([k]).any(|m| !bodies[m]);
         // (likewise where they read the matrix or the corners: the table lists those with the first)
-        let extended = loads[k].0.iter().any(|x| matches!(x.1, Some(super::Field::ObjectToWorld(_) | super::Field::TriangleVertex(_))));
+        let extended = loads[k].0.iter().any(|x| {
+            matches!(
+                x.1,
+                Some(super::Field::ObjectToWorld(_) | super::Field::TriangleVertex(_))
+            )
+        });
         if first != k && (without_body || extended) && !pair[k].is_empty() {
             let moved = std::mem::take(&mut loads[k].0);
             loads[first].0.extend(moved);
@@ -1528,7 +2224,12 @@ fn after(p: &Program, found: &[Found], k: usize) -> (Vec<u8>, Vec<usize>) {
     let mut made: HashSet<super::Value> = HashSet::default();
     for b in (0..p.blocks.len()).filter(|&b| w[b]) {
         made.extend(p.blocks[b].phis.iter().map(|ph| ph.value));
-        made.extend(p.blocks[b].insts.iter().flat_map(|i| i.writes.iter().map(|w| w.1)));
+        made.extend(
+            p.blocks[b]
+                .insts
+                .iter()
+                .flat_map(|i| i.writes.iter().map(|w| w.1)),
+        );
     }
     let mut regs: Vec<u8> = Vec::new();
     for b in (0..p.blocks.len()).filter(|&b| !w[b]) {
@@ -1554,11 +2255,17 @@ fn after(p: &Program, found: &[Found], k: usize) -> (Vec<u8>, Vec<usize>) {
     // What is worked out from the walk's values outside the walks, and the loads through it.
     let order = crate::ir::reverse_postorder(&p.blocks);
     let mut from = made;
-    while order.iter().filter(|&&b| !inside(b)).fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c) {}
+    while order
+        .iter()
+        .filter(|&&b| !inside(b))
+        .fold(false, |c, &b| follow(&p.blocks[b], &mut from) | c)
+    {}
     let mut loads: Vec<usize> = Vec::new();
     for &b in order.iter().filter(|&&b| !inside(b)) {
         for inst in &p.blocks[b].insts {
-            if inst.name() == "global_load_dword" && inst.reads.iter().any(|(_, v)| from.contains(v)) {
+            if inst.name() == "global_load_dword"
+                && inst.reads.iter().any(|(_, v)| from.contains(v))
+            {
                 loads.push(inst.machine.offset);
             }
         }
@@ -1584,13 +2291,33 @@ pub(super) fn report(hash: u64, native: &crate::NativeProgram, p: &Program) -> V
     // The entry, where the checker accepts it, to a file of the folder `LARP_SITES_WRITE` names
     // ([`super::local`]): with what it asserts said in the file.
     // (a program the table lists has its entry there: written only where `LARP_SITES_WRITE_LISTED=1`)
-    let wanted = !super::LISTED.iter().any(|e| e.hash == hash) || std::env::var("LARP_SITES_WRITE_LISTED").is_ok_and(|v| v.trim() == "1");
-    if wanted && lines.iter().any(|l| l.starts_with("check: the entry as found: ACCEPTED")) {
-        let text: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("entry: ")).collect();
-        let notes: Vec<String> = lines.iter().filter(|l| l.starts_with("asserted, not shown") || l.starts_with("unrolled: ")).cloned().collect();
+    let wanted = !super::LISTED.iter().any(|e| e.hash == hash)
+        || std::env::var("LARP_SITES_WRITE_LISTED").is_ok_and(|v| v.trim() == "1");
+    if wanted
+        && lines
+            .iter()
+            .any(|l| l.starts_with("check: the entry as found: ACCEPTED"))
+    {
+        let text: Vec<&str> = lines
+            .iter()
+            .filter_map(|l| l.strip_prefix("entry: "))
+            .collect();
+        let notes: Vec<String> = lines
+            .iter()
+            .filter(|l| l.starts_with("asserted, not shown") || l.starts_with("unrolled: "))
+            .cloned()
+            .collect();
         super::local::write(hash, &text.join("\n"), &notes);
     } else if wanted && lines.iter().any(|l| l.starts_with("check: ")) {
-        let why: Vec<String> = lines.iter().filter(|l| l.starts_with("check: ") || l.contains("node tests without a walk") || l.contains("not read")).cloned().collect();
+        let why: Vec<String> = lines
+            .iter()
+            .filter(|l| {
+                l.starts_with("check: ")
+                    || l.contains("node tests without a walk")
+                    || l.contains("not read")
+            })
+            .cloned()
+            .collect();
         super::local::refused(hash, &why);
     }
     lines
@@ -1599,7 +2326,11 @@ pub(super) fn report(hash: u64, native: &crate::NativeProgram, p: &Program) -> V
 fn report_all(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<String> {
     UNROLLED.with(|u| u.set(&[]));
     let first = report_once(hash, native, p);
-    if first.iter().any(|l| l.starts_with("check: the entry as found: ACCEPTED")) || !first.iter().any(|l| l.starts_with("check: ")) {
+    if first
+        .iter()
+        .any(|l| l.starts_with("check: the entry as found: ACCEPTED"))
+        || !first.iter().any(|l| l.starts_with("check: "))
+    {
         return first;
     }
     let (found, _) = find(p);
@@ -1614,7 +2345,11 @@ fn report_all(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Stri
     if heads.is_empty() {
         return first;
     }
-    let accepted = |lines: &[String]| lines.iter().any(|l| l.starts_with("check: the entry as found: ACCEPTED"));
+    let accepted = |lines: &[String]| {
+        lines
+            .iter()
+            .any(|l| l.starts_with("check: the entry as found: ACCEPTED"))
+    };
     let with = |heads: &[usize]| {
         UNROLLED.with(|u| u.set(Box::leak(heads.to_vec().into_boxed_slice())));
         let lines = report_once(hash, native, p);
@@ -1659,7 +2394,10 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
     // output is written where the query ends, a candidate where the body is entered, which ends
     // reads the first answer still saw).
     let mut commits: Vec<Committed> = found.iter().map(|f| committed(p, f)).collect();
-    let classes: Vec<(Vec<(u8, super::Meaning)>, Vec<(u8, super::Meaning)>)> = commits.iter().map(|c| (c.outputs.clone(), c.candidates.clone())).collect();
+    let classes: Vec<(Vec<(u8, super::Meaning)>, Vec<(u8, super::Meaning)>)> = commits
+        .iter()
+        .map(|c| (c.outputs.clone(), c.candidates.clone()))
+        .collect();
     // Asked with nothing listed but the candidate triangle pointer (which a commit needs): each
     // answer names what is read and not yet listed.
     for c in &mut commits {
@@ -1703,7 +2441,19 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                     tmin: super::Tmin::Const(0.0),
                     outputs: Box::leak(cm.outputs.clone().into_boxed_slice()),
                     loads: &[],
-                    body: cm.body.map(|(c, j, decision)| super::Body { c, j, decision, commit: if cm.ne { super::Commit::Ne(0xfe) } else { super::Commit::Eq(u32::MAX) }, candidates: Box::leak(cm.candidates.clone().into_boxed_slice()), loads: &[], scalars: Box::leak(cm.scalars.clone().into_boxed_slice()) }),
+                    body: cm.body.map(|(c, j, decision)| super::Body {
+                        c,
+                        j,
+                        decision,
+                        commit: if cm.ne {
+                            super::Commit::Ne(0xfe)
+                        } else {
+                            super::Commit::Eq(u32::MAX)
+                        },
+                        candidates: Box::leak(cm.candidates.clone().into_boxed_slice()),
+                        loads: &[],
+                        scalars: Box::leak(cm.scalars.clone().into_boxed_slice()),
+                    }),
                     group: &[],
                 }
             })
@@ -1714,10 +2464,23 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
         let read = field_loads(p, &found, &provisional);
         for (site, loads) in provisional.iter_mut().zip(&read) {
             if let Some(body) = &mut site.body {
-                body.loads = Box::leak(loads.1.iter().filter_map(|l| l.1.map(|f| (l.0, f))).collect::<Vec<_>>().into_boxed_slice());
+                body.loads = Box::leak(
+                    loads
+                        .1
+                        .iter()
+                        .filter_map(|l| l.1.map(|f| (l.0, f)))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                );
             }
         }
-        let entry: &'static super::Entry = Box::leak(Box::new(super::Entry { hash, unread: Box::leak(unread.clone().into_boxed_slice()), own_lanes: &[], unrolled: UNROLLED.with(std::cell::Cell::get), sites: Box::leak(provisional.into_boxed_slice()) }));
+        let entry: &'static super::Entry = Box::leak(Box::new(super::Entry {
+            hash,
+            unread: Box::leak(unread.clone().into_boxed_slice()),
+            own_lanes: &[],
+            unrolled: UNROLLED.with(std::cell::Cell::get),
+            sites: Box::leak(provisional.into_boxed_slice()),
+        }));
         super::FOUND.with(|f| f.set(Some(entry)));
         // (as the checks are made: on the program with the entry's listed loops taken pass by pass)
         let taken = super::unrolled(entry, p).ok().flatten();
@@ -1771,7 +2534,8 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
             if cm.body.is_some() {
                 for r in into.iter().filter_map(v) {
                     // A register both read after X and in the body is the output.
-                    if cm.candidates.iter().any(|c| c.0 == r) || cm.outputs.iter().any(|o| o.0 == r) {
+                    if cm.candidates.iter().any(|c| c.0 == r) || cm.outputs.iter().any(|o| o.0 == r)
+                    {
                         continue;
                     }
                     // A register the walk writes only past J, by a move, and compares with 0xfe:
@@ -1790,7 +2554,9 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                                         before = true;
                                     }
                                 }
-                                compared |= t.starts_with("v_cmp") && t.contains("lit(0x000000fe)") && t.split(", ").any(|x| x.trim() == name);
+                                compared |= t.starts_with("v_cmp")
+                                    && t.contains("lit(0x000000fe)")
+                                    && t.split(", ").any(|x| x.trim() == name);
                             }
                         }
                         past && !before && compared
@@ -1806,10 +2572,21 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                     }
                     // (with the committed kind an output, the code past J that selects between it and
                     // the candidate's is the query's own: the candidate's kind is not given)
-                    if !kinds[k].is_empty() && cand_classes.iter().any(|o| o.0 == r && o.1 == super::Meaning::HitKind) {
+                    if !kinds[k].is_empty()
+                        && cand_classes
+                            .iter()
+                            .any(|o| o.0 == r && o.1 == super::Meaning::HitKind)
+                    {
                         continue;
                     }
-                    let m = cand_classes.iter().find(|o| o.0 == r).map_or(if cm.shifted.contains(&r) && !has_instance { super::Meaning::Instance } else { super::Meaning::Zero }, |o| o.1);
+                    let m = cand_classes.iter().find(|o| o.0 == r).map_or(
+                        if cm.shifted.contains(&r) && !has_instance {
+                            super::Meaning::Instance
+                        } else {
+                            super::Meaning::Zero
+                        },
+                        |o| o.1,
+                    );
                     cm.candidates.push((r, m));
                     changed = true;
                 }
@@ -1828,7 +2605,11 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                         let arithmetic = (0..p.blocks.len())
                             .filter(|&b| w[b])
                             .flat_map(|b| p.blocks[b].insts.iter())
-                            .filter(|i| i.machine.offset >= c && i.machine.offset <= j && i.read(Reg::S(n)).is_some())
+                            .filter(|i| {
+                                i.machine.offset >= c
+                                    && i.machine.offset <= j
+                                    && i.read(Reg::S(n)).is_some()
+                            })
                             .all(|i| {
                                 let name = i.name();
                                 !name.contains("xor") && !name.starts_with("s_bitcmp")
@@ -1838,10 +2619,26 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                         let compared = (0..p.blocks.len())
                             .filter(|&b| w[b])
                             .flat_map(|b| p.blocks[b].insts.iter())
-                            .any(|i| i.machine.offset >= c && i.machine.offset <= j && i.read(Reg::S(n)).is_some() && i.name().starts_with("s_cmp"));
-                        let has_instance = cm.scalars.iter().any(|x| x.1 == super::Meaning::Instance);
-                        cm.scalars.push((n, if compared && !has_instance { super::Meaning::Instance } else if arithmetic { super::Meaning::Offset } else { super::Meaning::Zero }));
-                        cm.scalars.sort_by_key(|x| (x.1 == super::Meaning::Instance, x.0));
+                            .any(|i| {
+                                i.machine.offset >= c
+                                    && i.machine.offset <= j
+                                    && i.read(Reg::S(n)).is_some()
+                                    && i.name().starts_with("s_cmp")
+                            });
+                        let has_instance =
+                            cm.scalars.iter().any(|x| x.1 == super::Meaning::Instance);
+                        cm.scalars.push((
+                            n,
+                            if compared && !has_instance {
+                                super::Meaning::Instance
+                            } else if arithmetic {
+                                super::Meaning::Offset
+                            } else {
+                                super::Meaning::Zero
+                            },
+                        ));
+                        cm.scalars
+                            .sort_by_key(|x| (x.1 == super::Meaning::Instance, x.0));
                         changed = true;
                     }
                 }
@@ -1868,7 +2665,7 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
             test: f.test,
             bottom: f.bottom,
             ray: rays(p, f),
-                    lane_flags: None,
+            lane_flags: None,
             view: f.view.map_or(0, |o| heap_view(p, o)),
             roots: &[],
             flags: 0,
@@ -1876,31 +2673,62 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
             tmin: super::Tmin::Const(0.0),
             outputs: Box::leak(cm.outputs.clone().into_boxed_slice()),
             loads: &[],
-            body: cm.body.map(|(c, j, decision)| super::Body { c, j, decision, commit: if cm.ne { super::Commit::Ne(0xfe) } else { super::Commit::Eq(u32::MAX) }, candidates: Box::leak(cm.candidates.clone().into_boxed_slice()), loads: &[], scalars: Box::leak(cm.scalars.clone().into_boxed_slice()) }),
+            body: cm.body.map(|(c, j, decision)| super::Body {
+                c,
+                j,
+                decision,
+                commit: if cm.ne {
+                    super::Commit::Ne(0xfe)
+                } else {
+                    super::Commit::Eq(u32::MAX)
+                },
+                candidates: Box::leak(cm.candidates.clone().into_boxed_slice()),
+                loads: &[],
+                scalars: Box::leak(cm.scalars.clone().into_boxed_slice()),
+            }),
             group: &[],
         })
         .collect();
-    let mut field_loads = if asked.is_ok() { field_loads(p, &found, &settled) } else { Vec::new() };
+    let mut field_loads = if asked.is_ok() {
+        field_loads(p, &found, &settled)
+    } else {
+        Vec::new()
+    };
     let pointers: Vec<Vec<u8>> = settled
         .iter()
         .map(|s| {
-            let mut v: Vec<u8> = s.outputs.iter().filter(|o| matches!(o.1, super::Meaning::Hit | super::Meaning::Instance)).map(|o| o.0).collect();
+            let mut v: Vec<u8> = s
+                .outputs
+                .iter()
+                .filter(|o| matches!(o.1, super::Meaning::Hit | super::Meaning::Instance))
+                .map(|o| o.0)
+                .collect();
             v.sort_unstable();
             v
         })
         .collect();
-    let paired = if field_loads.is_empty() { Vec::new() } else { {
-        let all = vec![true; p.blocks.len()];
-        let at = |o: usize| p.blocks.iter().position(|b| b.offset == o);
-        let apart = |a: usize, b: usize| {
-            let one = |x: usize, y: usize| match (at(found[x].exit), at(found[y].entry)) {
-                (Some(from), Some(to)) => reach(p, from, &all, false)[to],
-                _ => true,
+    let paired = if field_loads.is_empty() {
+        Vec::new()
+    } else {
+        {
+            let all = vec![true; p.blocks.len()];
+            let at = |o: usize| p.blocks.iter().position(|b| b.offset == o);
+            let apart = |a: usize, b: usize| {
+                let one = |x: usize, y: usize| match (at(found[x].exit), at(found[y].entry)) {
+                    (Some(from), Some(to)) => reach(p, from, &all, false)[to],
+                    _ => true,
+                };
+                !one(a, b) && !one(b, a)
             };
-            !one(a, b) && !one(b, a)
-        };
-        pairs(&mut field_loads, &found, &pointers, &commits.iter().map(|c| c.body.is_some()).collect::<Vec<_>>(), &apart)
-    } };
+            pairs(
+                &mut field_loads,
+                &found,
+                &pointers,
+                &commits.iter().map(|c| c.body.is_some()).collect::<Vec<_>>(),
+                &apart,
+            )
+        }
+    };
     let mut field_loads_same = 0usize;
     // The whole entry as found, given to the checker that judges the table's entries: accepted, the
     // program's walks could be made host queries from the code alone.
@@ -1908,12 +2736,19 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
         // Loads the checker's own derivation finds and the finder's did not (it names one at a time,
         // "an unlisted access"): each given to the first site with a body whose pointers it accepts.
         let mut extra: Vec<(usize, usize, super::Field)> = Vec::new();
-        let bodied: Vec<usize> = (0..found.len()).filter(|&k| commits[k].body.is_some()).collect();
+        let bodied: Vec<usize> = (0..found.len())
+            .filter(|&k| commits[k].body.is_some())
+            .collect();
         let mut verdict = String::new();
         for _ in 0..24 {
-            let all_loads: Vec<usize> = field_loads.iter().flat_map(|l| l.0.iter().chain(&l.1).map(|x| x.0)).chain(extra.iter().map(|x| x.1)).collect();
+            let all_loads: Vec<usize> = field_loads
+                .iter()
+                .flat_map(|l| l.0.iter().chain(&l.1).map(|x| x.0))
+                .chain(extra.iter().map(|x| x.1))
+                .collect();
             let mut missing: Vec<String> = Vec::new();
-            let all_outputs = std::env::var("LARP_SITES_DERIVE_ALL_OUTPUTS").is_ok_and(|v| v.trim() == "1");
+            let all_outputs =
+                std::env::var("LARP_SITES_DERIVE_ALL_OUTPUTS").is_ok_and(|v| v.trim() == "1");
             let sites: Vec<super::Site> = found
                 .iter()
                 .zip(&commits)
@@ -1929,28 +2764,74 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                     if after_x.iter().chain(&in_body).any(|l| l.1.is_none()) {
                         missing.push(format!("site {k}: a field load whose field is not read"));
                     }
-                    let fields = |l: &[(usize, Option<super::Field>)]| -> &'static [(usize, super::Field)] { Box::leak(l.iter().filter_map(|x| x.1.map(|f| (x.0, f))).collect::<Vec<_>>().into_boxed_slice()) };
+                    let fields =
+                        |l: &[(usize, Option<super::Field>)]| -> &'static [(usize, super::Field)] {
+                            Box::leak(
+                                l.iter()
+                                    .filter_map(|x| x.1.map(|f| (x.0, f)))
+                                    .collect::<Vec<_>>()
+                                    .into_boxed_slice(),
+                            )
+                        };
                     // A load that is a field of some site's hit is no root. Of the rest, the site's view is
                     // that of the root nearest before E, and its roots are that view's.
                     // (nor is one that lies among a site's field loads after its X)
                     // (but a load of a header's +48 is a root wherever it lies)
-                    let header = |o: usize| super::unique_inst(p, o).is_some_and(|(b, i)| address_offset(p, b, i).0 == Some(48));
-                    let amid = |o: usize| !header(o) && field_loads.iter().any(|l| l.0.len() > 1 && l.0.iter().map(|x| x.0).min() < Some(o) && Some(o) < l.0.iter().map(|x| x.0).max());
-                    let rest: Vec<(usize, usize)> = f.root_views.iter().copied().filter(|r| !all_loads.contains(&r.1) && !amid(r.1)).collect();
-                    let nearest = rest.iter().filter(|r| r.1 < f.entry).max_by_key(|r| r.1).or_else(|| rest.iter().min_by_key(|r| r.1)).copied();
+                    let header = |o: usize| {
+                        super::unique_inst(p, o)
+                            .is_some_and(|(b, i)| address_offset(p, b, i).0 == Some(48))
+                    };
+                    let amid = |o: usize| {
+                        !header(o)
+                            && field_loads.iter().any(|l| {
+                                l.0.len() > 1
+                                    && l.0.iter().map(|x| x.0).min() < Some(o)
+                                    && Some(o) < l.0.iter().map(|x| x.0).max()
+                            })
+                    };
+                    let rest: Vec<(usize, usize)> = f
+                        .root_views
+                        .iter()
+                        .copied()
+                        .filter(|r| !all_loads.contains(&r.1) && !amid(r.1))
+                        .collect();
+                    let nearest = rest
+                        .iter()
+                        .filter(|r| r.1 < f.entry)
+                        .max_by_key(|r| r.1)
+                        .or_else(|| rest.iter().min_by_key(|r| r.1))
+                        .copied();
                     let view_now = nearest.map(|r| r.0).or(f.view);
-                    let mut roots: Vec<usize> = rest.iter().filter(|r| Some(r.0) == view_now).map(|r| r.1).collect();
+                    let mut roots: Vec<usize> = rest
+                        .iter()
+                        .filter(|r| Some(r.0) == view_now)
+                        .map(|r| r.1)
+                        .collect();
                     roots.sort_unstable();
                     roots.dedup();
                     // A root two sites reach is the root of the site it lies nearest before (each
                     // walk loads its own just before it); with another of its own, a site leaves it.
                     let nearest_of = |g: &Found| {
-                        let rest: Vec<(usize, usize)> = g.root_views.iter().copied().filter(|r| !all_loads.contains(&r.1) && !amid(r.1)).collect();
-                        rest.iter().filter(|r| r.1 < g.entry).max_by_key(|r| r.1).or_else(|| rest.iter().min_by_key(|r| r.1)).map(|r| r.1)
+                        let rest: Vec<(usize, usize)> = g
+                            .root_views
+                            .iter()
+                            .copied()
+                            .filter(|r| !all_loads.contains(&r.1) && !amid(r.1))
+                            .collect();
+                        rest.iter()
+                            .filter(|r| r.1 < g.entry)
+                            .max_by_key(|r| r.1)
+                            .or_else(|| rest.iter().min_by_key(|r| r.1))
+                            .map(|r| r.1)
                     };
                     if roots.len() > 1 {
                         let mine = nearest_of(f);
-                        roots.retain(|r| Some(*r) == mine || !found.iter().any(|g| !std::ptr::eq(g, f) && nearest_of(g) == Some(*r)));
+                        roots.retain(|r| {
+                            Some(*r) == mine
+                                || !found
+                                    .iter()
+                                    .any(|g| !std::ptr::eq(g, f) && nearest_of(g) == Some(*r))
+                        });
                     }
                     super::Site {
                         entry: f.entry,
@@ -1958,7 +2839,7 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                         test: f.test,
                         bottom: f.bottom,
                         ray: rays(p, f),
-                    lane_flags: q.lane_flags,
+                        lane_flags: q.lane_flags,
                         view: view_now.map_or(0, |o| heap_view(p, o)),
                         roots: Box::leak(roots.into_boxed_slice()),
                         flags: q.flags.unwrap_or(0),
@@ -1973,10 +2854,28 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                                 .copied()
                                 // (a walk without a body: a register it writes lane by lane is its
                                 // wave stack, `Meaning::Stack`)
-                                .map(|o| if o.1 == super::Meaning::Zero && cm.body.is_none() && stack(p, f, o.0) { (o.0, super::Meaning::Stack) } else { o })
+                                .map(|o| {
+                                    if o.1 == super::Meaning::Zero
+                                        && cm.body.is_none()
+                                        && stack(p, f, o.0)
+                                    {
+                                        (o.0, super::Meaning::Stack)
+                                    } else {
+                                        o
+                                    }
+                                })
                                 // (and the registers the commit writes with a meaning though no lane
                                 // reads them after X, as the table lists them: experiment)
-                                .chain(if all_outputs { classes[k].0.iter().copied().filter(|o| !cm.outputs.iter().any(|x| x.0 == o.0)).collect::<Vec<_>>() } else { Vec::new() })
+                                .chain(if all_outputs {
+                                    classes[k]
+                                        .0
+                                        .iter()
+                                        .copied()
+                                        .filter(|o| !cm.outputs.iter().any(|x| x.0 == o.0))
+                                        .collect::<Vec<_>>()
+                                } else {
+                                    Vec::new()
+                                })
                                 .filter(|o| !unread.contains(&o.0))
                                 .collect::<Vec<_>>()
                                 .into_boxed_slice(),
@@ -1986,16 +2885,32 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                             c,
                             j,
                             decision,
-                            commit: if cm.ne { super::Commit::Ne(0xfe) } else { super::Commit::Eq(u32::MAX) },
+                            commit: if cm.ne {
+                                super::Commit::Ne(0xfe)
+                            } else {
+                                super::Commit::Eq(u32::MAX)
+                            },
                             candidates: Box::leak(cm.candidates.clone().into_boxed_slice()),
                             loads: fields(&in_body),
                             scalars: Box::leak(cm.scalars.clone().into_boxed_slice()),
                         }),
-                        group: Box::leak(paired.get(k).cloned().unwrap_or_default().into_boxed_slice()),
+                        group: Box::leak(
+                            paired
+                                .get(k)
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_boxed_slice(),
+                        ),
                     }
                 })
                 .collect();
-            let entry: &'static super::Entry = Box::leak(Box::new(super::Entry { hash, unread: Box::leak(unread.clone().into_boxed_slice()), own_lanes: Box::leak(own_lanes.clone().into_boxed_slice()), unrolled: UNROLLED.with(std::cell::Cell::get), sites: Box::leak(sites.into_boxed_slice()) }));
+            let entry: &'static super::Entry = Box::leak(Box::new(super::Entry {
+                hash,
+                unread: Box::leak(unread.clone().into_boxed_slice()),
+                own_lanes: Box::leak(own_lanes.clone().into_boxed_slice()),
+                unrolled: UNROLLED.with(std::cell::Cell::get),
+                sites: Box::leak(sites.into_boxed_slice()),
+            }));
             super::FOUND.with(|f| f.set(Some(entry)));
             if !missing.is_empty() {
                 verdict = format!("NOT GIVEN: {}", missing.join("; "));
@@ -2015,9 +2930,13 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                     // entry as found is the listed one, field for field.
                     if let Some(l) = listed {
                         let differ: Vec<usize> = (0..entry.sites.len().max(l.sites.len()))
-                            .filter(|&k| (k < entry.sites.len()).then(|| same(entry.sites, k, p, false)) != (k < l.sites.len()).then(|| same(l.sites, k, p, false)))
+                            .filter(|&k| {
+                                (k < entry.sites.len()).then(|| same(entry.sites, k, p, false))
+                                    != (k < l.sites.len()).then(|| same(l.sites, k, p, false))
+                            })
                             .collect();
-                        let rest = (entry.unread, entry.own_lanes, entry.unrolled) == (l.unread, l.own_lanes, l.unrolled);
+                        let rest = (entry.unread, entry.own_lanes, entry.unrolled)
+                            == (l.unread, l.own_lanes, l.unrolled);
                         lines.push(if differ.is_empty() && rest {
                             "equal: the entry as found is the listed one".to_string()
                         } else if alike(entry, l, p) {
@@ -2027,14 +2946,23 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                         });
                         // (the first site that differs, both ways, word by word)
                         // (the first site that is not alike either, if there is one)
-                        let first = differ.iter().copied().find(|&k| k < entry.sites.len() && k < l.sites.len() && !alike_site(entry, l, k, p)).or(differ.first().copied());
+                        let first = differ
+                            .iter()
+                            .copied()
+                            .find(|&k| {
+                                k < entry.sites.len()
+                                    && k < l.sites.len()
+                                    && !alike_site(entry, l, k, p)
+                            })
+                            .or(differ.first().copied());
                         if let Some(k) = first
                             && k < entry.sites.len()
                             && k < l.sites.len()
                         {
                             // (word by word without the registers' lists where those differ only in
                             // them; then the lists themselves)
-                            let (lx, ly) = (same(entry.sites, k, p, true), same(l.sites, k, p, true));
+                            let (lx, ly) =
+                                (same(entry.sites, k, p, true), same(l.sites, k, p, true));
                             if lx == ly {
                                 let (fs, ls) = (&entry.sites[k], &l.sites[k]);
                                 lines.push(format!(
@@ -2042,19 +2970,63 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                                     fs.outputs, fs.body.as_ref().map(|b| b.candidates), fs.body.as_ref().map(|b| b.scalars), ls.outputs, ls.body.as_ref().map(|b| b.candidates), ls.body.as_ref().map(|b| b.scalars)
                                 ));
                             }
-                            let (x, y) = if lx == ly { (String::new(), String::new()) } else { (lx, ly) };
-                            let (xs, ys): (Vec<&str>, Vec<&str>) = (x.split(' ').collect(), y.split(' ').collect());
-                            let at = xs.iter().zip(&ys).position(|(a, b)| a != b).unwrap_or(xs.len().min(ys.len()));
-                            lines.push(format!("unequal {k}: from word {at}: found {} | listed {}", xs[at..].iter().take(14).copied().collect::<Vec<_>>().join(" "), ys[at..].iter().take(14).copied().collect::<Vec<_>>().join(" ")));
+                            let (x, y) = if lx == ly {
+                                (String::new(), String::new())
+                            } else {
+                                (lx, ly)
+                            };
+                            let (xs, ys): (Vec<&str>, Vec<&str>) =
+                                (x.split(' ').collect(), y.split(' ').collect());
+                            let at = xs
+                                .iter()
+                                .zip(&ys)
+                                .position(|(a, b)| a != b)
+                                .unwrap_or(xs.len().min(ys.len()));
+                            lines.push(format!(
+                                "unequal {k}: from word {at}: found {} | listed {}",
+                                xs[at..]
+                                    .iter()
+                                    .take(14)
+                                    .copied()
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                                ys[at..]
+                                    .iter()
+                                    .take(14)
+                                    .copied()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            ));
                         }
                     }
                     lines.extend(rust(entry).lines().map(|l| format!("entry: {l}")));
-                    verdict = format!("ACCEPTED, {} sites{}", plan.len(), if extra.is_empty() { String::new() } else { format!(" (loads the checker named: {extra:x?})") });
+                    verdict = format!(
+                        "ACCEPTED, {} sites{}",
+                        plan.len(),
+                        if extra.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (loads the checker named: {extra:x?})")
+                        }
+                    );
                     break;
                 }
                 Err(why) => {
-                    let named = |mark: &str| why.split_once(mark).and_then(|x| x.1.strip_prefix("0x")).and_then(|x| usize::from_str_radix(x.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16).ok());
-                    if why.contains("an unlisted access at") && why.contains("(global_load_dword)")
+                    let named = |mark: &str| {
+                        why.split_once(mark)
+                            .and_then(|x| x.1.strip_prefix("0x"))
+                            .and_then(|x| {
+                                usize::from_str_radix(
+                                    x.split(|c: char| !c.is_ascii_hexdigit())
+                                        .next()
+                                        .unwrap_or(""),
+                                    16,
+                                )
+                                .ok()
+                            })
+                    };
+                    if why.contains("an unlisted access at")
+                        && why.contains("(global_load_dword)")
                         && let Some(o) = named("an unlisted access at ")
                         && !extra.iter().any(|x| x.1 == o)
                         && let Some(&first) = bodied.first()
@@ -2062,7 +3034,8 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                     {
                         // Its field from the constant alone (which base it is made from is not followed
                         // here): none, the instance's index.
-                        let field = field_of(address_offset(p, b, i).0, false).unwrap_or(super::Field::InstanceIndex);
+                        let field = field_of(address_offset(p, b, i).0, false)
+                            .unwrap_or(super::Field::InstanceIndex);
                         extra.push((first, o, field));
                         continue;
                     }
@@ -2077,7 +3050,12 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                     // A candidate register the lanes also name as read after X: listed as both
                     // it is refused. Taken as not read after X (`Entry::unread`), which is an
                     // assertion (said in a line of its own).
-                    if let Some(r) = why.split_once("meanings: v").and_then(|x| x.1.split_once(" is both an output and a candidate register")).and_then(|x| x.0.parse::<u8>().ok())
+                    if let Some(r) = why
+                        .split_once("meanings: v")
+                        .and_then(|x| {
+                            x.1.split_once(" is both an output and a candidate register")
+                        })
+                        .and_then(|x| x.0.parse::<u8>().ok())
                         && !unread.contains(&r)
                     {
                         unread.push(r);
@@ -2087,7 +3065,15 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                     if let Some(o) = why
                         .split_once("the first lane's read at 0x")
                         .filter(|x| x.1.contains("nor listed as the lane's own"))
-                        .and_then(|x| usize::from_str_radix(x.1.split(|c: char| !c.is_ascii_hexdigit()).next().unwrap_or(""), 16).ok())
+                        .and_then(|x| {
+                            usize::from_str_radix(
+                                x.1.split(|c: char| !c.is_ascii_hexdigit())
+                                    .next()
+                                    .unwrap_or(""),
+                                16,
+                            )
+                            .ok()
+                        })
                         && !own_lanes.contains(&o)
                         && own_lanes.len() < 16
                     {
@@ -2112,7 +3098,8 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
     }
     let mut same = 0;
     let mut queries_same = 0;
-    let (mut outputs_same, mut loads_same, mut bodies_same, mut candidates_same) = (0usize, 0usize, 0usize, 0usize);
+    let (mut outputs_same, mut loads_same, mut bodies_same, mut candidates_same) =
+        (0usize, 0usize, 0usize, 0usize);
     for (k, f) in found.iter().enumerate() {
         let against = match listed {
             None => String::new(),
@@ -2150,14 +3137,23 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
             Some(s) => {
                 let tmin_same = match (q.tmin, s.tmin) {
                     (Some(None), super::Tmin::Const(c)) => c == 0.0,
-                    (Some(Some((reg, test))), super::Tmin::Reg { reg: r, test: t }) => reg == r && test == t,
+                    (Some(Some((reg, test))), super::Tmin::Reg { reg: r, test: t }) => {
+                        reg == r && test == t
+                    }
                     _ => false,
                 };
-                if q.flags == Some(s.flags) && q.lane_flags == s.lane_flags && q.mask == Some(s.mask) && tmin_same {
+                if q.flags == Some(s.flags)
+                    && q.lane_flags == s.lane_flags
+                    && q.mask == Some(s.mask)
+                    && tmin_same
+                {
                     queries_same += 1;
                     " as listed".to_string()
                 } else {
-                    format!(" DIFFERS, listed: flags {:#x} mask {:#x} tmin {:?}; {}", s.flags, s.mask, s.tmin, q.seen)
+                    format!(
+                        " DIFFERS, listed: flags {:#x} mask {:#x} tmin {:?}; {}",
+                        s.flags, s.mask, s.tmin, q.seen
+                    )
                 }
             }
         };
@@ -2173,8 +3169,19 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                 loads_same += usize::from(b);
                 format!(
                     "{}{}",
-                    if a { " outputs as listed".to_string() } else { format!(" OUTPUTS DIFFER, listed {want:?}") },
-                    if b { " loads as listed".to_string() } else { format!(" LOADS DIFFER, listed {want_loads:x?} pair {:?}", s.group.first().copied()) }
+                    if a {
+                        " outputs as listed".to_string()
+                    } else {
+                        format!(" OUTPUTS DIFFER, listed {want:?}")
+                    },
+                    if b {
+                        " loads as listed".to_string()
+                    } else {
+                        format!(
+                            " LOADS DIFFER, listed {want_loads:x?} pair {:?}",
+                            s.group.first().copied()
+                        )
+                    }
                 )
             }
         };
@@ -2184,17 +3191,31 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
             None => String::new(),
             Some(s) => {
                 let key = |l: &[(u8, super::Meaning)]| -> Vec<String> {
-                    let mut v: Vec<String> = l.iter().map(|o| format!("{} {:?}", o.0, o.1)).collect();
+                    let mut v: Vec<String> =
+                        l.iter().map(|o| format!("{} {:?}", o.0, o.1)).collect();
                     v.sort();
                     v
                 };
                 let body_same = match (&s.body, cm.body) {
                     (None, None) => true,
-                    (Some(b), Some((c, j, d))) => b.c == c && b.j == j && b.decision == d && b.commit == if cm.ne { super::Commit::Ne(0xfe) } else { super::Commit::Eq(u32::MAX) },
+                    (Some(b), Some((c, j, d))) => {
+                        b.c == c
+                            && b.j == j
+                            && b.decision == d
+                            && b.commit
+                                == if cm.ne {
+                                    super::Commit::Ne(0xfe)
+                                } else {
+                                    super::Commit::Eq(u32::MAX)
+                                }
+                    }
                     _ => false,
                 };
                 let out_same = key(s.outputs) == key(&cm.outputs);
-                let cand_same = s.body.as_ref().is_none_or(|b| key(b.candidates) == key(&cm.candidates));
+                let cand_same = s
+                    .body
+                    .as_ref()
+                    .is_none_or(|b| key(b.candidates) == key(&cm.candidates));
                 bodies_same += usize::from(body_same);
                 outputs_same += usize::from(out_same);
                 candidates_same += usize::from(cand_same);
@@ -2203,39 +3224,108 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
                 } else {
                     format!(
                         " DIFFERS{}{}{}; {}",
-                        if body_same { String::new() } else { format!(", listed body {:x?}", s.body.as_ref().map(|b| (b.c, b.j, b.decision, b.commit))) },
-                        if out_same { String::new() } else { format!(", listed outputs {:?}", s.outputs) },
-                        if cand_same { String::new() } else { format!(", listed candidates {:?}", s.body.as_ref().map(|b| b.candidates)) },
+                        if body_same {
+                            String::new()
+                        } else {
+                            format!(
+                                ", listed body {:x?}",
+                                s.body.as_ref().map(|b| (b.c, b.j, b.decision, b.commit))
+                            )
+                        },
+                        if out_same {
+                            String::new()
+                        } else {
+                            format!(", listed outputs {:?}", s.outputs)
+                        },
+                        if cand_same {
+                            String::new()
+                        } else {
+                            format!(
+                                ", listed candidates {:?}",
+                                s.body.as_ref().map(|b| b.candidates)
+                            )
+                        },
                         cm.seen
                     )
                 }
             }
         };
         if let Some((after_x, in_body)) = field_loads.get(k) {
-            let show = |l: &[(usize, Option<super::Field>)]| l.iter().map(|(o, f)| format!("{o:#x} {}", f.map_or_else(|| "?".to_string(), |f| format!("{f:?}")))).collect::<Vec<_>>().join(", ");
+            let show = |l: &[(usize, Option<super::Field>)]| {
+                l.iter()
+                    .map(|(o, f)| {
+                        format!(
+                            "{o:#x} {}",
+                            f.map_or_else(|| "?".to_string(), |f| format!("{f:?}"))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             let said = match listed.and_then(|e| e.sites.iter().find(|s| s.entry == f.entry)) {
                 None => String::new(),
                 Some(s) => {
-                    let want = |l: &[(usize, super::Field)]| { let mut v: Vec<(usize, Option<super::Field>)> = l.iter().map(|x| (x.0, Some(x.1))).collect(); v.sort_by_key(|x| x.0); v };
-                    let a = want(s.loads) == *after_x && paired.get(k).map(Vec::as_slice).unwrap_or(&[]) == s.group;
-                    let b = s.body.as_ref().is_none_or(|body| want(body.loads) == *in_body);
+                    let want = |l: &[(usize, super::Field)]| {
+                        let mut v: Vec<(usize, Option<super::Field>)> =
+                            l.iter().map(|x| (x.0, Some(x.1))).collect();
+                        v.sort_by_key(|x| x.0);
+                        v
+                    };
+                    let a = want(s.loads) == *after_x
+                        && paired.get(k).map(Vec::as_slice).unwrap_or(&[]) == s.group;
+                    let b = s
+                        .body
+                        .as_ref()
+                        .is_none_or(|body| want(body.loads) == *in_body);
                     if a && b {
                         field_loads_same += 1;
                         " as listed".to_string()
                     } else {
                         format!(
                             " DIFFERS{}{} pair {:?}",
-                            if a { String::new() } else { format!(", listed after X [{}]", s.loads.iter().map(|(o, f)| format!("{o:#x} {f:?}")).collect::<Vec<_>>().join(", ")) },
-                            if b { String::new() } else { format!(", listed in the body [{}]", s.body.as_ref().map_or_else(String::new, |x| x.loads.iter().map(|(o, f)| format!("{o:#x} {f:?}")).collect::<Vec<_>>().join(", "))) },
+                            if a {
+                                String::new()
+                            } else {
+                                format!(
+                                    ", listed after X [{}]",
+                                    s.loads
+                                        .iter()
+                                        .map(|(o, f)| format!("{o:#x} {f:?}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )
+                            },
+                            if b {
+                                String::new()
+                            } else {
+                                format!(
+                                    ", listed in the body [{}]",
+                                    s.body.as_ref().map_or_else(String::new, |x| x
+                                        .loads
+                                        .iter()
+                                        .map(|(o, f)| format!("{o:#x} {f:?}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", "))
+                                )
+                            },
                             s.group.first().copied()
                         )
                     }
                 }
             };
-            lines.push(format!("fields {k}: E {:#x} pair {:?} after X [{}] in the body [{}]{said}", f.entry, paired.get(k), show(after_x), show(in_body)));
+            lines.push(format!(
+                "fields {k}: E {:#x} pair {:?} after X [{}] in the body [{}]{said}",
+                f.entry,
+                paired.get(k),
+                show(after_x),
+                show(in_body)
+            ));
         }
         lines.push(format!("commit {k}: E {:#x} body {:x?} outputs {:?} candidates {:?} loads after {loads:x?}{said_commit}", f.entry, cm.body, cm.outputs, cm.candidates));
-        lines.push(format!("query {k}: E {:#x} flags {:x?} mask {:x?} tmin {:x?}{said}", f.entry, q.flags, q.mask, q.tmin));
+        lines.push(format!(
+            "query {k}: E {:#x} flags {:x?} mask {:x?} tmin {:x?}{said}",
+            f.entry, q.flags, q.mask, q.tmin
+        ));
         if q.flags.is_none() || q.mask.is_none() || q.tmin.is_none() {
             lines.push(format!("query {k}: not read: {}", q.seen));
         }
@@ -2248,18 +3338,35 @@ fn report_once(hash: u64, native: &crate::NativeProgram, p: &Program) -> Vec<Str
         lines.push(format!("node test {o:#x}: no walk found around it"));
     }
     let of = match listed {
-        Some(entry) => format!("; table: {} sites, {same} found as listed, {queries_same} queries as listed, {bodies_same} bodies, {outputs_same} outputs, {candidates_same} candidates, {loads_same} loads, {field_loads_same} field loads", entry.sites.len()),
+        Some(entry) => format!(
+            "; table: {} sites, {same} found as listed, {queries_same} queries as listed, {bodies_same} bodies, {outputs_same} outputs, {candidates_same} candidates, {loads_same} loads, {field_loads_same} field loads",
+            entry.sites.len()
+        ),
         None => "; not in the table".into(),
     };
-    lines.push(format!("{} sites found, {} node tests without a walk{of}", found.len(), lost.len()));
+    lines.push(format!(
+        "{} sites found, {} node tests without a walk{of}",
+        found.len(),
+        lost.len()
+    ));
     lines
 }
 
 /// An entry as the text of [`super::ENTRIES`]'s file.
 pub(super) fn rust(entry: &super::Entry) -> String {
     use std::fmt::Write;
-    let pairs = |l: &[(u8, super::Meaning)]| l.iter().map(|(r, m)| format!("({r}, Meaning::{m:?})")).collect::<Vec<_>>().join(", ");
-    let loads = |l: &[(usize, super::Field)]| l.iter().map(|(o, f)| format!("({o:#x}, Field::{f:?})")).collect::<Vec<_>>().join(", ");
+    let pairs = |l: &[(u8, super::Meaning)]| {
+        l.iter()
+            .map(|(r, m)| format!("({r}, Meaning::{m:?})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let loads = |l: &[(usize, super::Field)]| {
+        l.iter()
+            .map(|(o, f)| format!("({o:#x}, Field::{f:?})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let mut t = String::new();
     let _ = writeln!(t, "Entry {{");
     let _ = writeln!(t, "    hash: {:#x},", entry.hash);
@@ -2272,16 +3379,31 @@ pub(super) fn rust(entry: &super::Entry) -> String {
         let _ = writeln!(t, "            entry: {:#x},", s.entry);
         let _ = writeln!(t, "            exit: {:#x},", s.exit);
         let _ = writeln!(t, "            test: {:#x},", s.test);
-        let _ = writeln!(t, "            bottom: {},", s.bottom.map_or("None".into(), |b| format!("Some({b:#x})")));
+        let _ = writeln!(
+            t,
+            "            bottom: {},",
+            s.bottom.map_or("None".into(), |b| format!("Some({b:#x})"))
+        );
         let _ = writeln!(t, "            ray: {:?},", s.ray);
         let _ = writeln!(t, "            view: {:#x},", s.view);
-        let _ = writeln!(t, "            roots: &[{}],", s.roots.iter().map(|r| format!("{r:#x}")).collect::<Vec<_>>().join(", "));
+        let _ = writeln!(
+            t,
+            "            roots: &[{}],",
+            s.roots
+                .iter()
+                .map(|r| format!("{r:#x}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         let _ = writeln!(t, "            flags: {:#x},", s.flags);
         let _ = writeln!(t, "            lane_flags: {:?},", s.lane_flags);
         let _ = writeln!(t, "            mask: {:#x},", s.mask);
         let _ = match s.tmin {
             super::Tmin::Const(c) => writeln!(t, "            tmin: Tmin::Const({c:?}),"),
-            super::Tmin::Reg { reg, test } => writeln!(t, "            tmin: Tmin::Reg {{ reg: {reg}, test: {test:#x} }},"),
+            super::Tmin::Reg { reg, test } => writeln!(
+                t,
+                "            tmin: Tmin::Reg {{ reg: {reg}, test: {test:#x} }},"
+            ),
         };
         let _ = writeln!(t, "            outputs: &[{}],", pairs(s.outputs));
         let _ = writeln!(t, "            loads: &[{}],", loads(s.loads));
@@ -2295,12 +3417,24 @@ pub(super) fn rust(entry: &super::Entry) -> String {
                 let _ = writeln!(t, "                j: {:#x},", b.j);
                 let _ = writeln!(t, "                decision: {},", b.decision);
                 let _ = match b.commit {
-                    super::Commit::Eq(v) => writeln!(t, "                commit: Commit::Eq({v:#x}),"),
-                    super::Commit::Ne(v) => writeln!(t, "                commit: Commit::Ne({v:#x}),"),
+                    super::Commit::Eq(v) => {
+                        writeln!(t, "                commit: Commit::Eq({v:#x}),")
+                    }
+                    super::Commit::Ne(v) => {
+                        writeln!(t, "                commit: Commit::Ne({v:#x}),")
+                    }
                 };
                 let _ = writeln!(t, "                candidates: &[{}],", pairs(b.candidates));
                 let _ = writeln!(t, "                loads: &[{}],", loads(b.loads));
-                let _ = writeln!(t, "                scalars: &[{}],", b.scalars.iter().map(|(r, m)| format!("({r}, Meaning::{m:?})")).collect::<Vec<_>>().join(", "));
+                let _ = writeln!(
+                    t,
+                    "                scalars: &[{}],",
+                    b.scalars
+                        .iter()
+                        .map(|(r, m)| format!("({r}, Meaning::{m:?})"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
                 let _ = writeln!(t, "            }}),");
             }
         }
@@ -2320,7 +3454,11 @@ fn same(sites: &[super::Site], k: usize, p: &Program, loose: bool) -> String {
     let s = &sites[k];
     // (loose: the registers' lists are compared apart, [`alike`])
     let sorted = |l: &[(u8, super::Meaning)]| {
-        let mut v: Vec<String> = if loose { Vec::new() } else { l.iter().map(|x| format!("{x:?}")).collect() };
+        let mut v: Vec<String> = if loose {
+            Vec::new()
+        } else {
+            l.iter().map(|x| format!("{x:?}")).collect()
+        };
         v.sort();
         v
     };
@@ -2333,15 +3471,41 @@ fn same(sites: &[super::Site], k: usize, p: &Program, loose: bool) -> String {
         Some((b, 0)) => p.blocks[b].offset,
         _ => o,
     };
-    let body = s.body.as_ref().map(|b| format!("{:x} {:x} {} {:?} {:?} {:?} {:?}", block_start(b.c), b.j, b.decision, b.commit, sorted(b.candidates), loads(b.loads.to_vec()), sorted(b.scalars)));
+    let body = s.body.as_ref().map(|b| {
+        format!(
+            "{:x} {:x} {} {:?} {:?} {:?} {:?}",
+            block_start(b.c),
+            b.j,
+            b.decision,
+            b.commit,
+            sorted(b.candidates),
+            loads(b.loads.to_vec()),
+            sorted(b.scalars)
+        )
+    });
     let mut roots = s.roots.to_vec();
     roots.sort_unstable();
     let mut group = s.group.to_vec();
     group.sort_unstable();
-    let together: Vec<(usize, super::Field)> = std::iter::once(k).chain(s.group.iter().copied()).filter_map(|m| sites.get(m)).flat_map(|m| m.loads.iter().copied()).collect();
+    let together: Vec<(usize, super::Field)> = std::iter::once(k)
+        .chain(s.group.iter().copied())
+        .filter_map(|m| sites.get(m))
+        .flat_map(|m| m.loads.iter().copied())
+        .collect();
     format!(
         "{:x} {:x} {:x} {:?} {:?} {:x} {roots:x?} {:x} {:?} {:x} {:?} {:?} {:?} {body:?} {group:?}",
-        s.entry, s.exit, s.test, s.bottom, s.ray, s.view, s.flags, s.lane_flags, s.mask, s.tmin, sorted(s.outputs), loads(together)
+        s.entry,
+        s.exit,
+        s.test,
+        s.bottom,
+        s.ray,
+        s.view,
+        s.flags,
+        s.lane_flags,
+        s.mask,
+        s.tmin,
+        sorted(s.outputs),
+        loads(together)
     )
 }
 
@@ -2351,9 +3515,16 @@ fn same(sites: &[super::Site], k: usize, p: &Program, loose: bool) -> String {
 fn heap_view(p: &Program, offset: usize) -> usize {
     let picked = super::unique_inst(p, offset).is_some_and(|(b, i)| {
         let t = p.blocks[b].insts[i].machine.text(p.wave64);
-        t.starts_with("s_load_dword") && t.rsplit(", ").next().is_some_and(|last| last.starts_with('s') && last[1..].chars().all(|c| c.is_ascii_digit()))
+        t.starts_with("s_load_dword")
+            && t.rsplit(", ").next().is_some_and(|last| {
+                last.starts_with('s') && last[1..].chars().all(|c| c.is_ascii_digit())
+            })
     });
-    if picked { offset | super::HEAP_VIEW } else { offset }
+    if picked {
+        offset | super::HEAP_VIEW
+    } else {
+        offset
+    }
 }
 
 /// Whether the entry as found does what the listed one does, where they are not the same text:
@@ -2365,7 +3536,10 @@ fn heap_view(p: &Program, offset: usize) -> usize {
 /// - the found candidates are listed with their meaning (the table may list more);
 /// - the scalars are the same registers, `Instance` where listed so (`Zero` and `Offset` both read 0).
 fn alike(found: &super::Entry, listed: &super::Entry, p: &Program) -> bool {
-    if found.sites.len() != listed.sites.len() || found.own_lanes != listed.own_lanes || found.unrolled != listed.unrolled {
+    if found.sites.len() != listed.sites.len()
+        || found.own_lanes != listed.own_lanes
+        || found.unrolled != listed.unrolled
+    {
         return false;
     }
     (0..found.sites.len()).all(|k| alike_site(found, listed, k, p))
@@ -2373,22 +3547,34 @@ fn alike(found: &super::Entry, listed: &super::Entry, p: &Program) -> bool {
 
 /// [`alike`] for site `k`.
 fn alike_site(found: &super::Entry, listed: &super::Entry, k: usize, p: &Program) -> bool {
-    let within = |a: &[(u8, Meaning)], b: &[(u8, Meaning)]| a.iter().filter(|x| x.1 != Meaning::Zero).all(|x| b.contains(x));
+    let within = |a: &[(u8, Meaning)], b: &[(u8, Meaning)]| {
+        a.iter()
+            .filter(|x| x.1 != Meaning::Zero)
+            .all(|x| b.contains(x))
+    };
     {
         let (f, l) = (&found.sites[k], &listed.sites[k]);
         let bodies = match (&f.body, &l.body) {
             (None, None) => true,
             (Some(fb), Some(lb)) => {
                 let regs = |s: &[(u8, Meaning)], m: bool| {
-                    let mut v: Vec<u8> = s.iter().filter(|x| (x.1 == Meaning::Instance) == m).map(|x| x.0).collect();
+                    let mut v: Vec<u8> = s
+                        .iter()
+                        .filter(|x| (x.1 == Meaning::Instance) == m)
+                        .map(|x| x.0)
+                        .collect();
                     v.sort_unstable();
                     v
                 };
-                within(fb.candidates, lb.candidates) && regs(fb.scalars, true) == regs(lb.scalars, true) && regs(fb.scalars, false) == regs(lb.scalars, false)
+                within(fb.candidates, lb.candidates)
+                    && regs(fb.scalars, true) == regs(lb.scalars, true)
+                    && regs(fb.scalars, false) == regs(lb.scalars, false)
             }
             _ => false,
         };
-        same(found.sites, k, p, true) == same(listed.sites, k, p, true) && within(f.outputs, l.outputs) && bodies
+        same(found.sites, k, p, true) == same(listed.sites, k, p, true)
+            && within(f.outputs, l.outputs)
+            && bodies
     }
 }
 
@@ -2398,10 +3584,19 @@ fn alike_site(found: &super::Entry, listed: &super::Entry, k: usize, p: &Program
 /// whole wave shares in scalars.
 fn rays(p: &Program, f: &Found) -> [u16; 7] {
     // (the element's write that reaches the top level's node test, in the test's block)
-    let Some((tb, ti)) = super::unique_inst(p, f.test) else { return f.ray.map(u16::from) };
+    let Some((tb, ti)) = super::unique_inst(p, f.test) else {
+        return f.ray.map(u16::from);
+    };
     f.ray.map(|v| {
-        let last = p.blocks[tb].insts[..ti].iter().rev().find(|i| i.write(Reg::V(v)).is_some()).map(|i| i.machine.text(p.wave64));
-        let from = last.and_then(|t| t.strip_prefix(&format!("v_mov_b32 v{v}, s")).and_then(|n| n.split(' ').next().unwrap_or("").parse::<u8>().ok()));
+        let last = p.blocks[tb].insts[..ti]
+            .iter()
+            .rev()
+            .find(|i| i.write(Reg::V(v)).is_some())
+            .map(|i| i.machine.text(p.wave64));
+        let from = last.and_then(|t| {
+            t.strip_prefix(&format!("v_mov_b32 v{v}, s"))
+                .and_then(|n| n.split(' ').next().unwrap_or("").parse::<u8>().ok())
+        });
         match from {
             Some(n) => super::RAY_SGPR | u16::from(n),
             None => u16::from(v),
@@ -2411,7 +3606,10 @@ fn rays(p: &Program, f: &Found) -> [u16; 7] {
 
 /// Whether the walk writes `v<reg>` with `v_writelane_b32` (its wave stack: [`super::Meaning::Stack`]).
 fn stack(p: &Program, f: &Found, reg: u8) -> bool {
-    (0..p.blocks.len()).filter(|&b| f.walk[b]).flat_map(|b| p.blocks[b].insts.iter()).any(|i| i.name() == "v_writelane_b32" && i.write(Reg::V(reg)).is_some())
+    (0..p.blocks.len())
+        .filter(|&b| f.walk[b])
+        .flat_map(|b| p.blocks[b].insts.iter())
+        .any(|i| i.name() == "v_writelane_b32" && i.write(Reg::V(reg)).is_some())
 }
 
 #[cfg(test)]
@@ -2427,11 +3625,22 @@ mod tests {
     fn derives_a_loop_and_its_ray_without_a_table_entry() {
         // Jump into a one-block loop with image_bvh64_intersect_ray
         // v[16:19], v[0:11], s[8:11]. The first two inputs are the node pointer.
-        let p = program(&[0xbf82_0000, 0xf19c_0f01, 0x0002_1000, 0xbf89_fffd, 0xbf81_0000]);
+        let p = program(&[
+            0xbf82_0000,
+            0xf19c_0f01,
+            0x0002_1000,
+            0xbf89_fffd,
+            0xbf81_0000,
+        ]);
         let (found, lost) = find(&p);
         assert!(lost.is_empty());
-        let [site] = &found[..] else { panic!("{found:?}") };
-        assert_eq!((site.entry, site.exit, site.test, site.bottom), (4, 16, 4, None));
+        let [site] = &found[..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!(
+            (site.entry, site.exit, site.test, site.bottom),
+            (4, 16, 4, None)
+        );
         assert_eq!(site.ray, [2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(site.view, None);
     }

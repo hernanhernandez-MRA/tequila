@@ -625,7 +625,11 @@ impl Lower<'_> {
 
     /// Whether the wave reductions of IR block `b` go through LDS ([`scan_blocks`]).
     pub(super) fn scans(&self, b: usize) -> bool {
-        !self.local && self.scan.as_ref().is_some_and(|(_, _, blocks)| blocks.get(b).copied().unwrap_or(false))
+        !self.local
+            && self
+                .scan
+                .as_ref()
+                .is_some_and(|(_, _, blocks)| blocks.get(b).copied().unwrap_or(false))
     }
 
     /// `LARP_F1_FAST_SCAN` safety: a host wave scan behind a group barrier
@@ -644,10 +648,15 @@ impl Lower<'_> {
                     && matches!(st.exits[q], LaneExit::Jump(t) if t == h)
             })
         };
-        let aborts = self.counters.keys().any(|&h| jump_latched(h) && !self.folds.values().any(|&(folded, _)| folded == h));
+        let aborts = self
+            .counters
+            .keys()
+            .any(|&h| jump_latched(h) && !self.folds.values().any(|&(folded, _)| folded == h));
         let group = self.s.threads.map_or(0, |t| t.iter().product::<u32>());
         let lds_declared = self.s.m.declares_global("lds", 3);
-        let Some((slot @ None, width, _)) = &mut self.scan else { return };
+        let Some((slot @ None, width, _)) = &mut self.scan else {
+            return;
+        };
         if !aborts {
             return;
         }
@@ -681,7 +690,11 @@ impl Lower<'_> {
     /// again before the dwords are written anew. A dword, as [`Self::shape`] gives it. Ported
     /// from larp-more-better v0.6.3 (GPL-3.0-or-later).
     pub(super) fn lds_reduction(&mut self, op: Op, x: V, prefix: Option<bool>, ident: u32) -> V {
-        let (slot, width) = self.scan.as_ref().and_then(|&(slot, width, _)| Some((slot?, width))).expect("scans");
+        let (slot, width) = self
+            .scan
+            .as_ref()
+            .and_then(|&(slot, width, _)| Some((slot?, width)))
+            .expect("scans");
         #[cfg(test)]
         stat(|s| s.lds_scans += 1);
         self.close_span();
@@ -707,7 +720,12 @@ impl Lower<'_> {
                 let v = self.s.m.load(c, ptr);
                 let v = match prefix {
                     Some(inclusive) => {
-                        let keep = self.s.m.cmp(c, if inclusive { pred::IUGE } else { pred::IUGT }, lane, kk);
+                        let keep = self.s.m.cmp(
+                            c,
+                            if inclusive { pred::IUGE } else { pred::IUGT },
+                            lane,
+                            kk,
+                        );
                         self.s.m.select(c, keep, v, id)
                     }
                     None => v,
@@ -727,7 +745,11 @@ impl Lower<'_> {
                 .map(|two| match *two {
                     [lo, hi] => {
                         let r = self.reduction_joins(op, lo, hi);
-                        if matches!(op, Op::AddF | Op::MinF | Op::MaxF) { self.as_int(r) } else { r }
+                        if matches!(op, Op::AddF | Op::MinF | Op::MaxF) {
+                            self.as_int(r)
+                        } else {
+                            r
+                        }
                     }
                     [one] => one,
                     _ => unreachable!(),
@@ -1016,7 +1038,12 @@ pub(super) struct PerHalf<'a> {
 /// Never: a value of a whole-wave section (`wave::sections`: reductions may be taken per host
 /// wave), a memory load other than a scalar one (another lane, or the other half, may write the
 /// place between the halves' loads), anything in a body the halves run on their own.
-pub(super) fn console_wave_uniform(p: &Program, st: &Structured, all: &[bool], per_half: &PerHalf) -> HashSet<Value> {
+pub(super) fn console_wave_uniform(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    per_half: &PerHalf,
+) -> HashSet<Value> {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     let is_exec = |r: Reg| matches!(r, Reg::S(c) if c == EXEC || c == EXEC + 1);
     let in_all = |b: usize| all.get(b).copied().unwrap_or(false);
@@ -1034,11 +1061,16 @@ pub(super) fn console_wave_uniform(p: &Program, st: &Structured, all: &[bool], p
             if !in_all(b) {
                 return HashSet::new();
             }
-            super::super::wave::sections(p, b).iter().flat_map(|(&start, sec)| start..sec.end.max(start + 1)).collect()
+            super::super::wave::sections(p, b)
+                .iter()
+                .flat_map(|(&start, sec)| start..sec.end.max(start + 1))
+                .collect()
         })
         .collect();
     let reads_same = |inst: &Inst, same: &HashSet<Value>| -> bool {
-        inst.reads.iter().all(|&(r, v)| is_exec(r) || (!is_mask(v) && same.contains(&v)))
+        inst.reads
+            .iter()
+            .all(|&(r, v)| is_exec(r) || (!is_mask(v) && same.contains(&v)))
     };
     // A vector operation's operands (not the old value of a VGPR it writes whole: with no lane
     // guard in a block every lane runs, every lane writes it) are all alike.
@@ -1049,7 +1081,9 @@ pub(super) fn console_wave_uniform(p: &Program, st: &Structured, all: &[bool], p
             .filter(|&&(r, _)| !whole || regs.contains(&r))
             .all(|&(r, v)| is_exec(r) || (!is_mask(v) && same.contains(&v)))
     };
-    let shared_out = |w: Value| !is_mask(w) && !per_half.waterfall.contains(&w) && !per_half.own_totals.contains(&w);
+    let shared_out = |w: Value| {
+        !is_mask(w) && !per_half.waterfall.contains(&w) && !per_half.own_totals.contains(&w)
+    };
     loop {
         let before = same.len();
         for &b in &order {
@@ -1062,7 +1096,10 @@ pub(super) fn console_wave_uniform(p: &Program, st: &Structured, all: &[bool], p
                     if !is_exec(phi.reg)
                         && !is_mask(phi.value)
                         && phi.args.iter().any(|&a| a != phi.value)
-                        && phi.args.iter().all(|&a| a == phi.value || same.contains(&a))
+                        && phi
+                            .args
+                            .iter()
+                            .all(|&a| a == phi.value || same.contains(&a))
                     {
                         same.insert(phi.value);
                     }
@@ -1071,28 +1108,46 @@ pub(super) fn console_wave_uniform(p: &Program, st: &Structured, all: &[bool], p
             for (i, inst) in block.insts.iter().enumerate() {
                 if in_section[b].contains(&i)
                     || st.guards[b].get(i).copied().flatten().is_some()
-                    || per_half.local_body.is_some_and(|(from, to)| (from..to).contains(&inst.machine.offset))
+                    || per_half
+                        .local_body
+                        .is_some_and(|(from, to)| (from..to).contains(&inst.machine.offset))
                 {
                     continue;
                 }
                 let name = inst.name();
                 let outs = |same: &mut HashSet<Value>| {
-                    same.extend(inst.writes.iter().filter(|&&(r, w)| !is_exec(r) && shared_out(w)).map(|w| w.1));
+                    same.extend(
+                        inst.writes
+                            .iter()
+                            .filter(|&&(r, w)| !is_exec(r) && shared_out(w))
+                            .map(|w| w.1),
+                    );
                 };
                 match &inst.fields {
                     Fields::Sop { .. } => {
-                        let touches_mask = inst.writes.iter().any(|&(r, w)| is_exec(r) || is_mask(w))
-                            || inst.reads.iter().any(|&(r, v)| is_exec(r) || is_mask(v))
-                            || reads_mask_as_data(st, inst);
-                        let clock = ["getreg", "setreg", "memtime", "memrealtime", "sendmsg", "getpc", "ttrace"]
-                            .iter()
-                            .any(|k| name.contains(k));
+                        let touches_mask =
+                            inst.writes.iter().any(|&(r, w)| is_exec(r) || is_mask(w))
+                                || inst.reads.iter().any(|&(r, v)| is_exec(r) || is_mask(v))
+                                || reads_mask_as_data(st, inst);
+                        let clock = [
+                            "getreg",
+                            "setreg",
+                            "memtime",
+                            "memrealtime",
+                            "sendmsg",
+                            "getpc",
+                            "ttrace",
+                        ]
+                        .iter()
+                        .any(|k| name.contains(k));
                         if !touches_mask && !clock && reads_same(inst, &same) {
                             outs(&mut same);
                         }
                     }
                     Fields::Smem { .. } => {
-                        if !["atomic", "store", "time", "inv", "wb"].iter().any(|k| name.contains(k))
+                        if !["atomic", "store", "time", "inv", "wb"]
+                            .iter()
+                            .any(|k| name.contains(k))
                             && reads_same(inst, &same)
                         {
                             outs(&mut same);
@@ -1112,7 +1167,11 @@ pub(super) fn console_wave_uniform(p: &Program, st: &Structured, all: &[bool], p
                             if name == "v_readlane_b32"
                                 && !matches!(v.src.get(1), Some(&Operand::Scalar { code, .. })
                                     if inst.read(Reg::S(code)).is_some_and(|l| same.contains(&l))
-                                ) && !matches!(v.src.get(1), Some(Operand::Const(_) | Operand::Literal(_)))
+                                )
+                                && !matches!(
+                                    v.src.get(1),
+                                    Some(Operand::Const(_) | Operand::Literal(_))
+                                )
                             {
                                 continue;
                             }
@@ -1140,7 +1199,8 @@ pub(super) fn console_wave_uniform(p: &Program, st: &Structured, all: &[bool], p
                         });
                         // (an operation that may keep part of its destination, a 16-bit one, one
                         // writing the high half, an accumulator, reads its old value too)
-                        let whole = !name.contains("16") && !name.contains("mac") && v.opsel & 8 == 0;
+                        let whole =
+                            !name.contains("16") && !name.contains("mac") && v.opsel & 8 == 0;
                         if !lane_state && operands_same(inst, whole, &same) {
                             outs(&mut same);
                         }
@@ -1163,7 +1223,11 @@ impl Lower<'_> {
     /// the two host waves.
     pub(super) fn exchange_ir_uniform(&self, v: Value) -> bool {
         self.all_lanes(self.cur_ir)
-            && (self.xuniform.contains(&v) || self.alike.as_ref().is_some_and(|al| al.holds(v, self.cur_ir)))
+            && (self.xuniform.contains(&v)
+                || self
+                    .alike
+                    .as_ref()
+                    .is_some_and(|al| al.holds(v, self.cur_ir)))
     }
 }
 
@@ -1404,7 +1468,10 @@ mod tests {
             assert_eq!(on.uniform_reads, 1, "{threads}: {on:?}");
             let off = lowered_uniform(&w, threads, false).expect("lowered");
             assert_eq!(off.uniform_reads, 0, "{threads}: {off:?}");
-            assert!(waits(&on) < waits(&off), "{threads}: on {on:?}, off {off:?}");
+            assert!(
+                waits(&on) < waits(&off),
+                "{threads}: on {on:?}, off {off:?}"
+            );
         }
     }
 
@@ -1464,12 +1531,14 @@ mod tests {
         w.push(vopc(V_CMPX_EQ_U32, 20, 2));
         w.extend(vop3(V_READLANE, 21, v(3), 20, 0));
         w.push(vop1(V_MOV, 1, 21));
-        let on = super::super::with_snapshot_lane_reads(true, || lowered(&w, 64, true)).expect("lowered");
+        let on = super::super::with_snapshot_lane_reads(true, || lowered(&w, 64, true))
+            .expect("lowered");
         assert_eq!(on.snapshot_reads, 1, "{on:?}");
         let off = lowered(&w, 64, true).expect("lowered");
         assert_eq!(off.snapshot_reads, 0, "{off:?}");
         // (a group of two console waves takes no snapshot)
-        let two = super::super::with_snapshot_lane_reads(true, || lowered(&w, 128, true)).expect("lowered");
+        let two = super::super::with_snapshot_lane_reads(true, || lowered(&w, 128, true))
+            .expect("lowered");
         assert_eq!(two.snapshot_reads, 0, "{two:?}");
     }
 

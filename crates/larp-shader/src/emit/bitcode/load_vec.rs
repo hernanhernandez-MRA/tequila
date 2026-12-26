@@ -16,7 +16,9 @@
 
 use std::collections::BTreeMap;
 
-use super::opt::pressure::{HALF_REG, block_register_peaks, keeps_occupancy, scalar_peak, widening_peaks};
+use super::opt::pressure::{
+    HALF_REG, block_register_peaks, keeps_occupancy, scalar_peak, widening_peaks,
+};
 use super::opt::{Effect, LOADS, WidenTrial};
 use super::{Bin, Cast, Const, Module, Op, Term, TypeDef, V, for_each_operand, pred, successors};
 use crate::emit::shader::{
@@ -669,8 +671,11 @@ impl Module {
         let mut runs = Vec::new();
         let mut guarded = Vec::new();
         let mut peaks: Option<Option<Vec<usize>>> = None;
-        let wide = !tables && wide_requested() && super::d2::d2_opt()
-            && super::d2::deschoist_mode() != Some(crate::emit::by_hash::tune_table::D2DeschoistMode::Off);
+        let wide = !tables
+            && wide_requested()
+            && super::d2::d2_opt()
+            && super::d2::deschoist_mode()
+                != Some(crate::emit::by_hash::tune_table::D2DeschoistMode::Off);
         for (b, block) in self.blocks.iter().enumerate() {
             if !reached[b] || block.body.len() < 2 || (tables && self.whole_quad.contains(&b)) {
                 continue;
@@ -876,8 +881,7 @@ impl Module {
                                 if !run.iter().all(|l| uni.at(V::Inst(l.id), b)) {
                                     continue;
                                 }
-                                let peaks =
-                                    peaks.get_or_insert_with(|| block_register_peaks(self));
+                                let peaks = peaks.get_or_insert_with(|| block_register_peaks(self));
                                 if !long_span_fits(peaks.as_deref(), b, target_dwords as usize) {
                                     continue;
                                 }
@@ -2444,7 +2448,11 @@ mod tests {
             let h = s.root_srv_handle(SLOT_MEMORY);
             let x = thread(&mut s);
             let mask = s.m.i32(12);
-            let bias = if bounded { s.m.bin(b, Bin::And, x, mask) } else { x };
+            let bias = if bounded {
+                s.m.bin(b, Bin::And, x, mask)
+            } else {
+                x
+            };
             let limit = s.m.i32(top);
             let clamp = s.m.bin(b, Bin::Sub, limit, bias);
             for lane in 0..width {
@@ -2464,13 +2472,21 @@ mod tests {
 
     #[test]
     fn carry_select_requires_matching_sum_and_no_wrap() {
-        for (bounded, reversed, merge) in [(true, false, true), (false, false, false), (true, true, false)] {
+        for (bounded, reversed, merge) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
             let mut s = Shader::new(false);
             let b = s.entry;
             let h = s.root_srv_handle(SLOT_MEMORY);
             let x = thread(&mut s);
             let mask = s.m.i32(12);
-            let bias = if bounded { s.m.bin(b, Bin::And, x, mask) } else { x };
+            let bias = if bounded {
+                s.m.bin(b, Bin::And, x, mask)
+            } else {
+                x
+            };
             scalar(&mut s, h, bias);
             let off = s.m.i32(4);
             let sum = s.m.bin(b, Bin::Add, bias, off);
@@ -2552,10 +2568,19 @@ mod tests {
         let half = |regs: usize| regs * HALF_REG;
         assert!(long_span_fits(None, 0, 4));
         assert!(long_span_fits(Some(&[half(30)]), 0, 4));
-        assert!(!long_span_fits(Some(&[half(40)]), 0, 2), "40 -> 41 registers loses warps");
-        assert!(long_span_fits(Some(&[half(57)]), 0, 4), "57 -> 60 stays at 64");
+        assert!(
+            !long_span_fits(Some(&[half(40)]), 0, 2),
+            "40 -> 41 registers loses warps"
+        );
+        assert!(
+            long_span_fits(Some(&[half(57)]), 0, 4),
+            "57 -> 60 stays at 64"
+        );
         assert!(!long_span_fits(Some(&[half(64)]), 0, 2));
-        assert!(long_span_fits(Some(&[half(30), half(64)]), 0, 2), "per block");
+        assert!(
+            long_span_fits(Some(&[half(30), half(64)]), 0, 2),
+            "per block"
+        );
     }
 
     /// A uniform run spread over 100 instructions while `live` other
@@ -2592,7 +2617,10 @@ mod tests {
                 refused += 1;
             }
         }
-        assert!(fitting > 0 && refused > 0, "fitting={fitting} refused={refused}");
+        assert!(
+            fitting > 0 && refused > 0,
+            "fitting={fitting} refused={refused}"
+        );
     }
 
     #[test]
@@ -2870,8 +2898,15 @@ mod tests {
         m.blocks[0].term = Some(Term::Br(b));
         // Reuse the first scalar read's view and overload, with both
         // components demanded at once in the successor.
-        let id = m.blocks[0].body.iter().copied().find(|&i| m.raw_scalar(i).is_some()).unwrap();
-        let Op::Call(f, mut args) = m.insts[id as usize].op.clone() else { unreachable!() };
+        let id = m.blocks[0]
+            .body
+            .iter()
+            .copied()
+            .find(|&i| m.raw_scalar(i).is_some())
+            .unwrap();
+        let Op::Call(f, mut args) = m.insts[id as usize].op.clone() else {
+            unreachable!()
+        };
         let a = m.call(b, V::Func(f), args.clone());
         let x = m.extract(b, a, 0);
         args[2] = m.i32(4);
@@ -2908,7 +2943,11 @@ mod tests {
                 crate::emit::with_e3_load_vec_wide(wide, || {
                     let mut s = Shader::new(false);
                     let b = s.entry;
-                    let h = if uav { s.root_uav_handle(0) } else { s.root_srv_handle(SLOT_MEMORY) };
+                    let h = if uav {
+                        s.root_uav_handle(0)
+                    } else {
+                        s.root_srv_handle(SLOT_MEMORY)
+                    };
                     let zero = s.m.i32(0);
                     let arr = s.m.array(1, s.t.i32);
                     let lds = s.m.global("lds", arr, 3);
@@ -2922,7 +2961,14 @@ mod tests {
                     s.m.terminate(b, Term::Ret);
                     let merged = wide && !uav;
                     assert_eq!(s.m.vectorize_raw_loads(), merged);
-                    assert_eq!(loads(&s.m), if merged { vec![(15, 4)] } else { vec![(1, 4); 4] });
+                    assert_eq!(
+                        loads(&s.m),
+                        if merged {
+                            vec![(15, 4)]
+                        } else {
+                            vec![(1, 4); 4]
+                        }
+                    );
                     assert!(s.m.ssa_check().is_ok());
                 });
             }
@@ -2932,8 +2978,11 @@ mod tests {
     #[test]
     fn wide_shift_guard_requires_uniform_single_use_and_repairs_successor_phis() {
         for (wide, varying, shared, integer) in [
-            (true, false, false, false), (true, false, false, true),
-            (false, false, false, true), (true, true, false, true), (true, false, true, true),
+            (true, false, false, false),
+            (true, false, false, true),
+            (false, false, false, true),
+            (true, true, false, true),
+            (true, false, true, true),
         ] {
             let mut s = Shader::new(false);
             let b = s.entry;
@@ -2948,7 +2997,11 @@ mod tests {
             let cond = s.m.cmp(b, pred::EQ, gid, zero);
             let r = raw(&mut s, h, zero, 1, integer);
             let x = s.m.extract(b, r, 0);
-            let shift = if integer { x } else { s.m.cast(b, Cast::Bitcast, x, s.t.i32) };
+            let shift = if integer {
+                x
+            } else {
+                s.m.cast(b, Cast::Bitcast, x, s.t.i32)
+            };
             if shared {
                 s.m.bin(b, Bin::Add, shift, gid);
             }
@@ -3547,7 +3600,14 @@ mod tests {
         let masked_tid = s.m.bin(b, Bin::And, tid, k12);
         let or_bound = s.m.bin(b, Bin::Or, masked_tid, k4);
         let ubfe0 = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k0, k4, tid]);
-        let ubfe_aligned = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k8, k2, or_bound]);
+        let ubfe_aligned = s.op(
+            b,
+            "tertiary.i32",
+            Attr::ReadNone,
+            i32t,
+            52,
+            &[k8, k2, or_bound],
+        );
         let ubfe_wrap = s.op(b, "tertiary.i32", Attr::ReadNone, i32t, 52, &[k4, k0, tid]);
         let cb = s.op(b, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[tid]);
         let f16 = s.m.f32(1.0f32.to_bits());

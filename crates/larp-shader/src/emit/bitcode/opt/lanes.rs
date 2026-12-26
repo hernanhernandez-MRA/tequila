@@ -42,7 +42,9 @@ thread_local! {
 /// Whether a function reads a fixed lane of its value operand: the lane is
 /// an operand (a constant quad lane, a quad exchange, or a wave lane index).
 fn fixed_lane_read(name: &str) -> bool {
-    let Some(short) = name.strip_prefix("dx.op.") else { return false };
+    let Some(short) = name.strip_prefix("dx.op.") else {
+        return false;
+    };
     let base = short.split('.').next().unwrap_or("");
     matches!(base, "quadReadLaneAt" | "quadOp" | "waveReadLaneAt")
 }
@@ -54,8 +56,11 @@ impl Module {
         let mut loops = vec![Vec::new(); n];
         let mut seen = vec![usize::MAX; n];
         for &header in &tree.order {
-            let tails: Vec<usize> =
-                tree.preds[header].iter().copied().filter(|&p| Self::dominates(&tree.idom, header, p)).collect();
+            let tails: Vec<usize> = tree.preds[header]
+                .iter()
+                .copied()
+                .filter(|&p| Self::dominates(&tree.idom, header, p))
+                .collect();
             if tails.is_empty() {
                 continue;
             }
@@ -88,7 +93,11 @@ impl Module {
         if self.blocks.is_empty() {
             return 0;
         }
-        let reads: Vec<bool> = self.funcs.iter().map(|f| fixed_lane_read(&f.name)).collect();
+        let reads: Vec<bool> = self
+            .funcs
+            .iter()
+            .map(|f| fixed_lane_read(&f.name))
+            .collect();
         if !reads.iter().any(|&r| r) {
             return 0;
         }
@@ -124,11 +133,16 @@ impl Module {
             top.1 = undo.len();
             for k in 0..self.blocks[b].body.len() {
                 let i = self.blocks[b].body[k];
-                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                let Op::Call(f, args) = &self.insts[i as usize].op else {
+                    continue;
+                };
                 if !reads[*f as usize] {
                     continue;
                 }
-                let key = (*f, args.iter().map(|&a| resolve(&repl, a)).collect::<Vec<_>>());
+                let key = (
+                    *f,
+                    args.iter().map(|&a| resolve(&repl, a)).collect::<Vec<_>>(),
+                );
                 match table.get(&key) {
                     Some(&(d, db)) if within(db, b) => {
                         repl[i as usize] = Some(V::Inst(d));
@@ -164,7 +178,14 @@ mod tests {
     fn read(s: &mut Shader, block: usize, x: V, lane: u32) -> V {
         let k = s.m.i32(lane);
         let i32t = s.t.i32;
-        s.op(block, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k])
+        s.op(
+            block,
+            "quadReadLaneAt.i32",
+            Attr::NoUnwind,
+            i32t,
+            122,
+            &[x, k],
+        )
     }
 
     fn store(s: &mut Shader, block: usize, v: V) {
@@ -207,13 +228,18 @@ mod tests {
         let (mut s, again) = diamond(1);
         assert_eq!(s.m.dedup_lane_reads(), 1);
         assert_eq!(calls(&s, "dx.op.quadReadLaneAt.i32"), 1);
-        let V::Inst(again) = again else { unreachable!() };
+        let V::Inst(again) = again else {
+            unreachable!()
+        };
         assert!(!s.m.blocks.iter().any(|b| b.body.contains(&again)));
         // The store under the branch takes the entry block's read.
-        let stored = s.m.blocks[1].body.iter().find_map(|&i| match s.m.insts[i as usize].op {
-            Op::Store(_, v) => Some(v),
-            _ => None,
-        });
+        let stored = s.m.blocks[1]
+            .body
+            .iter()
+            .find_map(|&i| match s.m.insts[i as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            });
         assert!(matches!(stored, Some(V::Inst(i)) if s.m.blocks[0].body.contains(&i)));
     }
 
@@ -253,7 +279,14 @@ mod tests {
         let then = s.m.new_block();
         let c = s.m.cmp(e, super::super::pred::EQ, x, k0);
         s.m.terminate(e, Term::CondBr(c, then, then));
-        let again = s.op(then, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[x]);
+        let again = s.op(
+            then,
+            "waveReadLaneFirst.i32",
+            Attr::NoUnwind,
+            i32t,
+            118,
+            &[x],
+        );
         store(&mut s, then, again);
         s.m.terminate(then, Term::Ret);
         assert_eq!(s.m.dedup_lane_reads(), 0);
