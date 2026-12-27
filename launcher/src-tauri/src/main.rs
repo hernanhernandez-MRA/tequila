@@ -19,6 +19,11 @@ mod platform {
     pub(crate) use windows::dll_search;
 }
 
+#[cfg(not(windows))]
+mod platform {
+    pub(crate) mod linux;
+}
+
 #[cfg(not(test))]
 mod process;
 #[cfg(test)]

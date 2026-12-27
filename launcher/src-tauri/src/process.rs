@@ -1418,6 +1418,16 @@ impl Runner {
     }
 
     fn execute(&self, mut command: Command, mut follow: Option<Follow>, output: &mut Output) -> Result<RunReport> {
+        // On Linux `tequila.exe` is a Windows program: run it under Wine (and gamescope), with the
+        // prefix's drives as its paths and the renderer's environment (platform/linux).
+        #[cfg(not(windows))]
+        {
+            let runner = crate::platform::linux::runner().with_context(|| {
+                "no Wine or Proton found to run tequila.exe: install GE-Proton, or set TEQUILA_WINE / TEQUILA_PROTON"
+            })?;
+            command = crate::platform::linux::wrap(command, &runner)?;
+            output.note(format!("Wine: {} · prefix {}", runner.wine.display(), runner.prefix.display()));
+        }
         let mut active = self.active.lock().unwrap();
         ensure!(!active.cancelled, "Operation canceled");
         let mut child = command.spawn().context("Starting tequila.exe")?;
@@ -1896,6 +1906,7 @@ mod tests {
         assert!(held.take().is_empty());
     }
 
+    #[cfg(windows)]
     #[test]
     fn what_the_native_log_says_decides_the_message() {
         let mut lost = Findings::default();
