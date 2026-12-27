@@ -142,8 +142,14 @@ impl Provided {
     fn has(&self, dll: &str) -> bool {
         let dll = dll.to_lowercase();
         // Names that Windows maps to its own DLLs; there is no such file.
+        #[cfg(windows)]
+        let system = false;
+        // On Linux there is no `WINDIR\System32` to look into for Windows' own DLLs.
+        #[cfg(not(windows))]
+        let system = WINDOWS_DLLS.contains(&dll.as_str());
         dll.starts_with("api-ms-")
             || dll.starts_with("ext-ms-")
+            || system
             || self.mods.contains(&dll)
             || self
                 .folders
@@ -151,6 +157,15 @@ impl Provided {
                 .any(|folder| folder.join(&dll).is_file())
     }
 }
+
+/// Windows' own DLLs that every Windows or Wine install has.
+#[cfg(not(windows))]
+const WINDOWS_DLLS: [&str; 24] = [
+    "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
+    "msvcrt.dll", "ucrtbase.dll", "ole32.dll", "oleaut32.dll", "shell32.dll", "shlwapi.dll",
+    "ws2_32.dll", "version.dll", "winmm.dll", "imm32.dll", "rpcrt4.dll", "secur32.dll",
+    "bcrypt.dll", "crypt32.dll", "winhttp.dll", "dxgi.dll", "xinput1_4.dll", "d3dcompiler_47.dll",
+];
 
 fn provided_dlls(dir: &Path, entries: &[larp_modman::ModEntry]) -> Provided {
     let mut folders = Vec::new();
