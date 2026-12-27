@@ -20,7 +20,8 @@ use anyhow::{Context, Result, bail};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
 
@@ -32,7 +33,10 @@ const DONE: &str = "prepared.txt";
 const LOCK: &str = "preparing.lock";
 const STOP: &str = "preparing.stop";
 /// The lists of the engine's pipelines in the cache: what the native program saw it create, and the classic version.
-const LISTS: [&str; 2] = ["pipelines/pc/created.bin", "pipelines/created-pipelines.bin"];
+const LISTS: [&str; 2] = [
+    "pipelines/pc/created.bin",
+    "pipelines/created-pipelines.bin",
+];
 /// What they grow by in a session that met something new here and there; the program itself sees to that much (some 600 bytes a pipeline).
 pub(super) const LITTLE: u64 = 512 << 10;
 /// What it takes on the cache's disk.
@@ -51,10 +55,25 @@ const IDLE_PRIORITY_CLASS: u32 = 0x40;
 fn name(card: &str, folder: &Path) -> String {
     let file = |name: &str| {
         let is = std::fs::metadata(folder.join(name)).ok();
-        let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
+        let time = is
+            .as_ref()
+            .and_then(|m| {
+                m.modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+            })
+            .map_or(0, |t| t.as_nanos());
         format!("{} {time}", is.map_or(0, |m| m.len()))
     };
-    let of = [card, &folder.to_string_lossy(), &file("render.pack"), &file("render.pipelines"), &file("D3D12/D3D12Core.dll")].join("\n");
+    let of = [
+        card,
+        &folder.to_string_lossy(),
+        &file("render.pack"),
+        &file("render.pipelines"),
+        &file("D3D12/D3D12Core.dll"),
+    ]
+    .join("\n");
     blake3::hash(of.as_bytes()).to_hex().to_string()
 }
 
@@ -78,15 +97,26 @@ impl Job {
     /// `tequila <what>` with this job. The other half is [`Self::read`].
     pub(super) fn command(&self, what: &str) -> Result<Command> {
         let mut other = Command::new(std::env::current_exe()?);
-        other.arg(what).arg(&self.program).arg(self.threads.to_string()).arg(self.log.as_deref().unwrap_or(Path::new("-"))).arg(&self.card).arg(&self.cache);
+        other
+            .arg(what)
+            .arg(&self.program)
+            .arg(self.threads.to_string())
+            .arg(self.log.as_deref().unwrap_or(Path::new("-")))
+            .arg(&self.card)
+            .arg(&self.cache);
         Ok(other)
     }
 
     pub(super) fn read(given: &[PathBuf]) -> Result<Job> {
-        let [program, threads, log, card, cache] = given else { bail!("not such a job: {given:?}") };
+        let [program, threads, log, card, cache] = given else {
+            bail!("not such a job: {given:?}")
+        };
         Ok(Job {
             program: program.clone(),
-            threads: threads.to_string_lossy().parse().context("the number of threads")?,
+            threads: threads
+                .to_string_lossy()
+                .parse()
+                .context("the number of threads")?,
             log: (log != Path::new("-")).then(|| log.clone()),
             card: card.to_string_lossy().into_owned(),
             cache: cache.clone(),
@@ -94,7 +124,9 @@ impl Job {
     }
 
     fn lists(&self) -> impl Iterator<Item = u64> {
-        let all = [self.folder().join(super::making::LIST)].into_iter().chain(LISTS.map(|list| self.cache.join(list)));
+        let all = [self.folder().join(super::making::LIST)]
+            .into_iter()
+            .chain(LISTS.map(|list| self.cache.join(list)));
         all.map(|list| std::fs::metadata(list).map_or(0, |m| m.len()))
     }
 
@@ -106,14 +138,21 @@ impl Job {
     /// (Somebody may have emptied the cache since. The game's program looks closer by itself.)
     pub(super) fn is_done(&self) -> bool {
         let note = std::fs::read_to_string(self.folder().join(DONE)).unwrap_or_default();
-        let known = note.trim().split_once(' ').filter(|(of, _)| *of == name(&self.card, self.folder())).and_then(|(_, bytes)| bytes.parse::<u64>().ok());
+        let known = note
+            .trim()
+            .split_once(' ')
+            .filter(|(of, _)| *of == name(&self.card, self.folder()))
+            .and_then(|(_, bytes)| bytes.parse::<u64>().ok());
         known.is_some_and(|bytes| self.lists().sum::<u64>() <= bytes + LITTLE)
-            && std::fs::metadata(self.cache.join("pipelines/pc/pipelines.list")).is_ok_and(|list| list.len() > 0)
+            && std::fs::metadata(self.cache.join("pipelines/pc/pipelines.list"))
+                .is_ok_and(|list| list.len() > 0)
     }
 
     pub(super) fn no_room(&self) -> Option<String> {
         std::fs::create_dir_all(&self.cache).ok()?;
-        super::room_for(&self.cache, ROOM, "them").err().map(|why| why.to_string())
+        super::room_for(&self.cache, ROOM, "them")
+            .err()
+            .map(|why| why.to_string())
     }
 
     /// `tequila native-prepare`. Without a list of pipelines it has done its work when what needs none is made (`native/`'s `prepare.rs`); that is not
@@ -122,8 +161,23 @@ impl Job {
         let (first, last) = (!self.has_list(), std::cell::Cell::new(Far::default()));
         let whole = self.compile(0, &|far| {
             last.set(far);
-            let Far { missing, made, work, done, .. } = far;
-            println!("{}", step_line(1, 1, PIPELINES, (done.into(), work.into()), (missing > 0).then_some((made.into(), missing.into()))));
+            let Far {
+                missing,
+                made,
+                work,
+                done,
+                ..
+            } = far;
+            println!(
+                "{}",
+                step_line(
+                    1,
+                    1,
+                    PIPELINES,
+                    (done.into(), work.into()),
+                    (missing > 0).then_some((made.into(), missing.into()))
+                )
+            );
             true
         })?;
         let over = whole || first && last.get().all_made();
@@ -136,7 +190,9 @@ impl Job {
     /// `tequila native-later`.
     pub(super) fn behind_the_game(&self) -> Result<i32> {
         // (Another one waits already.)
-        let Some(_lock) = held(&self.folder().join(LOCK)) else { return Ok(0) };
+        let Some(_lock) = held(&self.folder().join(LOCK)) else {
+            return Ok(0);
+        };
         let stop = self.folder().join(STOP);
         let _ = std::fs::remove_file(&stop);
         // The game may start itself again: it is closed when nothing has run for a while.
@@ -145,28 +201,51 @@ impl Job {
             if stop.exists() {
                 return Ok(0);
             }
-            closed = if super::runs(&self.program) { None } else { closed.or_else(|| Some(Instant::now())) };
+            closed = if super::runs(&self.program) {
+                None
+            } else {
+                closed.or_else(|| Some(Instant::now()))
+            };
             std::thread::sleep(Duration::from_secs(1));
         }
         // (`LARP_GAME_DIR`: as the game's program was given it.)
-        let game = PathBuf::from(std::env::var_os("LARP_GAME_DIR").unwrap_or_default()).join(super::GAME);
-        super::make_list(self.folder(), &game, &super::list::lists_in(&self.cache.join("pipelines")));
+        let game =
+            PathBuf::from(std::env::var_os("LARP_GAME_DIR").unwrap_or_default()).join(super::GAME);
+        super::make_list(
+            self.folder(),
+            &game,
+            &super::list::lists_in(&self.cache.join("pipelines")),
+        );
         if !self.has_list() || self.no_room().is_some() {
             return Ok(NOT_ALL);
         }
-        Ok(if self.compile(IDLE_PRIORITY_CLASS, &|_| !stop.exists())? { 0 } else { NOT_ALL })
+        Ok(if self.compile(IDLE_PRIORITY_CLASS, &|_| !stop.exists())? {
+            0
+        } else {
+            NOT_ALL
+        })
     }
 
     /// Has everything compiled that is missing; whether nothing is, afterwards, which is written down then.
     fn compile(&self, priority: u32, look: &dyn Fn(Far) -> bool) -> Result<bool> {
         let mut other = Command::new(&self.program);
-        other.current_dir(self.folder()).env("LARP_PC_RENDER_COMPILE", self.threads.to_string());
+        other
+            .current_dir(self.folder())
+            .env("LARP_PC_RENDER_COMPILE", self.threads.to_string());
         match &self.log {
             Some(log) => other.env("LARP_LOG_FILE", log),
             None => other.env_remove("LARP_LOG_FILE"),
         };
-        other.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW | priority);
-        let of = format!("{} {}", name(&self.card, self.folder()), self.lists().sum::<u64>());
+        other
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | priority);
+        let of = format!(
+            "{} {}",
+            name(&self.card, self.folder()),
+            self.lists().sum::<u64>()
+        );
         let whole = with_sheet(other, look)?;
         if whole {
             super::put(&self.folder().join(DONE), of.as_bytes())?;
@@ -177,12 +256,23 @@ impl Job {
 
 /// Without a window, and with a life of its own.
 pub(super) fn alone(other: &mut Command) -> &mut Command {
-    other.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).env_remove("LARP_LOG_FILE").creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS)
+    other
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("LARP_LOG_FILE")
+        .creation_flags(CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS)
 }
 
 /// The file, open for nobody else until it is dropped.
 fn held(file: &Path) -> Option<File> {
-    OpenOptions::new().write(true).create(true).truncate(false).share_mode(0).open(file).ok()
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(file)
+        .ok()
 }
 
 /// Has the process that works behind the last game stop, if there is one, and waits for it.
@@ -212,6 +302,10 @@ struct Far {
     made: u32,
     work: u32,
     done: u32,
+    /// What nobody may begin without: the work of all of it, and how many of those are not compiled yet.
+    /// (Not read here: the page's layout is the program's, so the fields stand in their places.)
+    early: u32,
+    first: u32,
 }
 
 impl Far {
@@ -224,7 +318,7 @@ impl Far {
 /// The page as `native/`'s `render/prepare.rs` has it: both have to be the same.
 #[repr(C)]
 struct Sheet {
-    far: [AtomicU32; 5],
+    far: [AtomicU32; 7],
     stop: AtomicU32,
     whole: AtomicU32,
     /// The names of the driver's files, which the game's program asks for itself.
@@ -251,19 +345,44 @@ struct Shared {
 
 impl Shared {
     fn new() -> Result<Shared> {
-        let inherited = SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: std::ptr::null_mut(), bInheritHandle: 1 };
+        let inherited = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
         // SAFETY: a plain creation: memory without a file or a name, all noughts.
-        let memory = unsafe { CreateFileMappingW(INVALID_HANDLE_VALUE, &inherited, PAGE_READWRITE, 0, size_of::<Sheet>() as u32, std::ptr::null()) };
+        let memory = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                &inherited,
+                PAGE_READWRITE,
+                0,
+                size_of::<Sheet>() as u32,
+                std::ptr::null(),
+            )
+        };
         if memory.is_null() {
             return Err(std::io::Error::last_os_error()).context("memory for two processes");
         }
         let memory = Handle(memory);
         // SAFETY: a view of all of it.
-        let at = unsafe { MapViewOfFile(memory.0, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size_of::<Sheet>()) }.Value;
+        let at = unsafe {
+            MapViewOfFile(
+                memory.0,
+                FILE_MAP_READ | FILE_MAP_WRITE,
+                0,
+                0,
+                size_of::<Sheet>(),
+            )
+        }
+        .Value;
         if at.is_null() {
             return Err(std::io::Error::last_os_error()).context("memory for two processes");
         }
-        Ok(Shared { memory, at: at.cast() })
+        Ok(Shared {
+            memory,
+            at: at.cast(),
+        })
     }
 
     fn sheet(&self) -> &Sheet {
@@ -272,15 +391,28 @@ impl Shared {
     }
 
     fn far(&self) -> Far {
-        let [looked, missing, made, work, done] = std::array::from_fn(|i| self.sheet().far[i].load(Ordering::Acquire));
-        Far { looked, missing, made, work, done }
+        let [looked, missing, made, work, done, early, first] =
+            std::array::from_fn(|i| self.sheet().far[i].load(Ordering::Acquire));
+        Far {
+            looked,
+            missing,
+            made,
+            work,
+            done,
+            early,
+            first,
+        }
     }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
         // SAFETY: the view made in `new`, once.
-        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.at.cast_mut().cast() }) };
+        unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.at.cast_mut().cast(),
+            })
+        };
     }
 }
 
@@ -292,9 +424,15 @@ fn with_sheet(mut other: Command, look: &dyn Fn(Far) -> bool) -> Result<bool> {
     if own.0.is_null() {
         return Err(std::io::Error::last_os_error()).context("a handle of this process");
     }
-    other.env(SHARED, format!("{},{}", shared.memory.0 as usize, own.0 as usize));
-    let mut other = other.spawn().context("starting the program that makes the pipelines")?;
-    let (mut last, mut heard, mut stopped, mut hung) = (None, Instant::now(), None::<Instant>, false);
+    other.env(
+        SHARED,
+        format!("{},{}", shared.memory.0 as usize, own.0 as usize),
+    );
+    let mut other = other
+        .spawn()
+        .context("starting the program that makes the pipelines")?;
+    let (mut last, mut heard, mut stopped, mut hung) =
+        (None, Instant::now(), None::<Instant>, false);
     let ended = loop {
         if let Some(ended) = other.try_wait()? {
             break ended;
@@ -315,7 +453,10 @@ fn with_sheet(mut other: Command, look: &dyn Fn(Far) -> bool) -> Result<bool> {
     };
     look(shared.far());
     if hung {
-        bail!("nothing was heard of the program that makes the pipelines for {} s", SILENT.as_secs());
+        bail!(
+            "nothing was heard of the program that makes the pipelines for {} s",
+            SILENT.as_secs()
+        );
     }
     if !ended.success() && stopped.is_none() {
         bail!("the program that makes the pipelines ended with {ended}");
@@ -330,14 +471,29 @@ mod tests {
     use std::cell::RefCell;
 
     fn job(at: &Path) -> Job {
-        Job { program: at.join("native/tequila.exe"), threads: 9, log: None, card: "card one".into(), cache: at.join("cache") }
+        Job {
+            program: at.join("native/tequila.exe"),
+            threads: 9,
+            log: None,
+            card: "card one".into(),
+            cache: at.join("cache"),
+        }
     }
 
     #[test]
     fn a_job_comes_through_the_command_line() {
         for log in [None, Some(PathBuf::from("C:/logs/a b.log"))] {
-            let job = Job { log, ..job(Path::new("C:/games")) };
-            let given: Vec<_> = job.command("native-later").unwrap().get_args().skip(1).map(PathBuf::from).collect();
+            let job = Job {
+                log,
+                ..job(Path::new("C:/games"))
+            };
+            let given: Vec<_> = job
+                .command("native-later")
+                .unwrap()
+                .get_args()
+                .skip(1)
+                .map(PathBuf::from)
+                .collect();
             assert_eq!(Job::read(&given).unwrap(), job);
         }
         assert!(Job::read(&[]).is_err());
@@ -354,7 +510,11 @@ mod tests {
         assert!(!job.has_list());
         std::fs::write(at.0.join("cache").join(LISTS[0]), b"VICPSOS1 and more").unwrap();
         assert!(job.has_list());
-        std::fs::write(folder.join(DONE), format!("{} 17", name("card one", &folder))).unwrap();
+        std::fs::write(
+            folder.join(DONE),
+            format!("{} 17", name("card one", &folder)),
+        )
+        .unwrap();
         assert!(!job.is_done());
         std::fs::write(at.0.join("cache/pipelines/pc/pipelines.list"), b"x").unwrap();
         assert!(job.is_done());
@@ -364,7 +524,13 @@ mod tests {
         std::fs::write(at.0.join("cache").join(LISTS[0]), vec![0; 1 << 20]).unwrap();
         assert!(!job.is_done());
         std::fs::write(at.0.join("cache").join(LISTS[0]), b"VICPSOS1 and more").unwrap();
-        assert!(!Job { card: "card two".into(), ..job }.is_done());
+        assert!(
+            !Job {
+                card: "card two".into(),
+                ..job
+            }
+            .is_done()
+        );
         let before = name("card", &folder);
         assert_eq!(before, name("card", &folder));
         assert_ne!(before, name("card, driver 2", &folder));
@@ -375,12 +541,33 @@ mod tests {
     /// The other process of the test below: this test program once more, which does what the game's does with the page.
     #[test]
     fn stands_in_for_the_program_that_compiles() {
-        let Ok(how) = std::env::var("TEQUILA_TEST_COMPILES") else { return };
-        let handle = std::env::var(SHARED).unwrap().split_once(',').unwrap().0.parse::<usize>().unwrap();
+        let Ok(how) = std::env::var("TEQUILA_TEST_COMPILES") else {
+            return;
+        };
+        let handle = std::env::var(SHARED)
+            .unwrap()
+            .split_once(',')
+            .unwrap()
+            .0
+            .parse::<usize>()
+            .unwrap();
         // SAFETY: the handle this process inherited, and a view of all of it.
-        let sheet = unsafe { &*MapViewOfFile(handle as HANDLE, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, size_of::<Sheet>()).Value.cast::<Sheet>() };
+        let sheet = unsafe {
+            &*MapViewOfFile(
+                handle as HANDLE,
+                FILE_MAP_READ | FILE_MAP_WRITE,
+                0,
+                0,
+                size_of::<Sheet>(),
+            )
+            .Value
+            .cast::<Sheet>()
+        };
         for made in 0..=4 {
-            [100, 4, made, 40, made * 10].iter().zip(&sheet.far).for_each(|(n, to)| to.store(*n, Ordering::Release));
+            [100, 4, made, 40, made * 10]
+                .iter()
+                .zip(&sheet.far)
+                .for_each(|(n, to)| to.store(*n, Ordering::Release));
             std::thread::sleep(Duration::from_millis(500));
             if sheet.stop.load(Ordering::Acquire) != 0 {
                 return;
@@ -392,7 +579,12 @@ mod tests {
 
     #[test]
     fn a_start_without_a_list_is_through_when_all_it_found_is_made() {
-        let far = |looked, missing, made| Far { looked, missing, made, ..Far::default() };
+        let far = |looked, missing, made| Far {
+            looked,
+            missing,
+            made,
+            ..Far::default()
+        };
         assert!(far(9, 9, 9).all_made() && far(9, 0, 0).all_made());
         // Broken off, or ended before it had looked.
         assert!(!far(9, 9, 8).all_made() && !far(0, 0, 0).all_made());
@@ -402,13 +594,28 @@ mod tests {
     fn the_other_process_says_how_far_it_is_and_stops_when_asked() {
         let other = |how: &str| {
             let mut other = Command::new(std::env::current_exe().unwrap());
-            other.args(["--exact", "native::prepare::tests::stands_in_for_the_program_that_compiles"]).env("TEQUILA_TEST_COMPILES", how);
+            other
+                .args([
+                    "--exact",
+                    "native::prepare::tests::stands_in_for_the_program_that_compiles",
+                ])
+                .env("TEQUILA_TEST_COMPILES", how);
             other.stdout(Stdio::null()).stderr(Stdio::null());
             other
         };
         let heard = RefCell::new(Vec::new());
         assert!(with_sheet(other("all"), &|far| (heard.borrow_mut().push(far), true).1).unwrap());
-        assert_eq!(heard.borrow().last(), Some(&Far { looked: 100, missing: 4, made: 4, work: 40, done: 40 }));
+        assert_eq!(
+            heard.borrow().last(),
+            Some(&Far {
+                looked: 100,
+                missing: 4,
+                made: 4,
+                work: 40,
+                done: 40,
+                ..Far::default()
+            })
+        );
         assert!(heard.borrow().iter().any(|far| far.made == 2));
         assert!(!with_sheet(other("all"), &|far| far.made < 1).unwrap());
         assert!(with_sheet(other("fails"), &|_| true).is_err());
