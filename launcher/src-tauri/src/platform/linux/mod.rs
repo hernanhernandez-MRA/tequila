@@ -157,10 +157,16 @@ fn gamescope_args() -> Vec<OsString> {
     }
     let size = std::env::var("TEQUILA_GAMESCOPE_SIZE").unwrap_or_else(|_| "1920x1080".into());
     if let Some((w, h)) = size.split_once('x') {
-        args.push("-w".into());
-        args.push(w.into());
-        args.push("-h".into());
-        args.push(h.into());
+        // The gamescope output and its nested window at the size, fullscreen on the host output.
+        for flag in ["-W", "-w"] {
+            args.push(flag.into());
+            args.push(w.into());
+        }
+        for flag in ["-H", "-h"] {
+            args.push(flag.into());
+            args.push(h.into());
+        }
+        args.push("-f".into());
     }
     args.push("--".into());
     args
