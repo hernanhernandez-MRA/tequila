@@ -156,18 +156,38 @@ what it does on Windows: pick the game folder, check the machine, install/verify
 settings, launch, update. Headless CLI pieces already exist (`tequila.exe prepare-shaders`, `config`,
 `native-card`, `native-prepare`).
 
-**Status 2026-12-26 (verified): it already compiles and starts on Linux.**
-- `pnpm install --frozen-lockfile && pnpm run build` in `launcher/` → `launcher/dist` (vite, 0.8 s).
-- `cargo check` / `cargo build` in `launcher/src-tauri/` on Linux: **passes** (25 warnings, mostly
-  dead code the Windows build uses: `game_state.rs`, `discord_rpc.rs`, `process.rs` helpers,
-  `native.rs` process detection). Needs `webkit2gtk-4.1` + `gtk+-3.0` (present on this PC).
-- `tauri::generate_context!` wanted `icons/icon.png` (only `icon.ico` was in the repo): generated
-  `launcher/src-tauri/icons/icon.png` from the 256 px frame of `icon.ico` and added it to
-  `bundle.icon` in `tauri.conf.json` (repo change).
-- `target/debug/tequila-launcher` runs with `WAYLAND_DISPLAY=wayland-1` for 20 s without a crash or
-  output (window opens; the session was locked so it wasn't looked at).
-- What is left is the platform logic below: the `cfg(windows)` blocks that on Linux are either
-  absent or stubbed (DLL search, hardware probing, runtimes destination, process launch).
+**Status 2026-12-26 (second pass, CPU-only work):**
+- **`platform/linux`** (`src/platform/linux/mod.rs`): Wine/Proton runner discovery (`TEQUILA_WINE`,
+  `TEQUILA_PROTON`, newest `GE-Proton*` under Steam's `compatibilitytools.d`, `wine` in PATH),
+  prefix (`TEQUILA_WINEPREFIX`, default `~/.local/share/tequila/wineprefix`), unix→Wine path mapping
+  through `<prefix>/dosdevices/*` (`G:\…`, else `Z:\…`), gamescope wrap (`TEQUILA_GAMESCOPE`,
+  `TEQUILA_VK_DEVICE`, `TEQUILA_GAMESCOPE_SIZE`), and `wrap()` which turns a command built for
+  `tequila.exe` into `gamescope … -- wine <exe> <args, paths as G:\…>` with the renderer's env
+  (`WINEPREFIX`, `WINEDLLPATH`, `PROTONPATH`, `WINEDLLOVERRIDES=d3d12,d3d12core,dxgi=n,b`,
+  `DXVK_CONFIG=dxgi.hideNvidiaGpu=False;dxgi.hideAmdGpu=False`, `LARP_CVV=1`,
+  `LARP_PC_RENDER_SHARED=1`). `process.rs::execute` calls it on `cfg(not(windows))` — so **Play**,
+  **Prepare shaders** and the benchmark now go through Wine.
+- **Host facts on Linux**: `hardware::detect()` reads `nvidia-smi` (GPU, VRAM, driver; the card
+  with the most VRAM wins), falls back to `/proc/driver/nvidia` and `/sys/class/drm`, and builds the
+  OS string from `/etc/os-release` + the kernel release; `config::host_ram()` reads
+  `/proc/meminfo`; `pcsetup::facts()` uses them; `pcsetup::free_gb()` uses `df -Pk`.
+- **Setup checks on Linux** (`run_checks` cfg-split; Windows-only pagefile / NV profile / GPU
+  preference / HAGS skipped): `check_gpu`, `check_driver` (from nvidia-smi's driver version),
+  `check_preset`, `check_game_files`, `check_shader_replace`, `check_memory`, `check_native`, plus
+  two new ones: **`check_wine`** (runner + prefix + gamescope present) and **`check_d3d12`**
+  (stock vkd3d-proton beside `native\tequila.exe`, DXVK `dxgi.dll`, and Agility
+  `D3D12\D3D12Core.dll` must read 1.620 from its `VS_FIXEDFILEINFO`).
+- **Runtimes on Linux**: the existing packages install into the same root (`runtime_dir(larp_exe)`) —
+  the folder `tequila.exe` is in — which is what the native program's `beside()` looks at, so
+  `SDL3.dll`, `fsr/`, `xess/`, `dlss/`, `streamline/`, `mfg/`, `D3D12/D3D12Core.dll` land where the
+  native renderer finds them. New Linux-only runtime `vkd3d` (`runtimes.rs`,
+  `install_linux_d3d`): copies stock `vkd3d-proton/x86_64-windows/{d3d12.dll,d3d12core.dll}` and
+  `dxvk/x86_64-windows/dxgi.dll` from the installed Proton into `native\`.
+- Two Windows-only test cases (`cmd.exe`, a `D:\` path) are gated `#[cfg(windows)]`; the Linux test
+  suite is green (174 passed, 3 ignored) and 3 new tests cover the path mapping and the wrap.
+- Still open: native process detection (`native::running`/`Game` on Linux), updater gating,
+  `tauri.conf.json` bundle targets (deb/appimage), looking at the window in a live session, and
+  the frontend's runtime list showing `vkd3d`.
 
 #### 4.1 Platform split (`platform/`)
 `src-tauri/src/platform/` has only `windows/dll_search.rs`; 31 `cfg(windows)` sites across 15 files
