@@ -16,65 +16,57 @@ use windows::core::{Interface, PCSTR};
 use super::{crash, cvv, driver_profile, sampler_places};
 use crate::d3d::err;
 
-/// What this renderer cannot do without, as far as a device says it can.
-#[derive(Clone, Copy, Debug, Default)]
-struct Can {
-    /// Shader models, 0x66 and so on; the tiers of the rest.
-    model: i32,
-    binding: i32,
-    tiles: i32,
-    mesh: i32,
-    rays: i32,
-    barriers: bool,
-    in_place: bool,
+use cvv::probe::{cards, check, in_turn, listed, name_of, named};
+pub(super) use cvv::probe::{ADAPTER_LUID, luid};
+
+// Darner 667a533 and f45d664 (GPL-3.0-or-later).
+/// AMD's cards by their kind: what their driver is spared goes by that ([`radeon`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Radeon {
+    /// The RX 6000 cards, and those inside a processor of that time.
+    Rdna2,
+    /// The RX 7000 cards for sure.
+    Rdna3,
+    /// Every other.
+    Later,
 }
 
-/// What the device says about one group of what it can; noughts if it does not know the group.
-///
-/// # Safety
-/// `T` is the structure for `group`.
-unsafe fn asked<T: Default>(device: &ID3D12Device, group: D3D12_FEATURE) -> T {
-    let mut said = T::default();
-    // SAFETY: the caller's: a structure of the size the query writes.
-    let known = unsafe { device.CheckFeatureSupport(group, (&raw mut said).cast(), size_of::<T>() as u32) }.is_ok();
-    if known { said } else { T::default() }
+impl Radeon {
+    /// By a card's maker and number.
+    fn of(vendor: u32, device: u32) -> Option<Radeon> {
+        (vendor == 0x1002).then_some(match device {
+            0x744c | 0x747e | 0x73f0 | 0x7480 | 0x7483 | 0x7499 | 0x749f => Radeon::Rdna3,
+            0x73a0..=0x73ff | 0x7420..=0x743f | 0x163f | 0x1435 | 0x1681 | 0x164e | 0x13c0 | 0x1506 => Radeon::Rdna2,
+            _ => Radeon::Later,
+        })
+    }
 }
 
-impl Can {
-    fn of(device: &ID3D12Device, vendor: u32) -> Can {
-        // (This one says how much of what it is asked for there is.)
-        let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
-        // SAFETY: plain queries, each with the structure it is for.
-        unsafe {
-            let known = device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32).is_ok();
-            let plain: D3D12_FEATURE_DATA_D3D12_OPTIONS = asked(device, D3D12_FEATURE_D3D12_OPTIONS);
-            Can {
-                model: if known { model.HighestShaderModel.0 } else { 0 },
-                binding: plain.ResourceBindingTier.0,
-                tiles: plain.TiledResourcesTier.0,
-                mesh: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>(device, D3D12_FEATURE_D3D12_OPTIONS7).MeshShaderTier.0,
-                rays: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>(device, D3D12_FEATURE_D3D12_OPTIONS5).RaytracingTier.0,
-                barriers: asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>(device, D3D12_FEATURE_D3D12_OPTIONS12).EnhancedBarriersSupported.as_bool(),
-                in_place: cvv::there(device, vendor),
-            }
-        }
-    }
+#[cfg(test)]
+thread_local! {
+    /// What [`radeon`] says on this thread (tests).
+    pub(super) static TEST_RADEON: std::cell::Cell<Option<Radeon>> = const { std::cell::Cell::new(None) };
+}
 
-    fn lacks(&self) -> Vec<&'static str> {
-        [
-            (self.model >= D3D_SHADER_MODEL_6_6.0, "programs of shader model 6.6"),
-            (self.binding >= D3D12_RESOURCE_BINDING_TIER_3.0, "room for a million views at once (resource binding tier 3)"),
-            (self.tiles >= D3D12_TILED_RESOURCES_TIER_2.0, "memory filled in piece by piece (tiled resources tier 2)"),
-            (self.mesh >= D3D12_MESH_SHADER_TIER_1.0, "mesh shaders"),
-            (self.rays >= D3D12_RAYTRACING_TIER_1_1.0, "ray tracing out of ordinary programs (DXR 1.1)"),
-            (self.barriers, "enhanced barriers"),
-            (self.in_place, "memory the processor writes in place (is Resizable BAR on in the computer's firmware?)"),
-        ]
-        .into_iter()
-        .filter(|(can, _)| !can)
-        .map(|(_, what)| what)
-        .collect()
+/// Which of AMD's cards the renderer's is, if it is one. (Nobody's until there is one.)
+pub(super) fn radeon() -> Option<Radeon> {
+    #[cfg(test)]
+    if let Some(kind) = TEST_RADEON.get() {
+        return Some(kind);
     }
+    get().and_then(|card| card.radeon)
+}
+
+/// Until a card is chosen, leave the player's setting alone.
+pub(super) fn traces() -> bool {
+    get().is_none_or(|card| card.traces)
+}
+
+pub(super) fn rays_of(device: &ID3D12Device) -> i32 {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: a plain query into our own structure.
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32) }
+        .map_or(0, |()| options.RaytracingTier.0)
 }
 
 /// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has.
@@ -84,6 +76,8 @@ pub(super) struct Card {
     pub(super) memory: u64,
     /// Who made it (PCI's number).
     pub(super) vendor: u32,
+    radeon: Option<Radeon>,
+    traces: bool,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
 }
@@ -198,70 +192,16 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     Some([said.CurrentUsage, said.Budget])
 }
 
-/// The cards of this PC, the one Windows (or the player, in its settings) wants for a game first.
-fn cards() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
-    // SAFETY: plain creations and queries.
-    unsafe {
-        let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err("the list of graphics cards"))?;
-        let all = (0..).map_while(|i| factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE).ok());
-        Ok(all
-            .filter_map(|card| card.GetDesc1().ok().map(|said| (card, said)))
-            // (Windows lists a program that draws on the processor among them.)
-            .filter(|(_, said)| said.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-            .collect())
-    }
-}
-
 /// The card the player chose, by its number among [`listed`]; nought: none.
 static CHOSEN: AtomicUsize = AtomicUsize::new(0);
-/// The same for another process that is to use the same one.
-pub(super) const CHOSEN_BY: &str = "LARP_ADAPTER";
-
 pub(super) fn choose(which: Option<usize>) {
     CHOSEN.store(which.unwrap_or(0), Relaxed);
 }
 
-/// What another process is told of it.
-pub(super) fn chosen() -> Option<String> {
-    Some(CHOSEN.load(Relaxed)).filter(|&n| n > 0).map(|n| format!("#{n}"))
-}
-
-/// Of cards with these names and this much memory, the places of those a player can choose: each name once, and none that has next to nothing of its
-/// own while another has. (From Darner's `adapter.rs`, GPL-3.0-or-later.)
-fn listed(cards: &[(String, u64)]) -> Vec<usize> {
-    const ENOUGH: u64 = 2 << 30;
-    let first = |i: usize| cards[..i].iter().all(|(name, _)| *name != cards[i].0);
-    let large: Vec<_> = (0..cards.len()).filter(|&i| cards[i].1 >= ENOUGH && first(i)).collect();
-    if large.is_empty() { (0..cards.len()).filter(|&i| first(i)).collect() } else { large }
-}
-
-fn named(cards: &[(IDXGIAdapter1, DXGI_ADAPTER_DESC1)]) -> Vec<(String, u64)> {
-    cards.iter().map(|(_, said)| (name_of(said), said.DedicatedVideoMemory as u64)).collect()
-}
-
-fn name_of(said: &DXGI_ADAPTER_DESC1) -> String {
-    String::from_utf16_lossy(&said.Description).trim_end_matches('\0').to_owned()
-}
 
 pub(super) fn names() -> Vec<String> {
     let all = cards().map(|cards| named(&cards)).unwrap_or_default();
     listed(&all).into_iter().map(|i| all[i].0.clone()).collect()
-}
-
-/// The cards in the order they are tried: the chosen one first.
-fn in_turn() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
-    let mut all = cards()?;
-    // (The process that compiles has no settings: it is told.)
-    let told = || std::env::var(CHOSEN_BY).ok()?.trim().trim_start_matches('#').parse().ok();
-    let which = Some(CHOSEN.load(Relaxed)).filter(|&n| n > 0).or_else(told);
-    if let Some(which) = which {
-        let place = which.checked_sub(1).and_then(|n| listed(&named(&all)).get(n).copied());
-        match place {
-            Some(i) => all[..=i].rotate_right(1),
-            None => tracing::warn!("PC renderer: there is no card #{which} on this PC: Windows' choice draws"),
-        }
-    }
-    Ok(all)
 }
 
 /// What is to watch over the device has to be there before it: the debug layer (`LARP_D3D12_DEBUG`) and the record of what the card was at when
@@ -345,9 +285,12 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
 pub(super) fn make() -> Result<(), String> {
     watched();
+    cvv::probe::ask_windows();
     let mut refused = Vec::new();
-    for (card, said) in in_turn()? {
+    let which = Some(CHOSEN.load(Relaxed)).filter(|&n| n > 0);
+    for (card, said) in in_turn(which)? {
         let name = name_of(&said);
+        let id = luid(said.AdapterLuid);
         if said.VendorId == driver_profile::NVIDIA {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(super::unlock::before_the_device);
@@ -360,15 +303,19 @@ pub(super) fn make() -> Result<(), String> {
                 continue;
             }
         };
+        let (can, upload) = match check(&device, &said, cvv::requested()) {
+            Ok(found) => found,
+            Err(why) => {
+                let reason = format!("{name} (LUID {id:016x}) {why}");
+                tracing::warn!("PC renderer: {reason}");
+                refused.push(reason);
+                continue;
+            }
+        };
         super::guard::for_card(said.VendorId, said.DeviceId);
         super::driver::leaves_programs(&device, said.VendorId);
-        let can = Can::of(&device, said.VendorId);
-        let lacks = can.lacks();
-        if !lacks.is_empty() {
-            let advice = if can.in_place { "" } else { cvv::advice(said.VendorId) };
-            refused.push(format!("{name} does not have {}{advice}", lacks.join(", ")));
-            continue;
-        }
+        tracing::info!("PC renderer: {name} (LUID {id:016x}) uses {}", upload.description());
+        cvv::select(upload, &device);
         hear(&device);
         super::ledger::start(&device);
         // (What the game's heaps are made of is opened from here on, before the game has it.)
@@ -384,8 +331,12 @@ pub(super) fn make() -> Result<(), String> {
         };
         super::theirs::for_card(said.VendorId, &name, driver);
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
-        tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
-        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, _samplers: samplers });
+        tracing::info!("PC renderer: the card: {name}, LUID {id:016x}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
+        let radeon = Radeon::of(said.VendorId, said.DeviceId);
+        if let Some(kind) = radeon {
+            tracing::info!("PC renderer: AMD {kind:?} ({:#06x}), using safe ray structure builds", said.DeviceId);
+        }
+        let _ = CARD.set(Card { device, graphics, memory: said.DedicatedVideoMemory as u64, vendor: said.VendorId, radeon, traces: can.traces(), _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -413,19 +364,20 @@ mod tests {
     }
 
     #[test]
-    fn a_card_that_is_not_enough_is_told_all_it_lacks() {
-        assert_eq!(Can::default().lacks().len(), 7);
-        let enough = Can { model: 0x66, binding: 3, tiles: 2, mesh: 10, rays: 11, barriers: true, in_place: true };
-        assert_eq!(enough.lacks(), Vec::<&str>::new());
-        assert_eq!(Can { rays: 10, in_place: false, ..enough }.lacks().iter().map(|l| &l[..6]).collect::<Vec<_>>(), ["ray tr", "memory"]);
-    }
-
-    #[test]
     fn a_player_chooses_among_real_cards() {
         let of = |all: &[(&str, u64)]| listed(&all.iter().map(|&(name, gib)| (name.to_owned(), gib << 30)).collect::<Vec<_>>());
         assert_eq!(of(&[("large", 16), ("in the processor", 0), ("small", 8), ("large", 16)]), [0, 2]);
         assert_eq!(of(&[("in the processor", 0)]), [0]);
         assert!(of(&[]).is_empty());
+    }
+
+    #[test]
+    fn amds_cards_are_told_apart() {
+        let of = |device| Radeon::of(0x1002, device);
+        assert_eq!([0x73df, 0x73ff, 0x73ef].map(of), [Some(Radeon::Rdna2); 3]);
+        assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
+        assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
+        assert_eq!(Radeon::of(0x10de, 0x73df), None);
     }
 
     #[test]
@@ -436,12 +388,24 @@ mod tests {
     }
 
     #[test]
+    fn a_device_redirected_to_another_luid_is_refused() {
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        // SAFETY: a plain query on the test device.
+        let mut id = unsafe { gpu.device.GetAdapterLuid() };
+        id.HighPart ^= 1;
+        let desc = DXGI_ADAPTER_DESC1 { AdapterLuid: id, ..Default::default() };
+        let why = check(&gpu.device, &desc, false).err().expect("wrong adapter");
+        assert!(why.contains(&format!("selected LUID {:016x}", luid(id))));
+    }
+
+    #[test]
     fn the_card_the_tests_draw_with_is_enough() {
+        use cvv::probe::Can;
         if crate::render::testgpu::Gpu::get().is_none() {
             return;
         }
         let all = cards().unwrap();
-        let enough = all.iter().any(|(card, _)| device_of(card).is_ok_and(|device| Can::of(&device, 0).lacks().is_empty()));
-        assert!(enough, "{:?}", all.iter().map(|(card, _)| device_of(card).map(|d| Can::of(&d, 0))).collect::<Vec<_>>());
+        let enough = all.iter().any(|(card, _)| device_of(card).is_ok_and(|device| Can::of(&device, cvv::has(&device)).lacks().is_empty()));
+        assert!(enough, "{:?}", all.iter().map(|(card, _)| device_of(card).map(|d| Can::of(&d, cvv::has(&d)))).collect::<Vec<_>>());
     }
 }

@@ -175,7 +175,7 @@ impl Declared {
         self.first..=self.last
     }
 
-    fn structure(&self) -> bool {
+    pub(crate) fn structure(&self) -> bool {
         self.shape == Some(STRUCTURE)
     }
 

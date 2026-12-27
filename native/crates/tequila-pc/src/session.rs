@@ -24,6 +24,7 @@ fn line(about: &str, text: &str) -> String {
 
 /// A session of this game begins, with the player's things in `data`.
 pub(crate) fn begins(game: &Game, data: &Path) {
+    crate::render::streamline::remembers_in(data);
     head("console", game.model);
     head("title", &format!("{:08X}, storage {}/storage ({} MB)", game.id, data.display(), game.storage_bytes >> 20));
     // (A sum over all of the program takes a moment, for which nobody has to wait.)

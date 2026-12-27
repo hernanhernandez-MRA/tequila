@@ -1,18 +1,22 @@
 //! What is changed in the engine itself, apart from the functions that reached for the console (those are [`crate::render`]'s, [`crate::system`]'s
 //! and the sound's): mistakes of its own that a PC brings out, sizes it has for one screen only, and what the player's settings ask of it.
 //!
-//! All of it is of one build of the game. Every change compares the bytes it replaces first; one that does not fit stops the start, for then the
-//! program is not the one these tables are of.
+//! Every change checks the bytes it replaces in the verified retail image. Optional fixes
+//! warn and leave the original code in place on mismatch. A failed rollback stops startup.
 use std::sync::atomic::AtomicUsize;
 
 use larp_game::hooks::{Function, Hooks};
 
+mod audio_cmd_ring;
 pub mod budget;
+mod buffer_deadline;
+mod bvh_pool;
 mod crashguard;
 pub mod crowds;
 pub mod cutscene_bars;
 pub mod draw_distance;
 pub mod effects;
+pub(crate) mod finer;
 pub mod first_person;
 mod futex;
 mod guards;
@@ -26,6 +30,8 @@ mod node_lock;
 mod node_wait;
 pub(crate) mod jobs;
 pub(crate) mod order;
+mod patch_pair;
+mod phone_exposure;
 pub mod placement;
 mod poolfull;
 #[cfg(test)]
@@ -59,6 +65,12 @@ mod weathers;
 pub mod wide;
 
 pub use small::leave_out_levels;
+
+/// Optional retail fixes apply by default. Explicit switch values use the same
+/// vocabulary and diagnostics as the rest of Native.
+fn enabled(name: &str) -> bool {
+    std::env::var_os(name).is_none() || larp_core::switch::on(name)
+}
 
 /// Where the engine has its functions and data.
 pub fn places() -> Result<&'static Hooks, String> {
@@ -119,6 +131,10 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
     let hooks = places()?;
     // SAFETY: by contract.
     unsafe {
+        audio_cmd_ring::start(crate::title::BUILD, base)?;
+        buffer_deadline::install(crate::title::BUILD, base)?;
+        bvh_pool::install(crate::title::BUILD, base, crate::render::card_memory());
+        phone_exposure::install(crate::title::BUILD, base)?;
         ranges::install(base, hooks)?;
         tables::install(base, hooks)?;
         textures::install(base)?;
@@ -133,6 +149,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
             order::install(base, hooks)?;
         }
         effects::install(base)?;
+        finer::install(base)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;

@@ -55,16 +55,17 @@ impl Samplers {
     }
 }
 
-/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one; so does Tequila's `LARP_ANISO_16=0`). `LARP_ANISO_ALL=1`:
-/// the others, too.
+/// `LARP_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one; so does Tequila's `LARP_ANISO_16=0`). `LARP_ANISO_ALL=0`:
+/// only samplers already asking for anisotropy. Darner 261a761 (GPL-3.0-or-later).
 fn finer() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
-    *SAID.get_or_init(|| {
-        let var = |name| std::env::var(name).ok();
-        let own = var("LARP_ANISO_16").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
-        let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if own { 0 } else { 16 }, |n| n.min(16));
-        (texels, var("LARP_ANISO_ALL").is_some_and(|v| v.trim() == "1"))
-    })
+    *SAID.get_or_init(|| filtering(|name| std::env::var(name).ok()))
+}
+
+fn filtering(var: impl Fn(&str) -> Option<String>) -> (u32, bool) {
+    let own = var("LARP_ANISO_16").is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    let texels = var("LARP_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if own { 0 } else { 16 }, |n| n.min(16));
+    (texels, var("LARP_ANISO_ALL").is_none_or(|v| v.trim() != "0"))
 }
 
 /// What the player wants added to the level of every sampler of surfaces, the bits of it ([`larp_game::settings::Target::MipBias`]).
@@ -184,6 +185,11 @@ mod tests {
             let d = sharpened(plain(&described(filters, makes, compares)), finer);
             (d.Filter, d.MaxAnisotropy)
         };
+        let defaults = filtering(|_| None);
+        assert_eq!(of([1, 1, 2], 0, 0, defaults), (D3D12_FILTER_ANISOTROPIC, 16));
+        assert_eq!(filtering(|k| (k == "LARP_ANISO_ALL").then(|| "0".into())), (16, false));
+        assert_eq!(filtering(|k| (k == "LARP_ANISO_16").then(|| "off".into())), (0, true));
+        assert_eq!(filtering(|k| (k == "LARP_ANISO").then(|| "0".into())), (0, true));
         assert_eq!(of([3, 3, 2], 0, 0, (16, false)), (D3D12_FILTER_ANISOTROPIC, 16));
         assert_eq!(of([3, 3, 2], 0, 0, (0, false)), (D3D12_FILTER_ANISOTROPIC, 1));
         assert_eq!(of([1, 1, 2], 0, 0, (16, false)), (D3D12_FILTER_MIN_MAG_MIP_LINEAR, 1));

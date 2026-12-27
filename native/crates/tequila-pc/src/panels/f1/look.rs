@@ -278,6 +278,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "+light_estimate",
                 "+shadow_lift",
                 "exposure",
+                "color_temperature",
                 "gamma",
                 "+neutral_probe",
                 "+reflection_estimate",
@@ -299,7 +300,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             // Darner's Memory rows: its texture quality is the base's texture
             // detail (one row); the rest from `extra::STARTS`.
             ("look.section.copies", &["+wc_no_back", "+inplace_view", "+soft_views", "+texture_no_wait"]),
-            ("look.section.texture_memory", &["texture_detail", "+texture_pass_budget"]),
+            ("look.section.texture_memory", &["texture_detail", "sharper_textures", "+texture_pass_budget"]),
             ("look.section.ram", &["+ram_trim", "+pipeline_release", "+audio_heap_lock"]),
         ],
     ),
@@ -1085,11 +1086,26 @@ fn tabs(s: &State) -> Vec<Tab> {
         })
         .collect();
     let after_picture = tabs.iter().position(|t| t.name == "look.tab.picture").map_or(1, |i| i+1);
+    // Darner 91a50d0 (GPL-3.0-or-later). These two rows use the same settings.ini
+    // choices as F10 so the two menus cannot overwrite each other's NR settings.
+    let mut nr = Vec::new();
+    for row in neural::rows() {
+        nr.push(Item::Neural(row));
+        let key = match row {
+            "enabled" => "nr_passes",
+            "tone" => "nr_color_tone",
+            _ => continue,
+        };
+        if let Some(o) = find(key) {
+            placed[o] = true;
+            nr.push(Item::Opt(o));
+        }
+    }
     tabs.insert(after_picture, Tab {
         name: "DLSS 5",
         sections: vec![Section {
             title: "Neural rendering",
-            items: neural::rows().map(Item::Neural).collect(),
+            items: nr,
         }],
     });
     // The trainer's tab, after Controls (`super::trainer`).
@@ -1173,7 +1189,8 @@ fn tabs(s: &State) -> Vec<Tab> {
                 section.items.retain(|i|match *i {
                     Item::Opt(o)=>matches!(s.opts[o].def.key,
                         "resolution"|"frame_rate"|"frame_generation"|"reflex"|"upscaler"|"upscaler_mode"|
-                        "upscaler_sharpening"|"texture_detail"|"motion_blur"|"exposure"|"gamma"|"reflection_quality"|"scaling_mode")
+                        "upscaler_sharpening"|"texture_detail"|"sharper_textures"|"motion_blur"|"exposure"|"color_temperature"|
+                        "nr_passes"|"nr_color_tone"|"gamma"|"reflection_quality"|"scaling_mode")
                         && !unused(s,&s.opts[o]),
                     Item::Start(n)=>matches!(super::extra::STARTS[n].key,
                         "picture_preset"|"graphics_preset"|"aspect_ratio"|"ray_tracing"|"ray_reconstruction"|"sharpener"|"shadow_lift"
@@ -3609,8 +3626,8 @@ fn view(s: &State) -> View {
         if let Item::Opt(o)=item {
             let impact=match s.opts[o].def.key {
                 "resolution"|"upscaler_mode"|"scaling_mode"|"reflection_quality"=>Some("High"),
-                "texture_detail"|"motion_blur"|"frame_generation"=>Some("Medium"),
-                "exposure"|"gamma"|"upscaler_sharpening"=>Some("Low"),
+                "texture_detail"|"sharper_textures"|"motion_blur"|"frame_generation"=>Some("Medium"),
+                "exposure"|"color_temperature"|"gamma"|"upscaler_sharpening"=>Some("Low"),
                 _=>None,
             };
             if let Some(cost)=impact {row.push((format!("{cost} cost"),dmenu::Mark::Quiet));}

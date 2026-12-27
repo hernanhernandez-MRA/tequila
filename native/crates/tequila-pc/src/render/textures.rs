@@ -288,7 +288,18 @@ impl Tex {
             });
         }
         if f == 0 {
-            f = self.format;
+            // Nerr 7.1 (7c50a66, GPL-3.0-or-later). Storage may be linear even though the title expects sRGB.
+            static SRGB_DEFAULT: OnceLock<bool> = OnceLock::new();
+            let title_fmt = pc_format(self.title.format);
+            f = if asked == 0 && self.flags & (TARGET | UNORDERED) == TARGET | UNORDERED
+                && let Some(&(_, plain)) = SRGB.iter().find(|&&(srgb, _)| srgb == title_fmt)
+                && *SRGB_DEFAULT.get_or_init(|| super::dlss_inputs::says("LARP_PC_SRGB_DEFAULT_VIEW"))
+            {
+                // The fallback allocation can be typeless. Both defaults must be typed.
+                if unordered { plain } else { title_fmt }
+            } else {
+                self.format
+            };
         }
         if unordered && let Some(&(_, plain)) = SRGB.iter().find(|&&(s, _)| s == f) {
             f = plain;
@@ -1188,6 +1199,29 @@ mod tests {
         assert_eq!([&c.made, &c.again].map(|n| n.load(Relaxed)), [3, 1]);
         let said = gpu.complaints();
         assert!(said.is_empty(), "{}", said.join(" | "));
+    }
+
+    #[test]
+    fn writable_srgb_defaults_to_srgb_for_reading_and_rendering_and_plain_for_uavs() {
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).unwrap();
+        let enabled = super::super::dlss_inputs::says("LARP_PC_SRGB_DEFAULT_VIEW");
+        for (srgb, plain) in [(29, 28), (91, 87)] {
+            let mut t = all.make(Shape::of(&words(3, 32, 32, 1, 1, srgb, 1, TARGET | UNORDERED))).unwrap();
+            let default = if enabled { srgb } else { plain };
+            assert_eq!(t.view_format(0, false, 0), Some(default));
+            assert_eq!(t.view_format(0, true, 0), Some(plain));
+            assert_eq!(t.view(None, false).unwrap().0[0], default);
+            assert_eq!(t.target_view(None, false).unwrap().0[0], default);
+            assert_eq!(t.view_format(plain, false, 0), Some(plain));
+            assert_eq!(t.view_format(srgb, true, 0), Some(plain));
+            // Simulate the driver's allocation fallback for view-format resolution only.
+            t.format = family(plain);
+            t.casts.clear();
+            assert_eq!(t.view_format(0, false, 0), enabled.then_some(srgb));
+            assert_eq!(t.view_format(0, true, 0), enabled.then_some(plain));
+        }
+        assert!(gpu.complaints().is_empty());
     }
 
     /// Every kind of texture the game draws into, made on the card, with views of every kind made of it: the debug layer has no word

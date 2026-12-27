@@ -83,6 +83,8 @@ impl tracing::Subscriber for Print {
 
 /// Places whose changes only warn if they do not fit: each must be another than the program's own.
 const CHANGED: &[(usize, &str)] = &[
+    (0x00B1_8F8C, "texture streaming scale"),
+    (0x04FC_AB68, "texture streaming at speed"),
     (0xDA_B0EE, "a child that is gone"),
     (0xDA_B157, "a child that is gone, the second place"),
     (0x04A9_D780, "repairs"),
@@ -132,6 +134,8 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
     unsafe {
         larp_loader::taken_for_own_program();
         super::threads::recording_threads(laid.base);
+        // Match startup order. The audio queue must coexist with the decoder hooks.
+        tequila_sound::install(laid.base, tequila_sound::Host::default()).unwrap();
         super::install(laid.base).unwrap();
         super::finish(laid.base, &laid.info);
         // Compared with a second one, which nothing has touched.
@@ -139,6 +143,16 @@ fn every_change_of_the_engine_fits_the_program_and_the_others() {
         let at = |base: usize, rva: usize| std::slice::from_raw_parts((base + rva) as *const u8, 10);
         let same: Vec<_> = CHANGED.iter().filter(|(rva, _)| at(laid.base, *rva) == at(own.base, *rva)).collect();
         assert!(same.is_empty(), "not changed: {same:x?}");
+        for (option, sites) in [
+            ("LARP_AUDIO_RING_8", &[0x5CC_ABB0, 0x3A_80B0, 0x3E_1500, 0x4DC_BC10, 0x43A_6B40, 0x43A_F57B][..]),
+            ("LARP_PHONE_EXPOSURE", &[0x3C2_3680, 0x3C3_5F40]),
+            ("LARP_BUFFER_DEADLINE", &[0x142_0E90, 0x259_67D0]),
+        ] {
+            let enabled = if option == "LARP_AUDIO_RING_8" { super::audio_cmd_ring::is_wanted() } else { super::enabled(option) };
+            for &rva in sites {
+                assert_eq!(at(laid.base, rva) != at(own.base, rva), enabled, "{option} at title+{rva:#x}");
+            }
+        }
         let w = super::places().unwrap().weather.unwrap();
         for f in [w.clear_weather_persist, w.update_dynamic, w.update_overtime, w.weather_clock_load] {
             assert_ne!(at(laid.base, f.rva), at(own.base, f.rva), "the weather at +{:#x}", f.rva);

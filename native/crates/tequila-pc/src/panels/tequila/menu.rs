@@ -45,21 +45,16 @@ pub(super) const HDR_FX_PAGE: usize = 1;
 const UNTESTED_PAGE: usize = 2;
 pub(super) const CONTROLS_PAGE: usize = 3;
 /// What Tequila's other way to run the game does not have.
-const NATIVE_PAGE: usize = 4;
+pub(super) const NATIVE_PAGE: usize = 4;
 pub(super) const PAGE_COUNT: usize = 5;
 const PAGE_NAMES: [&str; PAGE_COUNT] = ["Picture", "HDR & FX", "Untested", "Controls", "Native"];
 
 type Pick = Option<usize>;
 
-/// The first-person angle's track, and what puts it back.
+/// All sliders share the same horizontal track and reset button.
 const START: u16 = VALUE_AT;
 const END: u16 = WHEN_AT - 3;
 const RESET: &str = "[Reset]";
-
-struct Slider {
-    row: usize,
-    dragging: bool,
-}
 
 #[derive(Default)]
 pub(super) struct Menu {
@@ -72,7 +67,7 @@ pub(super) struct Menu {
     pub(super) edit: Option<usize>,
     /// While that is tried out at once: what stands in the file.
     tried: Option<(&'static str, Pick)>,
-    slider: Option<Slider>,
+    dragging: bool,
     pub(super) rebind: Option<controls::Rebind>,
     held: u32,
     repeat: Option<(u32, Instant)>,
@@ -80,12 +75,14 @@ pub(super) struct Menu {
     /// A line for the next panel.
     pub(super) note: Option<String>,
     limiter_seen: u64,
+    raw_seen: &'static str,
 }
 
 /// Where Tequila has an option in its menu; new ones stand on the first page.
 fn page_of(def: &Setting) -> usize {
     use larp_game::settings::Page;
     match def.key {
+        "pad_first_person" => return HDR_FX_PAGE,
         "rr_preset" => return PICTURE_PAGE,
         "exposure" | "hdr_brightness_multiplier" | "hdr_peak_nits" => return HDR_FX_PAGE,
         _ => {}
@@ -108,7 +105,7 @@ fn page_of(def: &Setting) -> usize {
 /// The options on a page. (Those that Tequila has in its menu only, for as long as the game runs, stand beside their kin here too.)
 fn on_page(page: usize) -> Vec<Shown> {
     let mut all: Vec<_> = settings::shown().into_iter().filter(|o| !o.def.at_launch() && page_of(o.def) == page).collect();
-    for (key, after) in [("rr_preset", "beer_rr"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
+    for (key, after) in [("pad_first_person", "first_person"), ("rr_preset", "beer_rr"), ("exposure", "hdr_paper_white"), ("hdr_brightness_multiplier", "exposure"), ("hdr_peak_nits", "hdr_brightness_multiplier")] {
         let at = |key: &str| all.iter().position(|o| o.def.key == key);
         if let (Some(from), Some(_)) = (at(key), at(after)) {
             let one = all.remove(from);
@@ -136,7 +133,17 @@ fn label(def: &Setting) -> &'static str {
 
 fn text(o: &Shown, pick: Pick) -> String {
     let target = o.def.target;
+    if o.def.key == "pad_first_person" {
+        return match pick {
+            Some(1) => "Square/X + D-Pad Down",
+            Some(2) => "L3 + R3",
+            Some(3) => "Steam Grip",
+            _ => "Off",
+        }.into();
+    }
     match pick {
+        None if o.def.key == "aim_vignette" => "Follow dark edges".into(),
+        None if matches!(target, Target::Warmth | Target::Darkening | Target::NrColorTone | Target::NrPasses | Target::SharperTextures) => o.usual.clone(),
         None if target == Target::FirstPersonFov => "Game default".into(),
         Some(i) if target == Target::FirstPersonFov => format!("{} deg", o.def.choices[i].text),
         Some(i) if target == Target::Upscaler && o.def.choices[i].text == "off" => "Game Default (TAAU)".into(),
@@ -147,9 +154,31 @@ fn text(o: &Shown, pick: Pick) -> String {
     }
 }
 
+fn has_track(def: &Setting) -> bool {
+    matches!(def.target, Target::FirstPersonFov | Target::Warmth | Target::Darkening | Target::NrColorTone)
+}
+
+/// Slider positions use edit indices. FOV includes the game default on its track.
+/// The percentage tracks reserve reset for the default (custom for darkening).
+fn track_range(def: &Setting) -> (usize, usize) {
+    let first = match def.target {
+        Target::FirstPersonFov => 0,
+        Target::Darkening => 2, // default, custom, 0%, ...
+        _ => 1,
+    };
+    (first, def.choices.len())
+}
+
+fn track_index(o: &Shown, edit: usize) -> usize {
+    if edit == 0 && matches!(o.def.target, Target::Warmth | Target::NrColorTone | Target::NrPasses) {
+        return index(o.def.choices.iter().position(|c| c.text == o.usual));
+    }
+    edit
+}
+
 /// What the player sees at once while he goes through the choices, before one is kept.
 fn previews(def: &Setting) -> bool {
-    matches!(def.target, Target::FirstPersonFov | Target::Exposure) || (def.key == "vignette" && def.when == When::Now)
+    has_track(def) || matches!(def.target, Target::Exposure | Target::SharperTextures) || (def.key == "vignette" && def.when == When::Now)
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
@@ -168,6 +197,55 @@ fn when_said(when: When) -> String {
     }
 }
 
+#[derive(Clone, Copy)]
+enum MaxRt {
+    Pending,
+    Off,
+    Active,
+    Ready,
+    Inactive,
+}
+
+impl MaxRt {
+    fn of(o: &Shown, state: &str) -> Self {
+        // The default and an explicit "off" have the same effect. An edit
+        // still being previewed hasn't changed the saved preference yet.
+        let on = |pick: Pick| pick.is_some_and(|i| o.def.choices[i].value == 1.0);
+        if on(o.running) != on(o.pick) {
+            Self::Pending
+        } else if !on(o.pick) {
+            Self::Off
+        } else if state.starts_with("Active:") {
+            Self::Active
+        } else if state.starts_with("Ready,") {
+            Self::Ready
+        } else {
+            // raw::status reports both startup refusals and temporary pauses.
+            Self::Inactive
+        }
+    }
+
+    fn badge(self) -> (&'static str, Tone) {
+        match self {
+            Self::Pending => ("next start", Tone::Later),
+            Self::Off => ("off", Tone::Dim),
+            Self::Active => ("active", Tone::Now),
+            Self::Ready => ("ready", Tone::Now),
+            Self::Inactive => ("inactive", Tone::Later),
+        }
+    }
+
+    fn effect(self) -> &'static str {
+        match self {
+            Self::Pending => "Change saved for the next launch. The current session is unchanged.",
+            Self::Off => "Max Ray Tracing is off.",
+            Self::Active => "Max Ray Tracing is active in this session.",
+            Self::Ready => "Max Ray Tracing is ready when the scene uses it.",
+            Self::Inactive => "Your preference is saved. Max Ray Tracing needs DLSS and Ray Reconstruction.",
+        }
+    }
+}
+
 /// How an option stands, where somebody can say.
 fn status(o: &Shown) -> String {
     let def = o.def;
@@ -179,8 +257,7 @@ fn status(o: &Shown) -> String {
         Target::Upscaler => upscaler(o),
         Target::FrameGeneration | Target::FrameGenerator => render::generate::status(),
         Target::FrameWarp | Target::FrameWarpReach => render::warp::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale => render::neural::status(),
-        Target::BeerRr => render::raw::status().into(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrPasses | Target::NrColorTone => render::neural::status(),
         Target::PerfAlerts => advisor::status(),
         _ => String::new(),
     }
@@ -305,7 +382,9 @@ impl Menu {
             if self.open {
                 self.show();
             }
-        } else if self.limiter_seen != advisor::generation() {
+        } else if self.limiter_seen != advisor::generation()
+            || (self.page == PICTURE_PAGE && render::raw::armed() && self.raw_seen != render::raw::status())
+        {
             self.show();
         }
         true
@@ -315,7 +394,7 @@ impl Menu {
         self.put_back();
         mnk::set_capturing_rebind(false);
         self.swallow = Some((self.held & by, Instant::now() + SWALLOW_MAX));
-        (self.open, self.edit, self.rebind, self.repeat, self.note, self.slider) = (false, None, None, None, None, None);
+        (self.open, self.edit, self.rebind, self.repeat, self.note, self.dragging) = (false, None, None, None, None, false);
         overlay::hide();
     }
 
@@ -376,6 +455,7 @@ impl Menu {
         } else if act & CONFIRM != 0 {
             match &o.fixed {
                 Some((_, by)) => self.note = Some(format!("Fixed by {by} in the environment: not changed here.")),
+                None if o.def.key == "pad_first_person" || o.def.target == Target::SharperTextures => self.edit = Some(index(o.pick).max(1)),
                 None => self.edit = Some(index(o.pick)),
             }
         } else if act & BACK != 0 {
@@ -385,16 +465,22 @@ impl Menu {
 
     fn adjust(&mut self, o: &Shown, e: usize, act: u32) {
         let n = o.def.choices.len() + 1;
-        if o.def.target == Target::FirstPersonFov {
-            // (A track has ends, and Down is the game's own.)
+        if has_track(o.def) || o.def.target == Target::NrPasses {
+            let (first, last) = track_range(o.def);
+            let at = track_index(o, e);
             match act {
                 _ if act & BACK != 0 => self.leave(),
                 _ if act & CONFIRM != 0 => self.keep(o, pick(e)),
                 _ if act & DOWN != 0 => self.look_at(o, 0),
-                _ if act & LEFT != 0 => self.look_at(o, e.saturating_sub(1)),
-                _ if act & (RIGHT | UP) != 0 => self.look_at(o, (e + 1).min(n - 1)),
+                _ if act & LEFT != 0 => self.look_at(o, at.saturating_sub(1).max(first)),
+                _ if act & (RIGHT | UP) != 0 => self.look_at(o, (at + 1).clamp(first, last)),
                 _ => {}
             }
+        } else if (o.def.key == "pad_first_person" || o.def.target == Target::SharperTextures) && act & DIRECTIONS != 0 {
+            // The default is Off. Show it just once.
+            let count = o.def.choices.len();
+            let step = if act & (UP | LEFT) != 0 { count - 1 } else { 1 };
+            self.look_at(o, 1 + (e.saturating_sub(1) + step) % count);
         } else if act & (UP | LEFT) != 0 {
             self.look_at(o, (e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
@@ -408,6 +494,7 @@ impl Menu {
 
     fn leave(&mut self) {
         self.put_back();
+        self.dragging = false;
         self.edit = None;
     }
 
@@ -424,7 +511,7 @@ impl Menu {
     /// The choice counts, and is written into the file. (If that fails it stays as it was, and can be tried again.)
     fn keep(&mut self, o: &Shown, to: Pick) {
         let was = self.tried.take().map_or(o.pick, |(_, pick)| pick);
-        (self.edit, self.slider) = (None, None);
+        (self.edit, self.dragging) = (None, false);
         if to == was {
             _ = settings::try_pick(o.def.key, was);
             return;
@@ -447,9 +534,20 @@ impl Menu {
         let picture = (picture[0], picture[1]);
         let Some(hit) = overlay::menu_hit(picture, at) else { return };
         match hit {
-            MenuHit::Slider => {
-                if !right && let Some(column) = overlay::menu_slider_column(picture, at, false) {
-                    self.drag(column, true);
+            MenuHit::SliderTrack(slot) | MenuHit::SliderReset(slot) => {
+                if right {
+                    return;
+                }
+                self.leave();
+                let n = self.top[self.page] + slot;
+                let list = on_page(self.page);
+                let Some(o) = list.get(n).filter(|o| has_track(o.def) && o.fixed.is_none()) else { return };
+                (self.cursor[self.page], self.note) = (n, None);
+                if matches!(hit, MenuHit::SliderReset(_)) {
+                    self.keep(o, None);
+                } else if let Some(column) = overlay::menu_slider_column(picture, at, true) {
+                    // Hit testing already identified the row. All tracks use the same horizontal scale.
+                    self.drag(o, column, true);
                 }
             }
             MenuHit::Tab(i) => {
@@ -464,7 +562,7 @@ impl Menu {
                 if to != self.cursor[self.page] {
                     self.leave();
                     (self.note, self.cursor[self.page]) = (None, to);
-                } else if self.slider.as_ref().is_none_or(|s| s.row != to) {
+                } else if !on_page(self.page).get(to).is_some_and(|o| has_track(o.def)) {
                     if self.edit.is_none() {
                         self.act(CONFIRM);
                     }
@@ -482,60 +580,51 @@ impl Menu {
 
     /// The track's mark follows the mouse. `at`: where that is; none: outside.
     pub(super) fn dragged(&mut self, picture: [u32; 2], at: Option<[f32; 2]>, down: bool) {
-        if !self.slider.as_ref().is_some_and(|s| s.dragging) {
+        if !self.dragging {
             return;
         }
-        match at.and_then(|at| overlay::menu_slider_column((picture[0], picture[1]), at, true)) {
-            Some(column) => self.drag(column, down),
-            None => {
-                self.leave();
-                self.slider = None;
-                self.show();
+        let list = on_page(self.page);
+        let current = list.get(self.cursor[self.page]).filter(|o| has_track(o.def) && o.fixed.is_none());
+        let column = at.and_then(|at| overlay::menu_slider_column((picture[0], picture[1]), at, true));
+        if let (Some(o), Some(column)) = (current, column) {
+            if !self.drag(o, column, down) {
+                return;
             }
+        } else {
+            self.leave();
         }
+        self.show();
     }
 
     pub(super) fn drags(&self) -> bool {
-        self.slider.as_ref().is_some_and(|s| s.dragging)
+        self.dragging
     }
 
-    fn drag(&mut self, column: f32, down: bool) {
-        let list = on_page(self.page);
-        let Some((n, o)) = list.iter().enumerate().find(|(_, o)| o.def.target == Target::FirstPersonFov) else { return };
-        let dragging = self.drags();
-        let reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + RESET.len() as f32).contains(&column);
-        let (start, end) = (f32::from(START), f32::from(END));
-        if o.fixed.is_some() || (!dragging && !reset && !(start..=end).contains(&column)) {
-            return;
+    fn drag(&mut self, o: &Shown, column: f32, down: bool) -> bool {
+        let (first, last) = track_range(o.def);
+        let part = ((column - f32::from(START)) / f32::from(END - START)).clamp(0.0, 1.0);
+        let e = first + (part * (last - first) as f32).round() as usize;
+        if self.edit != Some(e) || !self.dragging {
+            self.look_at(o, e);
+        } else if down {
+            return false;
         }
-        (self.cursor[self.page], self.note) = (n, None);
-        if !dragging && reset {
-            self.look_at(o, 0);
-            self.keep(o, None);
-        } else {
-            let part = ((column - start) / (end - start)).clamp(0.0, 1.0);
-            let e = (part * o.def.choices.len() as f32).round() as usize;
-            if self.edit != Some(e) || !dragging {
-                self.look_at(o, e);
-            } else if down {
-                return;
-            }
-            self.slider = Some(Slider { row: n, dragging: down });
-            if !down {
-                self.keep(o, pick(e));
-            }
+        self.dragging = down;
+        if !down {
+            self.keep(o, pick(e));
         }
-        self.show();
+        true
     }
 
     // ---- The panel ------------------------------------------------------------------------------------------------------------------------
 
     pub(super) fn show(&mut self) {
         self.limiter_seen = advisor::generation();
-        overlay::show(if self.page == CONTROLS_PAGE { self.controls_panel() } else { self.panel() });
+        self.raw_seen = if self.page == PICTURE_PAGE { render::raw::status() } else { "" };
+        overlay::show(if self.page == CONTROLS_PAGE { self.controls_panel() } else { self.panel(self.raw_seen) });
     }
 
-    fn panel(&mut self) -> Panel {
+    pub(super) fn panel(&mut self, raw_status: &str) -> Panel {
         let list = on_page(self.page);
         let at = self.cursor[self.page].min(list.len().saturating_sub(1));
         let top = self.top[self.page].min(at);
@@ -554,11 +643,8 @@ impl Menu {
                 continue;
             };
             let edit = self.edit.filter(|_| selected);
-            if o.def.target == Target::FirstPersonFov && o.fixed.is_none() {
+            if has_track(o.def) && o.fixed.is_none() {
                 rows.push(track(o, selected, edit));
-                if self.slider.is_none() {
-                    self.slider = Some(Slider { row: top + slot, dragging: false });
-                }
                 continue;
             }
             let mut spans = vec![span(LABEL_AT, label(o.def), if selected { Tone::Heading } else { Tone::Text })];
@@ -566,8 +652,15 @@ impl Menu {
                 spans.push(span(VALUE_AT, value.clone(), Tone::Fixed));
                 spans.push(span(WHEN_AT, "environment", Tone::Fixed));
             } else {
-                spans.push(span(VALUE_AT, edit.map_or_else(|| text(o, o.pick), |e| format!("< {} >", text(o, pick(e)))), Tone::Value));
-                let (when, tone) = when_text(when_of(o.def));
+                let rt = (o.def.target == Target::BeerRr).then(|| MaxRt::of(o, raw_status));
+                let (when, tone) = rt.map_or_else(|| when_text(when_of(o.def)), MaxRt::badge);
+                let value = match edit {
+                    Some(e) => format!("< {} >", text(o, pick(e))),
+                    // A plain "on" is rendered as "Enabled" in the detail card.
+                    None if matches!(rt, Some(MaxRt::Inactive)) => "Saved on".into(),
+                    None => text(o, o.pick),
+                };
+                spans.push(span(VALUE_AT, value, Tone::Value));
                 spans.push(span(WHEN_AT, when, tone));
             }
             rows.push(row(if selected { Band::Selected } else { Band::Plain }, spans));
@@ -577,7 +670,14 @@ impl Menu {
         rows.extend(wrapped(selected.map_or("", |o| o.def.about), ABOUT_ROWS, Tone::Text));
         let (effect, tone, state) = match selected {
             Some(o) => match (&o.fixed, when_of(o.def)) {
-                (Some((value, by)), _) => (format!("Fixed by {by}={value} in the environment; the file's value is not used."), Tone::Fixed, String::new()),
+                (Some((value, by)), _) => {
+                    let state = if o.def.target == Target::BeerRr { raw_status } else { "" };
+                    (format!("Fixed by {by}={value} in the environment; the file's value is not used."), Tone::Fixed, state.into())
+                }
+                (None, _) if o.def.target == Target::BeerRr => {
+                    let rt = MaxRt::of(o, raw_status);
+                    (rt.effect().into(), rt.badge().1, raw_status.into())
+                }
                 (None, _) if previews(o.def) => ("Preview live. Confirm to save to settings.ini.".into(), Tone::Now, status(o)),
                 (None, when @ When::Start(_)) if o.running != o.pick => {
                     (when_said(when), Tone::Later, format!("This run: {}.", text(o, o.running)))
@@ -587,10 +687,11 @@ impl Menu {
             None => (String::new(), Tone::Dim, String::new()),
         };
         rows.extend(wrapped(&effect, EFFECT_ROWS, tone));
-        rows.push(row(Band::Plain, vec![span(1, self.note.clone().unwrap_or(state), Tone::Later)]));
+        let status_tone = if self.note.is_none() && selected.is_some_and(|o| o.def.target == Target::BeerRr) { tone } else { Tone::Later };
+        rows.push(row(Band::Plain, vec![span(1, self.note.clone().unwrap_or(state), status_tone)]));
         rows.push(rule());
         let hints = match selected {
-            Some(o) if self.edit.is_some() && o.def.target == Target::FirstPersonFov => "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel",
+            Some(o) if self.edit.is_some() && has_track(o.def) => "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel",
             Some(o) if self.edit.is_some() && previews(o.def) => "Left/Right preview   A/Enter keep   B/Esc cancel",
             _ if self.edit.is_some() => "Left/Right choose   A/Enter set   B/Esc cancel",
             _ => "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide",
@@ -600,13 +701,15 @@ impl Menu {
     }
 }
 
-/// The first-person angle: a track from the game's own at its left end to the widest.
+/// Draw the mark at the effective value even when the file says default.
 fn track(o: &Shown, selected: bool, edit: Option<usize>) -> Row {
     let value = edit.map_or(o.pick, pick);
-    let mark = (index(value) * usize::from(u16::MAX) / o.def.choices.len()) as u16;
+    let (first, last) = track_range(o.def);
+    let at = track_index(o, index(value)).saturating_sub(first);
+    let mark = (at * usize::from(u16::MAX) / (last - first)) as u16;
     let spans = vec![
         span(LABEL_AT, o.def.label, if selected { Tone::Heading } else { Tone::Text }),
-        span(21, text(o, value), Tone::Value),
+        span(if o.def.target == Target::FirstPersonFov { 21 } else { 28 }, text(o, value), Tone::Value),
         span(WHEN_AT, RESET, if value.is_some() { Tone::Text } else { Tone::Dim }),
         span(WHEN_AT + 10, "now", Tone::Now),
     ];

@@ -37,6 +37,7 @@ mod saves;
 mod settings;
 mod share;
 mod support;
+mod trophies;
 mod updater;
 
 use std::{
@@ -217,7 +218,7 @@ fn load_bindings(
 ) -> Reply<bindings::BindingsPayload> {
     let _lock = state.settings_io.lock().unwrap();
     let target = bindings::resolve_path(&bindings_path, &game_dir, &state.base);
-    reply(bindings::load(&target))
+    reply(bindings::load(&target, config::third_party_bindings()))
 }
 
 #[tauri::command(async)]
@@ -550,6 +551,44 @@ async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: Pat
     .await
 }
 
+// Previous-install imports from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
+fn launcher_folder() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned))
+}
+
+#[tauri::command]
+async fn inspect_tequila_install(
+    state: State<'_, Launcher>,
+    data_dir: PathBuf,
+    cache_dir: Option<PathBuf>,
+    custom_dir: Option<PathBuf>,
+) -> Reply<migrate::TequilaInstallPreview> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        migrate::inspect_tequila_install(&base, &data_dir, launcher_folder().as_deref(), cache_dir.as_deref(), custom_dir.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn import_from_tequila(
+    state: State<'_, Launcher>,
+    config: Config,
+    source_dir: PathBuf,
+    options: migrate::TequilaImportOptions,
+) -> Reply<migrate::TequilaImportReport> {
+    save_operation(state, SaveAccess::Replace, move |state| {
+        let _settings = state.settings_io.lock().unwrap();
+        let install_dir = launcher_folder();
+        if options.shaders && let Some(install) = &install_dir {
+            native::stop_later(&install.join("native"))?;
+        }
+        migrate::import_from_tequila(&state.base, install_dir.as_deref(), config, &source_dir, &options)
+    })
+    .await
+}
+
 #[tauri::command]
 fn inspect_vodka_profile(
     state: State<'_, Launcher>,
@@ -792,15 +831,18 @@ fn main() {
             list_save_backups,
             restore_save_backup,
             open_saves_folder,
+            inspect_tequila_install,
+            import_from_tequila,
             inspect_vodka_profile,
             import_from_vodka,
             mods::list_mods,
             mods::set_mod_enabled,
-            mods::add_mod,
+            mods::install_mods,
             mods::remove_mod,
             mods::move_mod,
             mods::set_mods_off,
             mods::open_mods_folder,
+            trophies::list_trophies,
             benchmark::benchmark_available,
             benchmark::open_benchmark_results,
             benchmark::latest_benchmark_result,

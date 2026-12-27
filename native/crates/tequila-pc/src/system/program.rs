@@ -329,7 +329,6 @@ unsafe fn read(base: usize) -> Option<Own> {
     let word = |at| read_u32(head, at);
     let long = |at| Some(u64::from(word(at)?) | u64::from(word(at + 4)?) << 32);
     let table = opt + usize::from(half(file + 16)?);
-    let image = Mapped { base, size: word(opt + 56)? };
     let sections: Option<Vec<SectionInfo>> = (0..usize::from(half(file + 2)?))
         .map(|i| {
             let row = table + i * SECTION;
@@ -345,6 +344,15 @@ unsafe fn read(base: usize) -> Option<Own> {
         })
         .collect();
     let mut sections = sections?;
+    // Ememas07/tequila (GPL-3.0-or-later). A compatibility patch for classic mods may shrink
+    // `OptionalHeader.SizeOfImage` back to the original game's size, below `.pcdata`.
+    // Cover the actual section table so `read()` still locates `.pcdata` and imports.
+    let sections_end = sections
+        .iter()
+        .map(|s| s.rva.saturating_add(s.virtual_size.max(s.file_size)))
+        .max()
+        .unwrap_or(0);
+    let image = Mapped { base, size: word(opt + 56)?.max(sections_end) };
     let data = sections.iter().find(|s| s.name.as_bytes() == &DATA[..7])?;
     let kept: Kept = image.word(data.rva)?;
     if kept.magic != MAGIC || kept.sections as usize + 2 != sections.len() {
@@ -433,7 +441,7 @@ mod tests {
         let made = make(original, [7; 32], "Seven (d7)", &windows_has).unwrap();
         println!("from Windows {}, from us {}", made.from_windows, made.from_us);
         assert!(made.from_windows > 0);
-        let path = std::env::temp_dir().join(format!("tequila-program-{}.exe", std::process::id()));
+        let path = std::env::temp_dir().join(format!("tequila-program-{}-{:?}.exe", std::process::id(), std::thread::current().id()));
         std::fs::write(&path, &made.bytes).unwrap();
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         // SAFETY: the flag maps and relocates the image and runs nothing of it.
@@ -506,15 +514,49 @@ mod tests {
         });
     }
 
-    #[test]
-    fn windows_maps_the_program_made_and_everything_is_where_it_says() {
+    fn small_program() -> Vec<u8> {
         // (Not every program has room for one more relocation; the game's exe has.)
         let small = ["csrss.exe", "wuapihost.exe", "xgamecontrol.exe", "tttracer.exe", "setupcl.exe"];
         let fits = small.iter().filter_map(|name| std::fs::read(format!(r"C:\Windows\System32\{name}")).ok()).find(|exe| make(exe, [0; 32], "", &windows_has).is_ok());
-        check(&fits.expect("a program of the system's with room"));
+        fits.expect("a program of the system's with room")
+    }
+
+    #[test]
+    fn windows_maps_the_program_made_and_everything_is_where_it_says() {
+        check(&small_program());
         // A program without the console's ways is left alone: this one is a library.
         assert!(make(&std::fs::read(r"C:\Windows\System32\version.dll").unwrap(), [0; 32], "", &windows_has).is_err());
         assert!(own().is_none(), "the test's own program is not one of ours");
+    }
+
+    #[test]
+    fn read_succeeds_after_size_of_image_shrunk_below_pcdata() {
+        let original = small_program();
+        let info = ImageInfo::parse(&original).unwrap();
+        mapped(&original, |module| {
+            use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+            let base = module as usize;
+            // SAFETY: Windows mapped a readable header page.
+            let head = unsafe { std::slice::from_raw_parts(base as *const u8, 0x1000) };
+            let opt = layout::optional_header_offset(head).unwrap();
+            let size_of_image_off = opt + 56;
+            let orig_size = read_u32(head, size_of_image_off).unwrap();
+            assert!(info.size_of_image < orig_size, "expected expanded SizeOfImage");
+            let mut old = 0u32;
+            // SAFETY: modifying the PE header in our own test copy of the mapped module.
+            unsafe {
+                assert_ne!(VirtualProtect(base as *mut _, 0x1000, PAGE_READWRITE, &mut old), 0);
+                ((base + size_of_image_off) as *mut u32).write_unaligned(info.size_of_image);
+                let mut tmp = 0u32;
+                assert_ne!(VirtualProtect(base as *mut _, 0x1000, old, &mut tmp), 0);
+            }
+            // SAFETY: module is mapped by Windows and section table still covers `.pcdata`.
+            let own = unsafe { read(base) }.expect("read should succeed even when SizeOfImage is shrunk");
+            assert_eq!(own.hash, [7; 32]);
+            assert_eq!(own.info.size_of_image, info.size_of_image);
+            assert_eq!(own.info.entry_rva, info.entry_rva);
+            assert_eq!(own.info.import_count(), info.import_count());
+        });
     }
 
     #[test]

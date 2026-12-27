@@ -116,7 +116,9 @@ impl Bench {
             _ => Some(MODES),
         };
         let tuned: Vec<_> = modes.into_iter().chain(OTHERS).filter(|t| t.values[0].iter().all(|(key, _)| can(key))).collect();
-        let mut fixed = vec![("frame_rate", "unlimited"), ("frame_generation", "off")];
+        // The title needs a positive rate for its game clock. Use the highest menu
+        // choice for the temporary benchmark, without writing the player's settings.
+        let mut fixed = vec![("frame_rate", "240"), ("frame_generation", "off")];
         match goal {
             NATIVE => fixed.push(("upscaler_mode", "native")),
             LOW_LATENCY => fixed.push(("reflex", "on")),
@@ -403,6 +405,27 @@ mod tests {
     }
 
     #[test]
+    fn benchmark_steps_use_choices_accepted_by_the_live_settings_parser() {
+        for goal in 0..GOALS.len() {
+            let mut b = bench(goal, |_| 33.0);
+            assert!(b.fixed.contains(&("frame_rate", "240")));
+            for step in b.steps().into_iter().chain(b.decide().unwrap()) {
+                if let Step::Set(key, value) = step {
+                    assert!(crate::settings::named(&key, &value).unwrap().is_some(), "{key} = {value}");
+                }
+            }
+            // The results contain only the picks, never the temporary frame cap or generation setting.
+            assert!(!b.values(b.picks.as_ref().unwrap()).any(|(key, _)| matches!(key, "frame_rate" | "frame_generation")));
+        }
+        let mut locked = Bench::new(NATIVE, PathBuf::new(), |_| false);
+        locked.takes("0", vec![30.0; 200]);
+        let steps = locked.steps();
+        assert!(!steps.iter().any(|s| matches!(s, Step::Set(..))));
+        assert_eq!(steps.iter().filter(|s| matches!(s, Step::Measure(..))).count(), STOPS.len());
+        assert_eq!(locked.decide().unwrap().iter().filter(|s| matches!(s, Step::Measure(..))).count(), STOPS.len());
+    }
+
+    #[test]
     fn the_best_picture_that_reaches_the_goal_is_picked() {
         // 25 frames a second at first: half the pixels give a third more, and textures nothing.
         let ms = |which| match which {
@@ -439,11 +462,20 @@ mod tests {
         let data = root.join("0000ABCD");
         std::fs::create_dir_all(data.join("saves/a")).unwrap();
         std::fs::write(data.join("saves/a/0"), "one").unwrap();
+        let settings = "frame_rate = 60\nframe_generation = 2x\n";
+        std::fs::write(data.join("settings.ini"), settings).unwrap();
         let to = copy(&data, &data).unwrap().join("0000ABCD");
         assert_eq!(std::fs::read_to_string(to.join("saves/a/0")).unwrap(), "one");
+        // A cancelled run leaves its settings and result in the copy alone.
+        std::fs::write(to.join("settings.ini"), "frame_rate = 240\nframe_generation = off\n").unwrap();
+        std::fs::write(to.join(RESULTS), CANCELLED).unwrap();
+        assert_eq!(std::fs::read_to_string(data.join("settings.ini")).unwrap(), settings);
+        assert!(!data.join(RESULTS).exists());
         // What the run left in the copy is gone the next time, and the player's own is as it was.
         std::fs::write(to.join("saves/a/1"), "two").unwrap();
         copy(&data, &data).unwrap();
+        assert!(!to.join(RESULTS).exists());
+        assert_eq!(std::fs::read_to_string(to.join("settings.ini")).unwrap(), settings);
         assert!(!to.join("saves/a/1").exists() && data.join("saves/a/0").is_file());
         std::fs::remove_file(to.join(COPY)).unwrap();
         assert!(copy(&data, &data).is_err());

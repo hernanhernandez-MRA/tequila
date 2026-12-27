@@ -1,7 +1,8 @@
-// From Tequila's crates/larp-gpu/src/sharpen.rs (GPL-3.0-or-later), as it is there:
+// From Tequila's crates/larp-gpu/src/sharpen.rs (GPL-3.0-or-later), with Darner's HDR CAS highlight bound.
 //
 // rcas, rcas_hdr, rcas_hdr_tile, cas, cas_hdr (.dxbc) are made from it by the compiler the classic version uses when it starts, Windows' own
-// (`D3DCompile` of d3dcompiler_47.dll, cs_5_1, "main", no flags), with SHARPEN_HDR, SHARPEN_CAS and SHARPEN_RCAS_TILE as 0 or 1 in front. dxc's programs
+// (`D3DCompile` of d3dcompiler_47.dll, cs_5_1, "main"), with SHARPEN_HDR, SHARPEN_CAS and SHARPEN_RCAS_TILE as 0 or 1 in front. For cas_hdr use
+// `fxc /WX /T cs_5_1 /E main /D SHARPEN_HDR=1 /D SHARPEN_CAS=1 /D SHARPEN_RCAS_TILE=0 /Fo cas_hdr.dxbc sharpen.hlsl`. dxc's programs
 // (cs_6_0) round a few numbers in a hundred thousand the other way (`the_picture_is_the_classic_versions`).
 //
 // AMD FidelityFX Robust Contrast Adaptive Sharpening (RCAS, ffx_fsr1.h) and
@@ -83,15 +84,16 @@ float3 from_work(float3 t, float max_linear) {
 #if SHARPEN_HDR
     t = max(t, 0.0);
     float tm = max(t.r, max(t.g, t.b));
-    if (tm <= 1e-7) {
-        return float3(0.0, 0.0, 0.0);
-    }
     float u = min(tm, 1.0);
     float m = exp2(u * u * 16.0) - 1.0;
     // Limit overshoot both locally and at the FP16 storage boundary.
+#if SHARPEN_CAS
+    m = min(m, max_linear); // CAS supplies the combined bound in linear light.
+#else
     m = min(m, max_linear * 1.25 + 0.25);
+#endif
     m = min(m, 65504.0);
-    return t * (m / tm);
+    return tm > 1e-7 ? t * (m / max(tm, 1e-7)) : 0.0;
 #else
     return saturate(t);
 #endif
@@ -219,7 +221,15 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 c = to_work(c_lin);
     float3 g = to_work(g_lin);
     float3 i = to_work(i_lin);
-    max_lin = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
+#if SHARPEN_HDR
+    // Darner b71ed85, shaders/cas.hlsl (GPL-3.0-or-later). Only the five cross
+    // taps contribute to the sharpened colour. A bright diagonal must not allow
+    // a white dot. Apply the 5/3 bound in linear light alongside Tequila's
+    // existing limit, keeping the full FP16 range and the result's hue.
+    float cross_limit = max_lin * (5.0 / 3.0);
+    float peak = max(max_lin, max(max(max3(a_lin), max3(c_lin)), max(max3(g_lin), max3(i_lin))));
+    max_lin = min(cross_limit, peak * 1.25 + 0.25);
+#endif
 
     float3 mnRGB = min(min(min(d, e), min(f, b)), h);
     float3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));

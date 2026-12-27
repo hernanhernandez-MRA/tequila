@@ -40,6 +40,7 @@ struct Says {
 
 #[derive(Default)]
 struct Looks {
+    frame: u64,
     last: Counts,
     /// What was there when draws began to wait.
     began: Counts,
@@ -51,9 +52,12 @@ struct Looks {
 
 impl Looks {
     /// One look: what is to be seen now, if anything.
-    fn look(&mut self, now: Counts) -> Option<Says> {
-        // (Of short waits, as there are during play now and then, half of the time has to come together.)
-        let waits = now.standing > 0 || now.waited - self.last.waited >= LOOK.as_micros() as u64 / 2;
+    fn look(&mut self, now: Counts, frame: u64) -> Option<Says> {
+        // Waits add up across recording threads, even while the game runs. Only count consecutive
+        // samples in the same engine frame. Many short waits in one stalled frame still count.
+        let stalled = self.frame == frame;
+        self.frame = frame;
+        let waits = stalled && (now.standing > 0 || now.waited.saturating_sub(self.last.waited) >= LOOK.as_micros() as u64 / 2);
         if waits {
             if self.waits == 0 && self.shown.is_none() {
                 self.began = self.last;
@@ -62,12 +66,15 @@ impl Looks {
         } else {
             (self.waits, self.quiet) = (0, self.quiet + 1);
         }
-        let (compiled, loaded) = (now.compiled - self.last.compiled, now.loaded - self.last.loaded);
+        // The renderer samples made and from_disk separately. Their difference can briefly go backwards.
+        let compiled = now.compiled.saturating_sub(self.last.compiled);
+        let loaded = now.loaded.saturating_sub(self.last.loaded);
         self.last = now;
         if self.waits >= COMES || (self.shown.is_some() && self.quiet < GOES) {
             // (One that takes long counts as compiled: what is there already never does.)
             let builds = if compiled + loaded == 0 { self.shown.is_none_or(|s| s.builds) } else { compiled > 0 };
-            self.shown = Some(Says { builds, done: now.compiled + now.loaded - self.began.compiled - self.began.loaded });
+            let done = (now.compiled + now.loaded).saturating_sub(self.began.compiled + self.began.loaded);
+            self.shown = Some(Says { builds, done });
         } else {
             self.shown = None;
         }
@@ -114,16 +121,19 @@ pub(super) fn at_start() -> bool {
 /// Looks for ever, and shows and hides the window. `each` is asked at every look.
 pub(crate) fn turns(each: &mut dyn FnMut() -> Counts) -> ! {
     let [wanted, _] = asked();
+    let progress = !std::env::var("LARP_PC_PIPELINE_BANNER_PROGRESS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
     let mut looks = Looks::default();
     let mut window: Option<HWND> = None;
     let mut painted = None;
     loop {
         std::thread::sleep(LOOK);
-        let says = looks.look(each()).filter(|_| wanted && in_front());
+        let counts = each();
+        let frame = crate::render::frames::now();
+        let says = looks.look(counts, if progress { frame } else { 0 }).filter(|_| wanted && in_front());
         if let (Some(says), None) = (says, window) {
             window = make();
             painted = None;
-            tracing::info!("the picture waits for pipelines: the player is told so ({} so far)", says.done);
+            tracing::info!(frame, standing = counts.standing, "the picture waits for pipelines: the player is told so ({} so far)", says.done);
         }
         let Some(w) = window else { continue };
         match says {
@@ -209,24 +219,59 @@ mod tests {
         let mut l = Looks::default();
         let quiet = Counts { waited: 9_000_000, compiled: 10, loaded: 50, standing: 0 };
         l.last = quiet;
-        assert_eq!(l.look(quiet), None);
+        assert_eq!(l.look(quiet, 0), None);
         // A short wait, as during play, is not worth a window.
         let waits = Counts { standing: 1, ..quiet };
-        assert_eq!([l.look(waits), l.look(waits), l.look(quiet)], [None; 3]);
+        assert_eq!([l.look(waits, 0), l.look(waits, 0), l.look(quiet, 0)], [None; 3]);
         // A long one is, and what is only given back is not called building.
-        assert_eq!([l.look(waits), l.look(waits), l.look(waits)], [None; 3]);
-        assert_eq!(l.look(Counts { compiled: 13, ..waits }), Some(Says { builds: true, done: 3 }));
-        assert_eq!(l.look(Counts { compiled: 13, loaded: 90, ..waits }), Some(Says { builds: false, done: 43 }));
+        assert_eq!([l.look(waits, 0), l.look(waits, 0), l.look(waits, 0)], [None; 3]);
+        assert_eq!(l.look(Counts { compiled: 13, ..waits }, 0), Some(Says { builds: true, done: 3 }));
+        assert_eq!(l.look(Counts { compiled: 13, loaded: 90, ..waits }, 0), Some(Says { builds: false, done: 43 }));
         // A moment between two waits does not take it away.
         let after = Counts { compiled: 13, loaded: 90, ..quiet };
-        assert!([l.look(after), l.look(after), l.look(after)].iter().all(Option::is_some));
-        assert_eq!(l.look(after), None);
+        assert!([l.look(after, 0), l.look(after, 0), l.look(after, 0)].iter().all(Option::is_some));
+        assert_eq!(l.look(after, 0), None);
         // Many short ones after another count like a long one.
         let mut now = after;
         for n in 1..=COMES {
             now.waited += 200_000;
-            assert_eq!(l.look(now).is_some(), n == COMES);
+            assert_eq!(l.look(now, 0).is_some(), n == COMES);
         }
+    }
+
+    #[test]
+    fn waits_across_moving_frames_are_not_a_frozen_picture() {
+        let mut looks = Looks::default();
+        let mut now = Counts::default();
+        for frame in 1..=20 {
+            now.waited += 200_000;
+            now.standing = frame % 3;
+            now.loaded += 10;
+            assert_eq!(looks.look(now, frame), None);
+        }
+        // One frame really does wait, with several pipelines coming from disk.
+        for n in 1..=COMES {
+            now.loaded += 1;
+            let shown = looks.look(now, 20);
+            assert_eq!(shown, (n == COMES).then_some(Says { builds: false, done: u64::from(n) }));
+        }
+        // Activity on other threads must not keep the warning up once frames resume.
+        for n in 1..=GOES {
+            now.waited += 300_000;
+            assert_eq!(looks.look(now, 20 + u64::from(n)).is_some(), n < GOES);
+        }
+    }
+
+    #[test]
+    fn separately_sampled_cache_counts_can_cross() {
+        let mut looks = Looks::default();
+        let mut now = Counts { compiled: 10, standing: 1, ..Counts::default() };
+        for _ in 0..COMES {
+            looks.look(now, 0);
+        }
+        now.compiled -= 1;
+        now.loaded += 1;
+        assert_eq!(looks.look(now, 0), Some(Says { builds: false, done: 10 }));
     }
 
     #[test]

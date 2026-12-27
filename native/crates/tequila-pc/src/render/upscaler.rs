@@ -113,6 +113,13 @@ pub(super) fn drawn_part() -> Option<f32> {
     (now.who != Who::Own).then(|| f32::from_bits(told.unwrap_or(now.part)))
 }
 
+/// Streaming also needs the render fraction when the title uses its own temporal upscaler.
+pub(crate) fn streaming_part() -> f32 {
+    let Some(now) = *held(&TAKEN) else { return 1.0 };
+    let drawn = DRAWN.load(Relaxed);
+    f32::from_bits(if drawn == 0 || now.who == Who::Own { now.part } else { drawn })
+}
+
 /// The part of the output's width the engine was told to draw, the bits of it (0: it has not asked since the last reset).
 static DRAWN: AtomicU32 = AtomicU32::new(0);
 

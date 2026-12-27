@@ -33,6 +33,7 @@ mod native_actions;
 pub mod pad;
 pub mod pads;
 pub mod pad_bindings;
+pub mod pad_camera;
 mod padlights;
 mod playstation;
 #[cfg(test)]
@@ -77,6 +78,8 @@ pub enum Asked {
     Figures,
     /// First or third person.
     FirstPerson,
+    /// Independent pad shortcut. The choice lasts for this session only.
+    FirstPersonSession,
     Screenshot,
     /// One of the trainer's options, by its name.
     Trainer(&'static str),
@@ -245,6 +248,18 @@ pub fn interface_at(place: [f32; 4]) {
 /// The start screen is answered for the player, until the world is there.
 pub fn answer_start_screen(on: bool) {
     frame::answer_start_screen(on);
+}
+
+/// The pad shortcut must work even when the mouse hooks are disabled.
+fn playing() -> bool {
+    // SAFETY: installed for the verified title, on its input thread.
+    HOST.get().is_some_and(|host| unsafe { mouselook::playing(host.image.base()) })
+}
+
+/// The title is loading or showing its front end, outside the pause menu.
+pub fn on_loading_screen() -> bool {
+    // SAFETY: the host owns the verified image until the program exits.
+    HOST.get().is_some_and(|host| unsafe { mouselook::loading(host.image.base()) })
 }
 
 /// The game stands still: its pause menu or its map is open.

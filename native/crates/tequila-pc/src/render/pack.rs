@@ -42,6 +42,8 @@ const USUAL: u8 = 0;
 const JOINED: u8 = 2;
 /// One half of a mesh and pixel pair that hands its 16-bit values on two to a dword.
 const PACKED: u8 = 3;
+/// Darner a16566f (GPL-3.0-or-later). Form 3 on compute programs only.
+const PLAIN: u8 = 3;
 /// The forms a setting puts in the place of the usual one. `native/docs/MAKING_THE_PACK.md` has which program has which.
 const SECOND: std::ops::RangeInclusive<u8> = 80..=95;
 /// Hands Ray Reconstruction the reflection rays raw: for Max Ray Tracing.
@@ -119,19 +121,24 @@ impl Entry {
     }
 }
 
-/// The code of a program: a DXIL container in the mapped file.
+/// A DXIL container. Mapped programs keep their file alive. Renewed programs live in the executable.
 #[derive(Clone)]
-pub struct Code {
-    map: Arc<Map>,
-    at: usize,
-    len: usize,
+pub struct Code(Source);
+
+#[derive(Clone)]
+enum Source {
+    Mapped { map: Arc<Map>, at: usize, len: usize },
+    Renewed(&'static [u8]),
 }
 
 impl Deref for Code {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.map.bytes()[self.at..self.at + self.len]
+        match &self.0 {
+            Source::Mapped { map, at, len } => &map.bytes()[*at..*at + *len],
+            Source::Renewed(bytes) => bytes,
+        }
     }
 }
 
@@ -181,7 +188,7 @@ impl Pack {
         let file = self.others.as_ref()?.join(format!("{hash:016x}.{}{form}.dxil", name(stage).replace(' ', "-")));
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
-        Some(Code { at: 0, len: map.len, map: Arc::new(map) })
+        Some(Code(Source::Mapped { at: 0, len: map.len, map: Arc::new(map) }))
     }
 
     /// Whether it has a finished program `hash` of `stage`.
@@ -205,7 +212,16 @@ impl Pack {
         }
         let entry = self.entry((hash, stage, USUAL)).ok_or_else(|| format!("no finished {} program {hash:016x} in the pack", name(stage)))?;
         let bindings = self.bindings(entry)?;
-        let code = self.other(hash, stage, "").or_else(|| self.native(hash, stage, NATIVE)).unwrap_or_else(|| self.code(entry));
+        let code = self.other(hash, stage, "").or_else(|| self.native(hash, stage, NATIVE)).unwrap_or_else(|| {
+            // Darner cd1ef4b and 637c992 (GPL-3.0-or-later). Keep swap files, form 83 and explicit exclusions ahead of these.
+            let usual = self.code(entry);
+            if stage == Stage::Compute && !theirs::wanted(hash)
+                && let Some(new) = super::renewed::of(hash, stage, &usual)
+            {
+                return Code(Source::Renewed(new));
+            }
+            usual
+        });
         Ok(Program { code, bindings })
     }
 
@@ -240,15 +256,32 @@ impl Pack {
     /// The code of program `hash` with its 16-bit values packed, where the pack has it so; what it reads stands with the usual form. (Of a folder:
     /// `<hash>.<stage>-packed.dxil`.) None where the title's own runs in the place of one of ours: only ours is there packed.
     pub fn packed(&self, hash: u64, stage: Stage) -> Option<Code> {
-        if theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some() {
+        if stage == Stage::Compute || (theirs::wanted(hash) && self.entry((hash, stage, TITLES)).is_some()) {
             return None;
         }
         let ready = || self.native(hash, stage, NATIVE_PACKED).or_else(|| self.entry((hash, stage, PACKED)).map(|e| self.code(e)));
         self.other(hash, stage, "-packed").or_else(ready)
     }
 
+    /// Darner a16566f and cd1ef4b (GPL-3.0-or-later). On refusal use the original behind a renewed program, or a plain
+    /// alternate of the usual translation. Form 3 is also used for packed mesh/pixel pairs, never interchangeable here.
+    pub(super) fn alternate(&self, hash: u64, stage: Stage, first: &Code) -> Option<Code> {
+        match &first.0 {
+            Source::Renewed(_) => {
+                let usual = self.code(self.entry((hash, stage, USUAL))?);
+                (*usual != **first).then_some(usual)
+            }
+            Source::Mapped { map, at, .. } if stage == Stage::Compute && Arc::ptr_eq(map, &self.map) => {
+                let plain = self.entry((hash, stage, PLAIN))?;
+                let usual = self.entry((hash, stage, USUAL))?;
+                (*at == usual.at + usual.bindings && plain.bindings == 0 && plain.code != 0).then(|| self.code(plain))
+            }
+            _ => None,
+        }
+    }
+
     fn code(&self, entry: &Entry) -> Code {
-        Code { map: self.map.clone(), at: entry.at + entry.bindings, len: entry.code }
+        Code(Source::Mapped { map: self.map.clone(), at: entry.at + entry.bindings, len: entry.code })
     }
 
     /// The keys of its joined programs of `stage`, rising.
@@ -396,6 +429,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn renewed_programs_can_return_to_the_pack() {
+        use super::super::bindings::tests::COMPUTE;
+        let hash = 0x0e90_505e_ff27_4aa4;
+        let new = include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil");
+        let mut old = new.to_vec();
+        old[4] ^= 1; // same declarations, another digest
+        let pack = pack("renewed", &[(hash, 3, USUAL, Data::of(COMPUTE).written(), old.clone())]);
+        let code = pack.program(hash, Stage::Compute).unwrap().code;
+        assert_eq!(&*code, new);
+        assert_eq!(&*pack.alternate(hash, Stage::Compute, &code).unwrap(), &old);
+    }
+
+    #[test]
     fn a_second_form_has_bindings_of_its_own() {
         let words = |n| Data::of(PIXEL).with_words(n).written();
         let programs = [(7, 2, 0, words(3), b"usual".to_vec()), (7, 2, 16, vec![], b"skipped".to_vec()), (7, 2, REFLECTIONS, words(6), b"raw".to_vec())];
@@ -411,6 +457,7 @@ pub(crate) mod tests {
         let words = Data::of(PIXEL).with_words(3).written();
         let pack = pack("packed", &[(7, 2, USUAL, words.clone(), b"usual".to_vec()), (7, 2, PACKED, vec![], b"packed".to_vec()), (8, 2, USUAL, words, b"usual".to_vec())]);
         assert_eq!((&pack.find(7, Stage::Pixel).unwrap().code[..], &pack.packed(7, Stage::Pixel).unwrap()[..]), (&b"usual"[..], &b"packed"[..]));
+        assert!(pack.alternate(7, Stage::Pixel, &pack.program(7, Stage::Pixel).unwrap().code).is_none());
         assert!(pack.packed(8, Stage::Pixel).is_none() && pack.packed(7, Stage::Quad).is_none());
         assert_eq!((pack.programs().count(), pack.seconds().count()), (2, 0));
     }

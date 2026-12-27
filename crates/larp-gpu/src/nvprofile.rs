@@ -332,9 +332,14 @@ fn next_dxcache_max(before: Option<u32>) -> Option<u32> {
 }
 
 /// Isolated per-app DXCache directory under `%LOCALAPPDATA%\larp\dxcache`.
-/// Returns `None` when `LARP_CACHE_DIR` is set (so preset/benchmark runs leave
+/// Without an explicit path, skip when `LARP_CACHE_DIR` is set (so preset/benchmark runs leave
 /// the driver's disk cache alone) or when `LOCALAPPDATA` is unset/empty.
-fn dxcache_dir(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+fn dxcache_dir(dxcache_override: Option<PathBuf>, var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    // An elevated helper can be running under a different account. Its environment
+    // cannot tell us where the launching user keeps the cache.
+    if dxcache_override.is_some() {
+        return dxcache_override;
+    }
     if var("LARP_CACHE_DIR").is_some() {
         return None;
     }
@@ -471,7 +476,25 @@ fn check_fixed_drive(drive: char) -> Result<(), String> {
     Ok(())
 }
 
-fn prepare_dxcache_dir(path: &Path) -> Result<String, String> {
+/// An `explicit` directory comes from the caller's profile while this process may
+/// be elevated: use it only if it exists, and never create anything there. Links
+/// are resolved (AppData may be redirected) and the checks apply to the target.
+fn prepare_dxcache_dir(path: &Path, explicit: bool) -> Result<String, String> {
+    if explicit {
+        if !path.is_absolute() {
+            return Err(format!("DXCache directory {} is not absolute", path.display()));
+        }
+        let real = std::fs::canonicalize(path)
+            .map_err(|e| format!("DXCache directory {} must already exist: {e}", path.display()))?;
+        if !real.is_dir() {
+            return Err(format!("DXCache directory {} is not a folder", path.display()));
+        }
+        let real = real.to_str().ok_or("resolved DXCache directory path is not valid Unicode")?;
+        let (normalized, drive) = normalize_dxcache_dir(real)?;
+        ensure_outside_repo(Path::new(&normalized))?;
+        check_fixed_drive(drive)?;
+        return Ok(normalized);
+    }
     let abs = std::path::absolute(path).map_err(|e| format!("resolving DXCache directory {}: {e}", path.display()))?;
     let abs = abs.to_str().ok_or("resolved DXCache directory path is not valid Unicode")?;
     let (normalized, drive) = normalize_dxcache_dir(abs)?;
@@ -530,7 +553,7 @@ fn set_wstring(api: &Api, session: Handle, profile: Handle, id: u32, value: &str
 
 /// Ensures the shader heap (2048 MiB) and isolated 16 GiB DXCache settings are
 /// in this program's profile (the module's comment), through `api`.
-fn write(api: &Api) -> Result<Done, Refused> {
+fn write(api: &Api, dxcache_override: Option<PathBuf>) -> Result<Done, Refused> {
     let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
@@ -590,9 +613,11 @@ fn write(api: &Api) -> Result<Done, Refused> {
         changed = true;
     }
 
-    let dxcache = match dxcache_dir(|name| std::env::var_os(name)) {
-        Some(dir) => match prepare_dxcache_dir(&dir) {
+    let explicit = dxcache_override.is_some();
+    let dxcache = match dxcache_dir(dxcache_override, |name| std::env::var_os(name)) {
+        Some(dir) => match prepare_dxcache_dir(&dir, explicit) {
             Ok(normalized) => Some(normalized),
+            Err(why) if explicit => return Err(why.into()),
             Err(why) => {
                 tracing::warn!(%why, "NVIDIA DXCache: left as it is");
                 None
@@ -646,6 +671,10 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
+    ensure_with_dxcache(None)
+}
+
+fn ensure_with_dxcache(dxcache_override: Option<PathBuf>) -> Outcome {
     // GPU unit tests can create a real host. Keep the test executable out
     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
     if cfg!(test) {
@@ -658,7 +687,7 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api) {
+    match write(&api, dxcache_override) {
         Ok(done) if !done.changed => Outcome::Set(done.now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
@@ -722,8 +751,13 @@ pub(crate) fn apply() {
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
 /// driver settings).
 pub fn command() -> i32 {
+    command_with_dxcache(None)
+}
+
+/// Apply the profile for the calling user's DXCache even when UAC changes accounts.
+pub fn command_with_dxcache(dxcache_override: Option<PathBuf>) -> i32 {
     let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure() {
+    match ensure_with_dxcache(dxcache_override) {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
@@ -808,17 +842,26 @@ mod tests {
     }
 
     #[test]
+    fn explicit_dxcache_uses_the_callers_path_across_elevation() {
+        let caller = PathBuf::from(r"C:\Users\User A\AppData\Local\larp\dxcache");
+        let elevated = [("LOCALAPPDATA", r"C:\Users\AdminB\AppData\Local"), ("LARP_CACHE_DIR", "other")];
+        assert_eq!(dxcache_dir(Some(caller.clone()), env(&elevated)), Some(caller.clone()));
+        assert_eq!(dxcache_dir(Some(caller.clone()), env(&[])), Some(caller));
+        assert_eq!(dxcache_dir(None, env(&elevated)), None);
+    }
+
+    #[test]
     fn dxcache_dir_uses_isolated_localappdata_and_respects_larp_cache_dir() {
         let local = [("LOCALAPPDATA", r"C:\fixture\AppData\Local")];
         assert_eq!(
-            dxcache_dir(env(&local)),
+            dxcache_dir(None, env(&local)),
             Some(PathBuf::from(r"C:\fixture\AppData\Local").join("larp").join("dxcache"))
         );
         let preset = [("LOCALAPPDATA", r"C:\fixture\AppData\Local"), ("LARP_CACHE_DIR", r"D:\bench\cache")];
-        assert_eq!(dxcache_dir(env(&preset)), None);
-        assert_eq!(dxcache_dir(env(&[("LARP_CACHE_DIR", "")])), None);
-        assert_eq!(dxcache_dir(env(&[])), None);
-        assert_eq!(dxcache_dir(env(&[("LOCALAPPDATA", "")])), None);
+        assert_eq!(dxcache_dir(None, env(&preset)), None);
+        assert_eq!(dxcache_dir(None, env(&[("LARP_CACHE_DIR", "")])), None);
+        assert_eq!(dxcache_dir(None, env(&[])), None);
+        assert_eq!(dxcache_dir(None, env(&[("LOCALAPPDATA", "")])), None);
     }
 
     #[test]
@@ -892,5 +935,33 @@ mod tests {
     fn ensure_outside_repo_rejects_worktree_path() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("dxcache");
         assert!(ensure_outside_repo(&inside).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_dxcache_dir_is_resolved_but_never_created() {
+        let root = std::env::temp_dir().join(format!("larp-dxcache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let missing = root.join("missing");
+        assert!(prepare_dxcache_dir(&missing, true).is_err());
+        assert!(!root.exists());
+        assert!(prepare_dxcache_dir(Path::new("relative"), true).is_err());
+
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(prepare_dxcache_dir(&file, true).is_err());
+        let expected = prepare_dxcache_dir(&real, true).unwrap();
+        assert!(!expected.starts_with(r"\\"));
+
+        // A redirected folder keeps working: the driver gets the real target.
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"]).arg(&link).arg(&real).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert_eq!(prepare_dxcache_dir(&link, true).unwrap(), expected);
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

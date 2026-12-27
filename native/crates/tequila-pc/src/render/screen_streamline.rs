@@ -311,7 +311,8 @@ impl Through {
     pub(super) fn begins(&mut self, request: (u32, Generator), looked: bool, window: usize) -> Turn {
         let number = reflex::present_prepare();
         let (_, stalled) = self.flow.pace.frame(Instant::now());
-        let regained = self.flow.recovery.focus(in_front(window));
+        let front = in_front(window);
+        let regained = self.flow.recovery.focus(front);
         // (Whatever ends this early leaves the next frame without one before it.)
         let earlier = self.flow.earlier.take().filter(|_| !stalled && !regained);
         let count = generate::wanted_by(request).unwrap_or(0);
@@ -320,7 +321,11 @@ impl Through {
         // (Frame Warp takes what is left. If it is off, nobody is to find it behind a later frame.)
         let kept = if taken || !warp::wanted() { generate::take() } else { None };
         let frame = kept.filter(|k| taken && k.moves).and_then(|k| k.view.map(|view| (k, view)));
-        let does = self.flow.decides(Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, regained });
+        let mut does = self.flow.decides(Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, regained });
+        // Darner 772a180 (GPL-3.0-or-later). Still draw and warp the real frame, but leave Streamline untagged until the world settles.
+        if frame.is_some() && number != 0 && !streamline::settled(front) {
+            does = Does::Alone(Why::Waits);
+        }
         if does == Does::Alone(Why::NoNumber) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("frame generation: a frame has no number of Reflex's: Streamline makes nothing of such ones"));
@@ -354,6 +359,10 @@ impl Through {
             warp.before_generated(device, list, turned, inputs, view, reset, apart, keeps)
         });
         let picture = Part { texture: own.as_ref().unwrap_or(picture.texture), ..picture };
+        if turn.does == Does::Alone(Why::Waits) && !streamline::ready_for_tags() {
+            keeps.push(Box::new((inputs.copies.clone(), own.clone())));
+            return own;
+        }
         let told: Result<(), String> = self.bare(device, canvas.size, format).and_then(|bare| {
             if !streamline::set_constants(turn.number, &Constants::of(&inputs.said, view, turn.earlier.as_ref().filter(|_| !reset))) {
                 return Err("the camera".into());
@@ -439,10 +448,18 @@ impl Through {
         if self.flow.ends(refused || !well) {
             streamline::leave(&format!("{ENOUGH} frames in a row were {}", if well { "refused" } else { "not shown" }));
         }
-        let Some(turn) = turn else { return 0 };
+        let Some(turn) = turn else {
+            if well {
+                streamline::presented(false);
+            }
+            return 0;
+        };
         let (now, makes) = (Instant::now(), turn.makes() && well);
         let state = if makes { streamline::dlssg_state() } else { None };
         let (status, shown) = state.map_or((u32::MAX, 1), |(status, shown, _)| (status, shown));
+        if well {
+            streamline::presented(makes && status == 0);
+        }
         // (What came before says nothing of this present.)
         let known = self.flow.on;
         let generated = self.flow.counts(makes, shown);

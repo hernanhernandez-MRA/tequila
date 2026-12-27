@@ -111,6 +111,8 @@ struct Heap {
     /// Kept: its mapping is where the processor writes.
     _whole: ID3D12Resource,
     cpu: usize,
+    /// Whether the heap is local, including the result of any NVAPI fallback.
+    local: bool,
 }
 
 /// A heap by its number.
@@ -315,6 +317,8 @@ pub(crate) struct Counts {
     pub(crate) given_back: AtomicU64,
     /// Bytes in heaps now, and at the most.
     pub(crate) heaps: AtomicU64,
+    /// Actual VRAM allocations, excluding L0 fallbacks.
+    local: AtomicU64,
     pub(crate) heaps_most: AtomicU64,
     pub(crate) heaps_gone: AtomicU64,
     /// Heaps made ahead, and by whoever needed one at once.
@@ -1168,6 +1172,10 @@ impl Space {
     }
 
     fn let_heaps_go(&self, gone: Vec<Heap>) {
+        let local = gone.iter().filter(|heap| heap.local).count() as u64;
+        if local != 0 {
+            self.counts.local.fetch_sub(HEAP * local, Relaxed);
+        }
         self.counts.heaps.fetch_sub(HEAP * gone.len() as u64, Relaxed);
         self.counts.heaps_gone.fetch_add(gone.len() as u64, Relaxed);
     }
@@ -1350,7 +1358,7 @@ impl Space {
         let own = tiles - card;
         let heaps = self.in_a_row(card * GRANULE, own * GRANULE)?;
         let cpu = heaps[0].1.cpu;
-        let on_card = if heaps.len() == 2 || own == 0 { card * GRANULE } else { 0 };
+        let on_card = if heaps[0].1.local { card * GRANULE } else { 0 };
         let copy = (own != 0).then(|| self.heap(own * GRANULE)).transpose()?;
         // SAFETY: two mappings that stay (below), on 64 KiB each; memory of a new heap is nought.
         let cached = copy.as_ref().map(|c| unsafe { Cached::new(cpu + (card * GRANULE) as usize, c.cpu, (own * GRANULE) as usize) });
@@ -1494,6 +1502,8 @@ impl Space {
                 }
                 others.push((a, b));
             }
+            let local = others.iter().filter(|(a, _)| a.local).count() as u64;
+            self.counts.local.fetch_sub(card * local, Relaxed);
             self.counts.heaps.fetch_sub((card + own) * others.len() as u64, Relaxed);
             if let Some(found) = found {
                 return Ok(found);
@@ -1516,14 +1526,15 @@ impl Space {
         let mut whole: Option<ID3D12Resource> = None;
         // SAFETY: plain creations; the whole heap as one buffer gives the processor's address of it, mapped for good.
         unsafe {
-            let heap = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
-                cvv::heap(&self.device, &desc)?
+            // Ememas07/tequila (GPL-3.0-or-later). Never pin an L0 fallback as local VRAM.
+            let (heap, local) = if properties.Type == D3D12_HEAP_TYPE_GPU_UPLOAD {
+                cvv::heap_with_location(&self.device, &desc)?
             } else {
                 let mut heap: Option<ID3D12Heap> = None;
                 self.device.CreateHeap(&desc, &mut heap).map_err(err("a heap"))?;
-                heap.ok_or("no heap")?
+                (heap.ok_or("no heap")?, properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0)
             };
-            if properties.MemoryPoolPreference != D3D12_MEMORY_POOL_L0 {
+            if local {
                 card::stays(&self.device, &heap, false);
             }
             self.device
@@ -1534,7 +1545,10 @@ impl Space {
             whole.Map(0, None, Some(&mut cpu)).map_err(err("a heap's mapping"))?;
             let now = self.counts.heaps.fetch_add(bytes, Relaxed) + bytes;
             self.counts.heaps_most.fetch_max(now, Relaxed);
-            Ok(Heap { heap, _whole: whole, cpu: cpu as usize })
+            if local {
+                self.counts.local.fetch_add(bytes, Relaxed);
+            }
+            Ok(Heap { heap, _whole: whole, cpu: cpu as usize, local })
         }
     }
 
@@ -1604,9 +1618,9 @@ impl Space {
         Ok(())
     }
 
-    /// Bytes of the heaps, without what of the frames' data lies in ordinary memory.
+    /// Local heap bytes, including those awaiting mapper completion.
     pub(super) fn bytes_on_card(&self) -> u64 {
-        self.counts.heaps.load(Relaxed).saturating_sub(self.arena.get().map_or(0, |b| b.len - b.on_card))
+        self.counts.local.load(Relaxed)
     }
 
     /// The counters in one line.
@@ -2013,7 +2027,9 @@ mod tests {
         assert!(gpu.read_buffer(window, at + 50_000, 70_000) == bytes[7..70_007], "the card read something else afterwards");
         // SAFETY: as above.
         assert!(unsafe { std::slice::from_raw_parts((own + 50_000) as *const u8, 70_000) } == &bytes[7..70_007], "the processor read something else");
-        assert_eq!(space.arena.get().map(|b| b.on_card), Some(100 << 17), "the two heaps do not lie in a row");
+        let local = cvv::on_card(&gpu.device);
+        assert_eq!(space.arena.get().map(|b| b.on_card), Some(if local { 100 << 17 } else { 0 }));
+        assert_eq!(space.bytes_on_card(), if local { len } else { 0 });
         // All of it to be read, or nothing: one kind of memory.
         for read in [0, len] {
             let space = Space::new(&gpu.device).expect("the space");
@@ -2022,7 +2038,7 @@ mod tests {
             // SAFETY: as above.
             assert_eq!(unsafe { (last as *mut u32).write(77); space.written_back(last, 4) }, read == 0);
             let (window, at) = space.place(address + len - 4).expect("a window");
-            assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(read)));
+            assert_eq!((gpu.read_buffer(window, at, 4), space.arena.get().map(|b| b.on_card)), (vec![77, 0, 0, 0], Some(if local { read } else { 0 })));
         }
         assert_eq!(gpu.complaints(), Vec::<String>::new());
     }

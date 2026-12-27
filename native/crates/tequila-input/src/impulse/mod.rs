@@ -6,12 +6,13 @@
 //! - right: wheelspin, sliding sideways, a pulse at each upshift (guessed from the speed), the shake of a damaged engine;
 //! - both: a short pulse on impacts and landings.
 //!
-//! The four motors go out through Windows.Gaming.Input every 12 ms while exactly one Xbox pad is there; otherwise the grips stay with whoever
+//! The four motors go out through Windows.Gaming.Input at most every 20 ms while exactly one Xbox pad is there; otherwise the grips stay with whoever
 //! reads the pads ([`crate::pads`]). Bluetooth pads may not show Windows their trigger motors. What the vehicle does is read by the program
 //! around us, on the game's script thread ([`vehicle`]).
 //!
 //! `LARP_IMPULSE_TRIGGERS=0`: off. `LARP_IMPULSE_WHEELS=0`: slip guessed from the body's speed. `LARP_IMPULSE_GAIN` (0 to 2, 1): how strong.
 //! `LARP_IMPULSE_TEST=1`: the motors one after the other, over and over.
+//! Xbox impulse trigger tuning and vibration scheduling adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, PoisonError};
@@ -25,8 +26,10 @@ use crate::{frame, pads};
 
 mod wheels;
 
-/// The output period (about 80 Hz) and how often the pad is looked for.
-const OUTPUT: Duration = Duration::from_millis(12);
+/// The output period (50 Hz) and how often the pad is looked for.
+const OUTPUT: Duration = Duration::from_millis(20);
+const KEEPALIVE: Duration = Duration::from_millis(250);
+const CHANGE_EPS: f64 = 0.005;
 const LOOK_FOR_PAD: Duration = Duration::from_secs(2);
 /// The vehicle's levels end when none came for so long: the game's scripts stand still.
 const STALE_MS: u64 = 250;
@@ -161,18 +164,51 @@ pub(crate) fn start() {
     }
 }
 
+fn should_send(last: Option<(GamepadVibration, Instant)>, next: GamepadVibration, now: Instant) -> bool {
+    let Some((prev, sent_at)) = last else {
+        return true;
+    };
+    let pairs = [
+        (prev.LeftMotor, next.LeftMotor),
+        (prev.RightMotor, next.RightMotor),
+        (prev.LeftTrigger, next.LeftTrigger),
+        (prev.RightTrigger, next.RightTrigger),
+    ];
+    let changed = pairs
+        .iter()
+        .any(|&(a, b)| (a == 0.0) != (b == 0.0) || (a - b).abs() > CHANGE_EPS);
+    if changed {
+        return true;
+    }
+    let any_nonzero = pairs.iter().any(|&(_, b)| b > 0.0);
+    any_nonzero && now.saturating_duration_since(sent_at) >= KEEPALIVE
+}
+
 fn output() {
     let mut pad: Option<Gamepad> = None;
     let mut looked: Option<Instant> = None;
+    let mut last_sent: Option<(GamepadVibration, Instant)> = None;
     while !OVER.load(Ordering::Acquire) {
         std::thread::sleep(if pad.is_some() { OUTPUT } else { LOOK_FOR_PAD / 4 });
         if looked.is_none_or(|at| at.elapsed() >= LOOK_FOR_PAD) {
             looked = Some(Instant::now());
             let found = find_pad();
             match (&pad, &found) {
-                (None, Some(_)) => tracing::info!("impulse triggers: an Xbox pad's trigger motors are ours (Windows.Gaming.Input)"),
+                (None, Some(_)) => {
+                    // Stop any held SDL3/XInput rumble so its resend loop never fights WGI.
+                    DRIVING.store(true, Ordering::Release);
+                    pads::clear_host_rumble(0);
+                    last_sent = None;
+                    tracing::info!("impulse triggers: an Xbox pad's trigger motors are ours (Windows.Gaming.Input)");
+                }
+                (Some(old), Some(new)) if old != new => {
+                    let _ = old.SetVibration(GamepadVibration::default());
+                    pads::clear_host_rumble(0);
+                    last_sent = None;
+                }
                 (Some(old), None) => {
                     let _ = old.SetVibration(GamepadVibration::default());
+                    last_sent = None;
                     tracing::info!("impulse triggers: no single Xbox pad any more");
                 }
                 _ => {}
@@ -180,8 +216,22 @@ fn output() {
             pad = found;
             DRIVING.store(pad.is_some(), Ordering::Release);
         }
-        if let Some(pad) = &pad {
-            let _ = pad.SetVibration(levels(now_ms()));
+        if let Some(current) = &pad {
+            let next = levels(now_ms());
+            let now = Instant::now();
+            if should_send(last_sent, next, now) {
+                match current.SetVibration(next) {
+                    Ok(()) => last_sent = Some((next, now)),
+                    Err(why) => {
+                        tracing::warn!(%why, "impulse triggers: vibration failed, returning control to the host");
+                        last_sent = None;
+                        DRIVING.store(false, Ordering::Release);
+                        // Reacquire on the next probe, including a fresh SDL stop.
+                        looked = Some(now);
+                        pad = None;
+                    }
+                }
+            }
         }
     }
     // The end: this thread told the pad last, so it says the last word.
@@ -191,14 +241,16 @@ fn output() {
     DRIVING.store(false, Ordering::Release);
 }
 
-/// The motors now. The triggers rest while another window is in front, and with the game's own strength at zero, as the grips do.
+/// The motors now. The triggers rest while another window is in front, and scale with the game's
+/// Vibration & Haptics Strength slider (0..=10) just as the game's own rumble does.
 fn levels(now: u64) -> GamepadVibration {
     let (low, high, lt, rt) = if test_mode() {
         test_levels(now)
     } else {
         let (low, high) = GRIP.lock().unwrap_or_else(PoisonError::into_inner).speeds();
         let heard = frame::is_the_games() && Feedback::current().enabled() && now.saturating_sub(VEHICLE_AT.load(Ordering::Relaxed)) < STALE_MS;
-        let (lt, rt) = if heard { (load(&VEHICLE_LT), load(&VEHICLE_RT)) } else { (0.0, 0.0) };
+        let scale = crate::feedback::scale();
+        let (lt, rt) = if heard { (load(&VEHICLE_LT) * scale, load(&VEHICLE_RT) * scale) } else { (0.0, 0.0) };
         (f32::from(low) / 65535.0, f32::from(high) / 65535.0, lt, rt)
     };
     let [low, high, lt, rt] = [low, high, lt, rt].map(|level| f64::from(level.clamp(0.0, 1.0)));
@@ -744,5 +796,22 @@ mod tests {
         assert_eq!(test_levels(2_500), (0.0, 0.0, 0.0, 1.0));
         assert_eq!(test_levels(9_000), (1.0, 1.0, 1.0, 1.0));
         assert_eq!(test_levels(11_000), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn vibration_reports_deduplicate_idle_and_tiny_deltas() {
+        let t0 = Instant::now();
+        let zero = GamepadVibration::default();
+        let active = GamepadVibration { LeftMotor: 0.2, ..zero };
+        let tiny = GamepadVibration { LeftMotor: 0.203, ..zero };
+        let bigger = GamepadVibration { LeftMotor: 0.25, ..zero };
+
+        assert!(should_send(None, zero, t0));
+        assert!(!should_send(Some((zero, t0)), zero, t0 + Duration::from_secs(5)));
+        assert!(should_send(Some((zero, t0)), active, t0 + OUTPUT));
+        assert!(!should_send(Some((active, t0)), tiny, t0 + OUTPUT));
+        assert!(should_send(Some((active, t0)), active, t0 + KEEPALIVE));
+        assert!(should_send(Some((active, t0)), bigger, t0 + OUTPUT));
+        assert!(should_send(Some((active, t0)), zero, t0 + OUTPUT));
     }
 }

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use larp_loader::callhook::{Regs, hook_entry};
 
-use crate::panels;
+use crate::panels::{self, trophy::{Notice, show}};
 use kept::{Entry, Progress};
 
 mod json;
@@ -56,6 +56,9 @@ static TEXTS: [(&str, &str); 9] = [
 /// Other programs that say it when one is got. (Tequila's list.)
 const NOTIFIERS: [&std::ffi::CStr; 6] =
     [c"achievements.dll", c"achievements-with-graphics.dll", c"local_achievements.dll", c"vicetrack.dll", c"rage9_ach_notifier.dll", c"meritline.dll"];
+
+/// From so much on a trophy is a golden one. (As in the launcher.)
+const RICH: u32 = 50;
 
 /// What is said of them, and how loud.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -264,6 +267,12 @@ impl Listener {
         }
     }
 
+    /// Plays it; `rich`: the one of the few worth most.
+    fn sound(&self, rich: bool) -> impl FnOnce() + Send + 'static {
+        let (volume, own) = (self.notices.volume, self.sounds.clone());
+        move || sound::play(rich, volume, &own.each_ref().map(PathBuf::as_path))
+    }
+
     /// The game said something of one of them.
     fn heard(&mut self, number: u32, percent: u32) {
         let mut now = NOW.lock().unwrap_or_else(PoisonError::into_inner);
@@ -284,22 +293,21 @@ impl Listener {
             return;
         }
         let name = || text(&format!("achievements.{number:02}.name"));
+        let about = || text(&format!("achievements.{number:02}.desc"));
         match news {
             News::Got { all } => {
-                let line = text("achievements.unlocked.line").replace("{0}", &name()).replace("{1}", &WORTH[number as usize - 1].to_string());
-                panels::notice(text("achievements.unlocked"), line);
+                let worth = WORTH[number as usize - 1];
+                let (heading, unit) = (text("achievements.unlocked"), "G".to_owned());
+                show(Notice { heading: heading.clone(), name: name(), about: about(), worth: worth.to_string(), unit, rich: worth >= RICH }, self.sound(worth >= RICH));
                 if all {
-                    panels::notice("All achievements unlocked", "King of Leonida");
-                }
-                if self.notices.volume > 0 {
-                    // (The two worth most have another sound.)
-                    let own: Vec<_> = self.sounds.iter().map(PathBuf::as_path).collect();
-                    sound::play_chime(all || WORTH[number as usize - 1] == 100, self.notices.volume, &own);
+                    let name = "King of Leonida".to_owned();
+                    show(Notice { heading, name, about: String::new(), worth: "100".into(), unit: "%".into(), rich: true }, self.sound(true));
                 }
             }
             News::Step if self.notices.steps => {
-                let name = if SECRET.contains(&(number as usize)) { "Secret achievement".to_owned() } else { name() };
-                panels::notice(name, format!("{percent} %"));
+                let secret = SECRET.contains(&(number as usize));
+                let (name, about) = if secret { ("Secret trophy".to_owned(), String::new()) } else { (name(), about()) };
+                show(Notice { heading: text("achievements.title"), name, about, worth: percent.to_string(), unit: "%".into(), rich: false }, || ());
             }
             _ => {}
         }

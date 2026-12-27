@@ -18,6 +18,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::feedback::Motors;
+use crate::pad_camera::{self, Bind, PadConnection};
 use crate::pad::{
     A, B, CREATE, DOWN, GUIDE, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, MISC, PADDLE_L1, PADDLE_L2, PADDLE_R1, PADDLE_R2, PADS, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, TOUCHPAD, UP, VIEW, X, Y,
@@ -129,6 +130,20 @@ const HINTS: [(&CStr, &CStr); 3] = [
 /// light bar and haptics, which SDL would not give.
 const PLAYSTATION_HINTS: [(&CStr, &CStr); 2] = [(c"SDL_JOYSTICK_HIDAPI_PS4", c"0"), (c"SDL_JOYSTICK_HIDAPI_PS5", c"0")];
 
+// LMB v0.9.0 gameinput/sdl.rs (GPL-3.0-or-later). Steam Input's virtual
+// Xbox pad cannot report the grips. Ask SDL for its native drivers only
+// while the Steam Grip shortcut is selected.
+const STEAM_HINTS: [&CStr; 3] = [
+    c"SDL_JOYSTICK_HIDAPI_STEAM",
+    c"SDL_JOYSTICK_HIDAPI_STEAMDECK",
+    c"SDL_JOYSTICK_HIDAPI_STEAM_HORI",
+];
+
+fn steam_pad(vendor: u16, kind: c_int) -> bool {
+    const SDL_GAMEPAD_TYPE_STEAM: c_int = 12;
+    vendor == 0x28de || kind == SDL_GAMEPAD_TYPE_STEAM
+}
+
 /// Whether we read the DualSense and DualShock 4 ourselves ([`playstation`]): then SDL leaves them out. `LARP_DS_SDL=1` leaves them to SDL,
 /// without what only we give them (adaptive triggers, haptics); `LARP_DUALSENSE=native` wins over it.
 fn native_playstation() -> bool {
@@ -187,6 +202,7 @@ api! {
     get_version: c"SDL_GetVersion" => unsafe extern "C" fn() -> c_int,
     set_main_ready: c"SDL_SetMainReady" => unsafe extern "C" fn(),
     set_hint: c"SDL_SetHint" => unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
+    reset_hint: c"SDL_ResetHint" => unsafe extern "C" fn(*const c_char) -> bool,
     init: c"SDL_Init" => unsafe extern "C" fn(u32) -> bool,
     quit: c"SDL_Quit" => unsafe extern "C" fn(),
     get_error: c"SDL_GetError" => unsafe extern "C" fn() -> *const c_char,
@@ -301,7 +317,7 @@ unsafe fn text(s: *const c_char) -> String {
 
 /// Between SDL's thread and the others.
 struct Shared {
-    pads: Mutex<[Option<PadState>; PADS]>,
+    pads: Mutex<[Option<(PadState, PadConnection)>; PADS]>,
     /// The motors asked for last, by place, until the thread has told the pad.
     rumble: Mutex<[Option<Motors>; PADS]>,
     /// SDL runs: the pads are its.
@@ -316,7 +332,7 @@ pub(crate) fn active() -> bool {
 }
 
 /// What the pads read now, by their places.
-pub(crate) fn pads() -> [Option<PadState>; PADS] {
+pub(crate) fn pads() -> [Option<(PadState, PadConnection)>; PADS] {
     *lock(&SHARED.pads)
 }
 
@@ -334,7 +350,7 @@ pub(crate) fn told() {
 }
 
 /// SDL loaded, its hints set and its gamepads started.
-fn sdl() -> Result<(Api, String), String> {
+fn sdl(steam: bool) -> Result<(Api, String), String> {
     let (api, path) = Api::load()?;
     // SAFETY: SDL's functions, called on the one thread that calls SDL, with
     // terminated strings.
@@ -343,6 +359,9 @@ fn sdl() -> Result<(Api, String), String> {
         (api.set_main_ready)();
         for (name, value) in HINTS {
             (api.set_hint)(name.as_ptr(), value.as_ptr());
+        }
+        if steam {
+            api.steam_grips(true);
         }
         if native_playstation() {
             for (name, value) in PLAYSTATION_HINTS {
@@ -370,6 +389,25 @@ fn sdl() -> Result<(Api, String), String> {
     Ok((api, what))
 }
 
+impl Api {
+    fn steam_grips(&self, enabled: bool) {
+        for name in STEAM_HINTS {
+            // SAFETY: SDL's owning thread, static terminated strings. Normal
+            // hint priority leaves the player's environment overrides intact.
+            let changed = unsafe {
+                if enabled {
+                    (self.set_hint)(name.as_ptr(), c"1".as_ptr())
+                } else {
+                    (self.reset_hint)(name.as_ptr())
+                }
+            };
+            if !changed {
+                tracing::warn!(?name, enabled, "pads: SDL refused the Steam Grip hint");
+            }
+        }
+    }
+}
+
 /// A pad SDL opened, in a slot.
 struct Pad {
     id: u32,
@@ -377,6 +415,7 @@ struct Pad {
     name: String,
     /// A PlayStation pad: its Back is Create ([`create_back`]).
     sony: bool,
+    connection: PadConnection,
     raw: Raw,
     /// How its light is set, if it has one that can be.
     led: Option<SetLed>,
@@ -485,6 +524,7 @@ impl Raw {
 /// What the thread keeps across ticks.
 struct Thread {
     api: Api,
+    steam: bool,
     shared: &'static Shared,
     pads: [Option<Pad>; PADS],
     /// Pads SDL did not open, not tried again while it lists them.
@@ -498,12 +538,14 @@ struct Thread {
 
 /// Starts SDL and, if that goes well, serves its pads on this thread for as long as the program runs. Else why not.
 pub(crate) fn run() -> String {
-    let (api, what) = match sdl() {
+    let steam = pad_camera::binding() == Bind::SteamGrip;
+    let (api, what) = match sdl(steam) {
         Ok(started) => started,
         Err(why) => return why,
     };
     let mut thread = Thread {
         api,
+        steam,
         shared: &SHARED,
         pads: [const { None }; PADS],
         refused: Vec::new(),
@@ -523,6 +565,11 @@ pub(crate) fn run() -> String {
 impl Thread {
     fn tick(&mut self) {
         pump();
+        let steam = pad_camera::binding() == Bind::SteamGrip;
+        if steam != self.steam {
+            self.api.steam_grips(steam);
+            self.steam = steam;
+        }
         // SAFETY: SDL's call, on its thread.
         unsafe { (self.api.update_gamepads)() };
         self.plug();
@@ -616,7 +663,9 @@ impl Thread {
             tracing::info!(slot, "pads: connected: {name}");
             let sony = create_back(kind);
             let raw = Raw::read(&self.api, gamepad, sony);
+            let connection = PadConnection::Sdl { id, steam: steam_pad(vendor, kind) };
             self.pads[slot] = Some(Pad {
+                connection,
                 id,
                 gamepad,
                 name,
@@ -628,7 +677,7 @@ impl Thread {
                 rumble: None,
             });
             xbox_led::note_sdl_pads(self.pads.iter().flatten().any(|pad| pad.sony));
-            lock(&self.shared.pads)[slot] = Some(raw.state());
+            lock(&self.shared.pads)[slot] = Some((raw.state(), connection));
         }
     }
 
@@ -642,7 +691,7 @@ impl Thread {
             let raw = Raw::read(&self.api, pad.gamepad, pad.sony);
             if raw != pad.raw {
                 pad.raw = raw;
-                *shown = Some(raw.state());
+                *shown = Some((raw.state(), pad.connection));
             }
         }
     }
@@ -738,6 +787,16 @@ mod tests {
     }
 
     #[test]
+    fn steam_grip_uses_the_right_primary_paddle_of_a_valve_or_sdl_steam_pad() {
+        assert!(steam_pad(0x28de, 0));
+        assert!(steam_pad(0x0f0d, 12));
+        assert!(!steam_pad(0x0f0d, 11));
+        assert!(!steam_pad(0x054c, SDL_GAMEPAD_TYPE_PS5));
+        assert!(!steam_pad(0x045e, 3));
+        assert_eq!(buttons_from(|button| button == 16), PADDLE_R1);
+    }
+
+    #[test]
     fn guide_misc_and_the_paddles_are_read_as_ours_and_leave_no_xinput_bits() {
         // SDL_GamepadButton: guide 5, misc1 15, right/left paddle1 16/17, right/left paddle2 18/19.
         let bits = buttons_from(|b| matches!(b, 5 | 15 | 16 | 17 | 18 | 19));
@@ -782,9 +841,14 @@ mod tests {
         assert!(active());
         std::thread::sleep(Duration::from_secs(2));
         println!("{:?}", pads());
-        rumble(3, Motors::NONE);
-        told();
-        assert!(lock(&SHARED.rumble).iter().all(Option::is_none), "the thread took it");
+        // The same SDL thread must keep serving the player across both live
+        // driver hint changes. An empty rumble request doubles as a tick barrier.
+        for bind in [Bind::SteamGrip, Bind::Off] {
+            pad_camera::set_binding(bind.choice());
+            rumble(3, Motors::NONE);
+            told();
+            assert!(lock(&SHARED.rumble).iter().all(Option::is_none), "the thread took it");
+        }
     }
 
     #[test]

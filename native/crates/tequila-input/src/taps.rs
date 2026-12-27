@@ -113,6 +113,14 @@ const LET_GO: f32 = 0.25;
 const MOST_PAD: u8 = 2;
 
 impl PadTaps {
+    /// A chord completed between reads owns even the first button's queued tap.
+    pub(crate) fn consume(&mut self, mut mask: u32) {
+        while mask != 0 {
+            self.taps.unread[mask.trailing_zeros() as usize] = 0;
+            mask &= mask - 1;
+        }
+    }
+
     pub(crate) fn poll(&mut self, mut pad: PadState, active: bool, now: u64) -> PadState {
         if !active {
             *self = Self::default();

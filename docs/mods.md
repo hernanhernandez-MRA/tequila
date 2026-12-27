@@ -63,6 +63,9 @@ Removing moves the file to `mods\removed\`. Nothing is deleted: to get it back, 
 `mods\` again. A second file of the same name is kept as `name (2).dll`. Replacing a mod with
 `add --overwrite` puts the old copy there too.
 
+The launcher's **Remove** also moves `Name.ini`, `.json`, `.toml`, `.cfg`, `.txt` and the folder
+`Name\`. The `mods remove` command moves only the mod's own file.
+
 ## Load order
 
 Without `load-order.txt`, mods load alphabetically by path. With it, the listed files load
@@ -130,11 +133,15 @@ In `scripts\mods\`. Copy them beside `tequila.exe`.
 
 ## Launcher
 
-The **Mods** tab lists the mods beside the configured `tequila.exe`, with a switch for each,
-**Add mod…**, **Remove**, buttons to load a mod earlier or later, **Open folder**,
-**Refresh** and a switch for all mods. It shows a notice when `LARP_NO_MODS=1` is set, which
-the game would inherit from the launcher, and is read only when `tequila.exe` is inside the
-game folder. It does not manage the `LARP_MODS_DIR` folder.
+The **Mods** tab lists the mods beside the configured `tequila.exe`, with a switch for each and
+any problem found in the file. To install, drop a `.zip`, a folder, or a `.dll` or `.asi` file on
+the page, or use **Add files…** or **Add folder…**. If a file is already there, the launcher asks
+before replacing it. **Remove** moves the mod, its settings and its own folder to `mods\removed`.
+
+There are buttons to load a mod earlier or later, **Open folder**, **Refresh** and a switch for
+all mods. The page shows a notice when `LARP_NO_MODS=1` is set, which the game would inherit from
+the launcher, and is read only when `tequila.exe` is inside the game folder. It does not manage
+the `LARP_MODS_DIR` folder.
 
 ## Log lines
 

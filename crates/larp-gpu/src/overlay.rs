@@ -25,6 +25,7 @@ pub mod perf;
 mod tequila_perf;
 mod tequila_ui;
 mod theme;
+pub mod trophy;
 
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -152,7 +153,76 @@ fn mark_shown(place: Place) {
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    any_shown();
+}
+
+/// (With [`CHANGING`] held.)
+fn any_shown() {
+    let any = SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)) || TROPHY.load(Ordering::Acquire);
+    SHOWN.store(any, Ordering::Release);
+}
+
+/// Whether a trophy's notice is over the picture ([`show_trophy`]).
+static TROPHY: AtomicBool = AtomicBool::new(false);
+
+fn trophy_shown(on: bool) {
+    let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
+    TROPHY.store(on, Ordering::Release);
+    any_shown();
+}
+
+/// Plays the notice of an unlocked trophy over the picture, for
+/// [`trophy::LASTS`] seconds. It moves, so it is painted again and again, on a
+/// thread of its own; a present only draws the last picture of it. `false`:
+/// not now, for the settings menu is open.
+pub fn show_trophy(notice: trophy::Notice) -> bool {
+    static PLAYER: OnceLock<Option<std::sync::mpsc::Sender<trophy::Notice>>> = OnceLock::new();
+    if menu_shown() {
+        return false;
+    }
+    let player = PLAYER.get_or_init(|| {
+        let (say, heard) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("tequila-trophy".to_owned())
+            .spawn(move || heard.into_iter().for_each(|notice| play_trophy(&notice)))
+            .map_err(|error| tracing::warn!(%error, "trophy notice: none is shown"))
+            .ok()
+            .map(|_| say)
+    });
+    if let Some(player) = player {
+        player.send(notice).ok();
+    }
+    true
+}
+
+fn play_trophy(notice: &trophy::Notice) {
+    use std::time::{Duration, Instant};
+    let height = crate::dlss::output_size()
+        .map(|(_, h)| h)
+        .or_else(|| crate::host::shown_dpi().map(|(_, h)| h))
+        .filter(|h| (360..=16384).contains(h))
+        .unwrap_or(1080);
+    let show = trophy::Show::new(notice, height);
+    let (mut t, mut last, mut stands) = (0.0f32, Instant::now(), false);
+    while t < trophy::LASTS {
+        let still = trophy::Show::still(t);
+        if !(stands && still.is_some()) {
+            let ([width, height], pixels) = show.paint(t);
+            copy::lay_trophy(width, height, &pixels, still.is_some());
+            trophy_shown(true);
+            stands = still.is_some();
+        }
+        let wait = still.map_or(0.008, |until| (until - t).clamp(0.001, 0.05));
+        std::thread::sleep(Duration::from_secs_f32(wait));
+        let now = Instant::now();
+        // (Behind the settings menu nobody sees it: it waits.)
+        if !menu_shown() {
+            t += (now - last).as_secs_f32();
+        }
+        last = now;
+    }
+    trophy_shown(false);
+    copy::take_trophy_away();
 }
 
 /// Shows `panel` in the middle from the next present on, in place of the
@@ -1445,12 +1515,37 @@ mod copy {
         res.inspect(|buffer| crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &heap, buffer))
     }
 
+    /// The trophy's notice as it was painted last.
+    static TROPHY: Mutex<Option<Prepared>> = Mutex::new(None);
+
+    /// `stays`: for more than a picture or two.
+    pub(super) fn lay_trophy(width: u32, height: u32, rgba: &[[u8; 4]], stays: bool) {
+        let ready = crate::host::host().and_then(|host| prepare_blended(host, width, height, rgba, 0, stays));
+        *TROPHY.lock().unwrap_or_else(|e| e.into_inner()) = ready;
+    }
+
+    pub(super) fn take_trophy_away() {
+        *TROPHY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     fn prepare_blended_rgba(
         host: &crate::host::Host,
         width: u32,
         height: u32,
         rgba: &[[u8; 4]],
         inset: u32,
+    ) -> Option<Prepared> {
+        prepare_blended(host, width, height, rgba, inset, true)
+    }
+
+    /// `stays`: it is read often enough to be worth a copy in the card's memory.
+    fn prepare_blended(
+        host: &crate::host::Host,
+        width: u32,
+        height: u32,
+        rgba: &[[u8; 4]],
+        inset: u32,
+        stays: bool,
     ) -> Option<Prepared> {
         let pitch = u64::from(width) * 4;
         let bytes = pitch * u64::from(height);
@@ -1459,7 +1554,10 @@ mod copy {
         unsafe {
             std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4);
         }
-        let vram = alloc_vram_buffer(&host.device, bytes).map(|r| (r, bytes, Arc::new(AtomicBool::new(false))));
+        let vram = stays
+            .then(|| alloc_vram_buffer(&host.device, bytes))
+            .flatten()
+            .map(|r| (r, bytes, Arc::new(AtomicBool::new(false))));
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1558,9 +1656,23 @@ mod copy {
             match place {
                 Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
                 Place::Top => room.top_bottom = y + h,
-                Place::Middle | Place::Alert => {}
+                Place::Alert | Place::Middle => {}
             }
             buffers.extend(kept);
+        }
+        // The trophy's notice, next to what is at its place already.
+        if !menu
+            && super::TROPHY.load(Ordering::Acquire)
+            && blend::ready(host, format)
+            && let Some(notice) = TROPHY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        {
+            let f = notice.footprint.Footprint;
+            let others: Vec<_> = LAID.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|laid| laid.at).collect();
+            if let Some(at) = super::trophy::Look::chosen().at([width, height], [f.Width, f.Height], &others)
+                && let Some((kept, _)) = record_blended(host, list, back, format, [width, height], at, &notice)
+            {
+                buffers.extend(kept);
+            }
         }
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -1780,7 +1892,7 @@ mod copy {
         room: Room,
         panel: &Prepared,
     ) -> Option<(Vec<ID3D12Resource>, [u32; 4])> {
-        let Prepared { buffer, vram, footprint, inset, blend: is_blend } = panel;
+        let Prepared { buffer, footprint, inset, blend: is_blend, .. } = panel;
         let inset = *inset;
         let f = footprint.Footprint;
         if f.Width + inset > width || f.Height + inset > height {
@@ -1793,35 +1905,7 @@ mod copy {
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };
         if *is_blend {
-            let mut kept = Vec::with_capacity(2);
-            let src = if let Some((vram_res, bytes, uploaded)) = vram {
-                if !uploaded.swap(true, Ordering::AcqRel) {
-                    RECORDED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).push(uploaded.clone());
-                    // One-time GPU DMA copy from staging upload buffer into fast GDDR6X VRAM.
-                    // COMMON auto-promotes to COPY_DEST on first copy; transition to PSR afterward.
-                    unsafe {
-                        list.CopyBufferRegion(vram_res, 0, buffer, 0, *bytes);
-                        list.ResourceBarrier(&[transition(
-                            vram_res,
-                            D3D12_RESOURCE_STATE_COPY_DEST,
-                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                        )]);
-                    }
-                    kept.push(buffer.clone());
-                }
-                kept.push(vram_res.clone());
-                vram_res
-            } else {
-                kept.push(buffer.clone());
-                buffer
-            };
-            let at = [x, y, f.Width, f.Height];
-            let drawn = blend::draw(host, list, back, format, (width, height), src, f.RowPitch, (x, y), (f.Width, f.Height));
-            if drawn {
-                let pixels = Some((src.clone(), f.RowPitch));
-                LAID.lock().unwrap_or_else(|e| e.into_inner()).push(Laid { pixels, at });
-            }
-            return drawn.then_some((kept, at));
+            return record_blended(host, list, back, format, [width, height], [x, y], panel);
         }
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1842,6 +1926,49 @@ mod copy {
         let at = [x, y, f.Width, f.Height];
         LAID.lock().unwrap_or_else(|e| e.into_inner()).push(Laid { pixels: None, at });
         Some((vec![buffer.clone()], at))
+    }
+
+    /// [`record_prepared`] for a panel the picture shows through, at `x`, `y`.
+    fn record_blended(
+        host: &crate::host::Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        [width, height]: [u32; 2],
+        [x, y]: [u32; 2],
+        panel: &Prepared,
+    ) -> Option<(Vec<ID3D12Resource>, [u32; 4])> {
+        let Prepared { buffer, vram, footprint, .. } = panel;
+        let f = footprint.Footprint;
+        let mut kept = Vec::with_capacity(2);
+        let src = if let Some((vram_res, bytes, uploaded)) = vram {
+            if !uploaded.swap(true, Ordering::AcqRel) {
+                RECORDED_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).push(uploaded.clone());
+                // One-time GPU DMA copy from staging upload buffer into fast GDDR6X VRAM.
+                // COMMON auto-promotes to COPY_DEST on first copy; transition to PSR afterward.
+                unsafe {
+                    list.CopyBufferRegion(vram_res, 0, buffer, 0, *bytes);
+                    list.ResourceBarrier(&[transition(
+                        vram_res,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                kept.push(buffer.clone());
+            }
+            kept.push(vram_res.clone());
+            vram_res
+        } else {
+            kept.push(buffer.clone());
+            buffer
+        };
+        let at = [x, y, f.Width, f.Height];
+        let drawn = blend::draw(host, list, back, format, (width, height), src, f.RowPitch, (x, y), (f.Width, f.Height));
+        if drawn {
+            let pixels = Some((src.clone(), f.RowPitch));
+            LAID.lock().unwrap_or_else(|e| e.into_inner()).push(Laid { pixels, at });
+        }
+        drawn.then_some((kept, at))
     }
 
     #[test]

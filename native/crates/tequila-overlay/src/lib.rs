@@ -357,6 +357,23 @@ mod framewarp {
         CalibratingMouse,
     }
 
+    // The shared overlay tests enumerate the same states as the Classic renderer.
+    #[cfg(test)]
+    impl WarpState {
+        pub(crate) fn from_u8(value: u8) -> Self {
+            match value {
+                1 => Self::Active,
+                2 => Self::MissingDll,
+                3 => Self::NgxFailed,
+                4 => Self::BlockedByFg,
+                5 => Self::FieldRefused,
+                6 => Self::Stretched,
+                7 => Self::CalibratingMouse,
+                _ => Self::Ready,
+            }
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct OverlayStats {
         pub state: WarpState,
@@ -412,24 +429,40 @@ mod hostmem {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(crate) enum NoPoolKind {
         Other = 0,
+        // The shared HUD tests populate these two buckets with synthetic usage.
+        #[cfg(test)]
+        DescriptorHeaps,
+        #[cfg(test)]
+        SwapChain,
     }
 
+    #[cfg(not(test))]
     pub(crate) const NO_POOL_KINDS: [NoPoolKind; 1] = [NoPoolKind::Other];
+    #[cfg(test)]
+    pub(crate) const NO_POOL_KINDS: [NoPoolKind; 3] = [NoPoolKind::Other, NoPoolKind::DescriptorHeaps, NoPoolKind::SwapChain];
 
     impl NoPoolKind {
         pub(crate) fn name(self) -> &'static str {
-            ""
+            match self {
+                Self::Other => "",
+                #[cfg(test)]
+                Self::DescriptorHeaps => "descriptor heaps",
+                #[cfg(test)]
+                Self::SwapChain => "swap chain",
+            }
         }
     }
 
     #[derive(Debug, Clone, Default)]
     pub(crate) struct NoPoolBreakdown {
-        pub(crate) bytes: [u64; 1],
-        pub(crate) counts: [u64; 1],
+        pub(crate) bytes: [u64; NO_POOL_KINDS.len()],
+        pub(crate) counts: [u64; NO_POOL_KINDS.len()],
     }
 
     #[derive(Debug, Clone)]
     pub(crate) struct NoPoolHint {
+        #[cfg(test)]
+        pub(crate) no_pool_bytes: i64,
         pub(crate) unattributed_bytes: i64,
         pub(crate) pipelines: u64,
         pub(crate) breakdown: NoPoolBreakdown,
@@ -467,7 +500,13 @@ mod hostmem {
         Account { pools, free: [free, 0], all }
     }
 
-    pub(crate) fn nopool_hint(_: &Account, _: u64, _: u64, pipelines: u64) -> NoPoolHint {
-        NoPoolHint { unattributed_bytes: 0, pipelines, breakdown: NoPoolBreakdown::default() }
+    pub(crate) fn nopool_hint(_account: &Account, _used: u64, _: u64, pipelines: u64) -> NoPoolHint {
+        NoPoolHint {
+            #[cfg(test)]
+            no_pool_bytes: (_used as i128 - _account.total(Place::Card) as i128).clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            unattributed_bytes: 0,
+            pipelines,
+            breakdown: NoPoolBreakdown::default(),
+        }
     }
 }

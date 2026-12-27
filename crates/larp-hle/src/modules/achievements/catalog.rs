@@ -1,7 +1,9 @@
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
-//! Clean-room achievement metadata catalog and user TSV override support.
+//! Achievement metadata catalog and user TSV override support.
 //!
-//! Built-in titles and descriptions are original clean-room English summaries.
+//! Names, descriptions and worth are the native version's list (Darner's, from
+//! `native/locales`), so both engines and the launcher call an achievement the
+//! same; `names/*.tsv` has them in the other languages.
 //! Numeric progress denominators (`max_value`) for the 55-entry catalog match
 //! the title's achievement manager table (IDs `1..=54` plus synthetic completion
 //! award `1000`). Users may also drop `<data>/<title_id>/achievements-catalog.tsv`
@@ -61,110 +63,97 @@ const fn entry(
     }
 }
 
-/// Clean-room 55-entry catalog (`1..=54` summing to 1000G + `1000` Mythic 0G).
-/// Tier breakdown: 46 Bronze (560G), 6 Silver (240G), 2 Gold (200G), 1 Mythic (0G).
+/// `1..=54` summing to 1000G, and `1000` for all of them. Tiers go by worth:
+/// Gold from 50G, Silver from 30G.
 #[rustfmt::skip]
 const BUILTIN_CATALOG: [StaticEntry; 55] = [
-    // Story & chapter milestones (hidden by default to prevent spoilers).
-    entry(1, "Keys Arrival", "Complete the opening story sequence in Leonida.", 10, AchievementTier::Bronze, 1, true),
-    entry(2, "Fresh Out of Parole", "Reunite and establish a foothold on the coast.", 10, AchievementTier::Bronze, 1, true),
-    entry(3, "First Score", "Pull off your first major job together.", 10, AchievementTier::Bronze, 1, true),
-    entry(4, "Vice Lights", "Reach the Vice City chapter of the story.", 10, AchievementTier::Bronze, 1, true),
-    entry(5, "Low Tide, High Stakes", "Finish the Grassrivers story arc.", 15, AchievementTier::Bronze, 1, true),
-    entry(6, "Port Authority", "Complete the Port Gellhorn story chapter.", 15, AchievementTier::Bronze, 1, true),
-    entry(7, "Into the Hills", "Complete the Mount Kalaga story chapter.", 15, AchievementTier::Bronze, 1, true),
-    entry(8, "Neon Fallout", "Survive the mid-story turning point.", 15, AchievementTier::Bronze, 1, true),
-    entry(9, "All Bets In", "Complete the penultimate heist setup.", 15, AchievementTier::Bronze, 1, true),
-    entry(10, "Heat Wave", "Escape the state-wide crackdown.", 15, AchievementTier::Bronze, 1, true),
-    entry(11, "Point of No Return", "Lock in your plan for the final job.", 15, AchievementTier::Bronze, 1, true),
-    entry(12, "Sunset Over Vice", "Complete the main story finale.", 100, AchievementTier::Gold, 1, true),
-    // Completion & open-world mastery.
-    entry(13, "State Champion", "Reach 100% total game completion across Leonida.", 100, AchievementTier::Gold, 100, false),
-    entry(14, "Daredevil Circuit", "Complete all 250 stunt challenges across the state.", 40, AchievementTier::Silver, 250, false),
-    entry(15, "Jack of All Trades", "Try all 9 distinct recreation and side activity types.", 15, AchievementTier::Bronze, 9, false),
-    entry(16, "Deadeye Discipline", "Clear all 42 shooting range drills.", 15, AchievementTier::Bronze, 42, false),
-    entry(17, "Airspace Ace", "Win all 14 drone race courses.", 15, AchievementTier::Bronze, 14, false),
-    entry(18, "Street Legend", "Finish first in 20 sanctioned street and off-road races.", 15, AchievementTier::Bronze, 20, false),
-    entry(19, "Clean Getaway", "Lose a maximum-level police pursuit.", 10, AchievementTier::Bronze, 1, false),
-    entry(20, "Two-Lane Drift", "Hold a clean continuous drift at high speed.", 10, AchievementTier::Bronze, 1, false),
-    entry(21, "Full Throttle", "Reach top speed in a tuned performance car.", 10, AchievementTier::Bronze, 1, false),
-    entry(22, "Coastal Flyer", "Pilot an aircraft cleanly under key bridges.", 10, AchievementTier::Bronze, 1, false),
-    entry(23, "Deep Water", "Explore the reefs and wrecks off the Leonida Keys.", 10, AchievementTier::Bronze, 1, false),
-    entry(24, "Local Legends", "Complete all 8 stranger storylines across Leonida.", 40, AchievementTier::Silver, 8, false),
-    entry(25, "Good Samaritan", "Step in to resolve a roadside world encounter.", 10, AchievementTier::Bronze, 1, false),
-    entry(26, "Night Owl", "Visit a club and take in a full late-night set.", 10, AchievementTier::Bronze, 1, false),
-    entry(27, "Inner Calm", "Discover and complete all 18 meditation spots.", 15, AchievementTier::Bronze, 18, false),
-    entry(28, "Picture Perfect", "Capture and save a scenic shot with Photo Studio.", 10, AchievementTier::Bronze, 1, false),
-    entry(29, "Full Deck", "Assemble all 3 collectible card sets.", 15, AchievementTier::Bronze, 3, false),
-    entry(30, "Checked In Everywhere", "Log in at all 100 social check-in landmarks.", 40, AchievementTier::Silver, 100, false),
-    entry(31, "Challenge Accepted", "Complete 50 gameplay and mastery challenges.", 40, AchievementTier::Silver, 50, false),
-    entry(32, "Custom Ride", "Fully upgrade a personal vehicle at a mod shop.", 10, AchievementTier::Bronze, 1, false),
-    entry(33, "Fresh Fit", "Assemble a custom outfit across every apparel slot.", 10, AchievementTier::Bronze, 1, false),
-    entry(34, "Motorhead", "Drive 100 unique vehicle models across Leonida.", 15, AchievementTier::Bronze, 100, false),
-    entry(35, "Open Water", "Cross the channel on a personal watercraft.", 10, AchievementTier::Bronze, 1, false),
-    entry(36, "Swamp Runner", "Navigate the wetlands at speed in an airboat.", 10, AchievementTier::Bronze, 1, false),
-    entry(37, "Backcountry Tracker", "Observe rare wildlife in the northern wilds.", 10, AchievementTier::Bronze, 1, false),
-    entry(38, "Silent Approach", "Clear an enemy compound without tripping an alarm.", 10, AchievementTier::Bronze, 1, false),
-    entry(39, "Vault Cracker", "Crack all 5 regional bank vaults.", 15, AchievementTier::Bronze, 5, false),
-    entry(40, "High Roller", "Win a big payout at a local wagering venue.", 10, AchievementTier::Bronze, 1, false),
-    entry(41, "Cartographer", "Reveal all 52 map regions across Leonida.", 40, AchievementTier::Silver, 52, false),
-    entry(42, "Turf Cleared", "Shut down all 9 rival gang operations.", 40, AchievementTier::Silver, 9, false),
-    entry(43, "Partner Sync", "Execute a seamless dual-character takedown.", 10, AchievementTier::Bronze, 1, false),
-    entry(44, "Bounty Hunter", "Bring in a high-value bail target alive.", 10, AchievementTier::Bronze, 1, false),
-    entry(45, "Off the Grid", "Evade search helicopters from the wilderness.", 10, AchievementTier::Bronze, 1, true),
-    entry(46, "Urban Legend", "Uncover a hidden Leonida urban myth encounter.", 10, AchievementTier::Bronze, 1, true),
-    entry(47, "Crossroads", "Reach 500 cumulative world reputation choices.", 20, AchievementTier::Bronze, 500, false),
-    entry(48, "Air Support", "Land a helicopter on a downtown skyscraper pad.", 10, AchievementTier::Bronze, 1, false),
-    entry(49, "Precision Driver", "Finish a timed point-to-point run with zero collisions.", 10, AchievementTier::Bronze, 1, false),
-    entry(50, "Arsenal Ready", "Customize a full loadout with optics and grips.", 10, AchievementTier::Bronze, 1, false),
-    entry(51, "Dirty Money", "Collect 250,000 in marked bills.", 15, AchievementTier::Bronze, 250_000, false),
-    entry(52, "Big Spender", "Spend 100,000 across shops and services.", 15, AchievementTier::Bronze, 100_000, false),
-    entry(53, "Real Estate Mogul", "Acquire all 8 purchasable garages.", 15, AchievementTier::Bronze, 8, false),
-    entry(54, "Scooter Duo", "Cruise 10 miles alongside your partner on scooters.", 10, AchievementTier::Bronze, 10, false),
+    entry(1, "Like paradise", "Complete the mission “Big Catch”.", 5, AchievementTier::Bronze, 1, false),
+    entry(2, "Paradise lost", "Finish Chapter 1.", 20, AchievementTier::Bronze, 1, false),
+    entry(3, "Sex, parties and drug money", "Finish Chapter 2.", 20, AchievementTier::Bronze, 1, false),
+    entry(4, "Vice City, baby!", "Finish Chapter 3.", 20, AchievementTier::Bronze, 1, false),
+    entry(5, "Top of the world, Mom", "Finish Chapter 4.", 20, AchievementTier::Bronze, 1, false),
+    entry(6, "Know when to quit", "Finish the last story mission.", 50, AchievementTier::Gold, 1, false),
+    entry(7, "Do you trust me?", "Complete the mission “Morning Exercise”.", 10, AchievementTier::Bronze, 1, false),
+    entry(8, "Break the bank", "Complete the mission “Cartel Heist”.", 25, AchievementTier::Bronze, 1, false),
+    entry(9, "Family matters", "Complete the mission “Adult Games”.", 15, AchievementTier::Bronze, 1, false),
+    entry(10, "Change the record", "Complete the mission “Main Attraction”.", 15, AchievementTier::Bronze, 1, false),
+    entry(11, "Preflight preparation", "Complete the airport showdown mission.", 25, AchievementTier::Bronze, 1, false),
+    entry(12, "Snowstorm", "Complete the mission “Operation Animal Fury”.", 25, AchievementTier::Bronze, 1, false),
+    entry(13, "The long road", "Reach 100% completion.", 100, AchievementTier::Gold, 100, false),
+    entry(14, "Stunt enthusiasts", "Pull off 250 stunts.", 40, AchievementTier::Silver, 250, false),
+    entry(15, "Wide interests", "Try every kind of activity at least once.", 20, AchievementTier::Bronze, 9, false),
+    entry(16, "Marksman", "Get gold in every shooting range challenge.", 40, AchievementTier::Silver, 42, false),
+    entry(17, "Top Fun", "Win every Top Fun race.", 15, AchievementTier::Bronze, 14, false),
+    entry(18, "Money, not fame", "Win 20 different races.", 20, AchievementTier::Bronze, 20, false),
+    entry(19, "Hooked", "Beat Cal in the fishing contest.", 10, AchievementTier::Bronze, 1, false),
+    entry(20, "Skilled hands", "Finish a game on an arcade machine.", 10, AchievementTier::Bronze, 1, false),
+    entry(21, "Road to rehabilitation", "Complete Andy's last mission.", 15, AchievementTier::Bronze, 1, false),
+    entry(22, "We need a bigger boat", "Complete Kenton's last mission.", 15, AchievementTier::Bronze, 1, false),
+    entry(23, "Lone rider", "Complete Billy's last mission.", 15, AchievementTier::Bronze, 1, false),
+    entry(24, "Strangers and eccentrics", "Complete 8 mission chains for local residents.", 30, AchievementTier::Silver, 8, false),
+    entry(25, "Supply and demand", "Complete Randy's last mission.", 20, AchievementTier::Bronze, 1, false),
+    entry(26, "Round and round", "Complete Tyrone's last mission.", 15, AchievementTier::Bronze, 1, false),
+    entry(27, "More positivity", "Meditate at every meditation spot.", 10, AchievementTier::Bronze, 18, false),
+    entry(28, "Fair game", "Hunt a unique animal for Bret.", 15, AchievementTier::Bronze, 1, false),
+    entry(29, "Hands off the deck", "Collect 3 full sets of trading cards.", 30, AchievementTier::Silver, 3, false),
+    entry(30, "Probing", "Use the WAiNK app in 100 places.", 30, AchievementTier::Silver, 100, false),
+    entry(31, "Last but not least", "Complete 50 challenges.", 5, AchievementTier::Bronze, 50, false),
+    entry(32, "Hot couple", "Lose a four-star wanted level together with your partner.", 20, AchievementTier::Bronze, 1, false),
+    entry(33, "Retail therapy", "Rob 3 stores in a row with your partner without losing your wanted level.", 20, AchievementTier::Bronze, 1, false),
+    entry(34, "Sharp eye", "Discover 100 vehicles.", 20, AchievementTier::Bronze, 100, false),
+    entry(35, "Quick draw", "Take out 5 enemies in a single use of combat focus.", 10, AchievementTier::Bronze, 1, false),
+    entry(36, "Catch me if you can", "Take off from the airport without permission.", 10, AchievementTier::Bronze, 1, false),
+    entry(37, "Tank expert", "Things get hot inside a Rhino.", 10, AchievementTier::Bronze, 1, false),
+    entry(38, "Invisible", "Rob a jewelry store without being spotted.", 10, AchievementTier::Bronze, 1, false),
+    entry(39, "Maximum withdrawal", "Rob 5 bank vaults and get away.", 40, AchievementTier::Silver, 5, false),
+    entry(40, "Classic blitz", "Rob an armored truck and get away.", 10, AchievementTier::Bronze, 1, false),
+    entry(41, "State of good vibes", "Visit every part of the state.", 20, AchievementTier::Bronze, 52, false),
+    entry(42, "Pest control", "Rob a hideout of every gang.", 20, AchievementTier::Bronze, 9, false),
+    entry(43, "In the beginning…", "Have a cocktail with a view of Ocean Beach.", 5, AchievementTier::Bronze, 1, false),
+    entry(44, "Major renovation", "Leave a car dealership through its window.", 5, AchievementTier::Bronze, 1, false),
+    entry(45, "Let's go bowling", "Clear out the Colts' bowling alley.", 5, AchievementTier::Bronze, 1, false),
+    entry(46, "Personal best", "A round for two.", 5, AchievementTier::Bronze, 1, true),
+    entry(47, "Judge by actions", "Choices made, good and bad.", 5, AchievementTier::Bronze, 500, true),
+    entry(48, "Just unlucky", "The second attempt.", 5, AchievementTier::Bronze, 1, true),
+    entry(49, "The truth is out there", "What was that?", 5, AchievementTier::Bronze, 1, true),
+    entry(50, "Bowling pins", "Knock down pedestrians while driving past.", 5, AchievementTier::Bronze, 1, false),
+    entry(51, "Every penny counts", "Launder $250,000 of marked bills through contacts.", 20, AchievementTier::Bronze, 250_000, false),
+    entry(52, "Big spender", "Spend $100,000 in stores.", 15, AchievementTier::Bronze, 100_000, false),
+    entry(53, "Little boxes", "Buy every garage for sale.", 15, AchievementTier::Bronze, 8, false),
+    entry(54, "I'll be there soon", "Register 10 vehicles with the Scooter Bros app.", 15, AchievementTier::Bronze, 10, false),
     // Synthetic Completionist / Mythic trophy (auto-unlocked once 1..=54 reach 100%).
     entry(PLATINUM_ID, "King of Leonida", "Unlock all 54 base achievements.", 0, AchievementTier::Mythic, BASE_COUNT, false),
 ];
 
-/// Canonical FNV-1a 64-bit parity fingerprint over all 55 built-in catalog entries
-/// `(id, gamerscore, tier, hidden, max_value, title, description)`.
-/// Checked against the LMB v0.7.0 launcher in the parity test.
-#[cfg(test)]
-pub const CANONICAL_CATALOG_FNV1A_64: u64 = 0x9e83_883d_4ad8_ac65;
+/// The names in the other languages: `unlocked` and its heading, then
+/// `id\tname\tdescription`, as [`Catalog::apply_tsv`] reads them.
+const NAMES: [(&str, &str); 11] = [
+    ("cs", include_str!("names/cs.tsv")),
+    ("de", include_str!("names/de.tsv")),
+    ("es", include_str!("names/es.tsv")),
+    ("fr", include_str!("names/fr.tsv")),
+    ("it", include_str!("names/it.tsv")),
+    ("pl", include_str!("names/pl.tsv")),
+    ("pt", include_str!("names/pt-BR.tsv")),
+    ("ru", include_str!("names/ru.tsv")),
+    ("tr", include_str!("names/tr.tsv")),
+    ("zh", include_str!("names/zh-CN.tsv")),
+    ("zh-TW", include_str!("names/zh-TW.tsv")),
+];
 
-#[cfg(test)]
-fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
+/// The names for a Windows language tag; `None`: English.
+pub fn names(tag: &str) -> Option<&'static str> {
+    let mut parts = tag.trim().split(['-', '_']);
+    let first = parts.next().unwrap_or_default();
+    let traditional = first.eq_ignore_ascii_case("zh")
+        && parts.any(|p| ["tw", "hk", "mo", "hant"].iter().any(|t| p.eq_ignore_ascii_case(t)));
+    let wanted = if traditional { "zh-TW" } else { first };
+    NAMES.iter().find(|(name, _)| name.eq_ignore_ascii_case(wanted)).map(|&(_, text)| text)
 }
 
-#[cfg(test)]
-fn tier_tag(tier: AchievementTier) -> u8 {
-    match tier {
-        AchievementTier::Bronze => 0,
-        AchievementTier::Silver => 1,
-        AchievementTier::Gold => 2,
-        AchievementTier::Mythic => 3,
-    }
-}
-
-/// Computes the deterministic FNV-1a 64-bit parity fingerprint of `BUILTIN_CATALOG`.
-#[cfg(test)]
-pub fn builtin_catalog_fingerprint() -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for item in &BUILTIN_CATALOG {
-        h = fnv1a_64_update(h, &item.id.to_le_bytes());
-        h = fnv1a_64_update(h, &u32::from(item.gamerscore).to_le_bytes());
-        h = fnv1a_64_update(h, &[tier_tag(item.tier), u8::from(item.hidden)]);
-        h = fnv1a_64_update(h, &item.max_value.to_le_bytes());
-        h = fnv1a_64_update(h, &(item.title.len() as u32).to_le_bytes());
-        h = fnv1a_64_update(h, item.title.as_bytes());
-        h = fnv1a_64_update(h, &(item.description.len() as u32).to_le_bytes());
-        h = fnv1a_64_update(h, item.description.as_bytes());
-    }
-    h
+/// "Trophy unlocked" in that language.
+pub fn unlocked_heading(tag: &str) -> Option<&'static str> {
+    names(tag)?.lines().next()?.strip_prefix("unlocked\t")
 }
 
 /// Returns whether `title_id` uses the built-in 55-entry catalog.
@@ -190,6 +179,11 @@ impl Catalog {
                 entries: BTreeMap::new(),
             }
         };
+        if is_primary_title(title_id)
+            && let Some(text) = names(super::language())
+        {
+            catalog.apply_tsv(text);
+        }
         if let Some(path) = override_tsv
             && let Ok(text) = std::fs::read_to_string(path)
         {
@@ -392,51 +386,19 @@ mod tests {
     }
 
     #[test]
-    fn canonical_catalog_parity_fingerprint_and_tier_sums() {
-        let mut bronze_count = 0usize;
-        let mut silver_count = 0usize;
-        let mut gold_count = 0usize;
-        let mut mythic_count = 0usize;
-        let mut bronze_gs = 0u32;
-        let mut silver_gs = 0u32;
-        let mut gold_gs = 0u32;
-        let mut mythic_gs = 0u32;
-
-        for item in &BUILTIN_CATALOG {
-            match item.tier {
-                AchievementTier::Bronze => {
-                    bronze_count += 1;
-                    bronze_gs += u32::from(item.gamerscore);
-                }
-                AchievementTier::Silver => {
-                    silver_count += 1;
-                    silver_gs += u32::from(item.gamerscore);
-                }
-                AchievementTier::Gold => {
-                    gold_count += 1;
-                    gold_gs += u32::from(item.gamerscore);
-                }
-                AchievementTier::Mythic => {
-                    mythic_count += 1;
-                    mythic_gs += u32::from(item.gamerscore);
-                }
-            }
+    fn every_language_names_all_of_them() {
+        for (tag, text) in NAMES {
+            let mut cat = Catalog::builtin_primary();
+            cat.apply_tsv(text);
+            assert_eq!(text.lines().count(), 1 + BASE_COUNT as usize, "{tag}");
+            assert_eq!(cat.total_gamerscore(), 1000, "{tag}");
+            assert!(unlocked_heading(tag).is_some_and(|h| !h.is_empty()), "{tag}");
         }
-
-        assert_eq!(
-            (bronze_count, silver_count, gold_count, mythic_count),
-            (46, 6, 2, 1)
-        );
-        assert_eq!(
-            (gold_gs, silver_gs, bronze_gs, mythic_gs),
-            (200, 240, 560, 0)
-        );
-        assert_eq!(gold_gs + silver_gs + bronze_gs + mythic_gs, 1000);
-        assert_eq!(
-            builtin_catalog_fingerprint(),
-            CANONICAL_CATALOG_FNV1A_64,
-            "engine BUILTIN_CATALOG drifted from canonical parity fingerprint"
-        );
+        assert_eq!(names("fr-FR").and_then(|t| t.lines().nth(1)), Some("1\tComme au paradis\tTerminez la mission « Big Catch »."));
+        assert!(names("pt-PT").is_some() && names("zh-Hant-TW") == names("zh-TW") && names("zh-HK") == names("zh-TW"));
+        assert!(names("zh-CN") != names("zh-TW") && names("en-US").is_none() && names("ja-JP").is_none());
+        let of = |tier| BUILTIN_CATALOG.iter().filter(|e| e.tier == tier).count();
+        assert_eq!((of(AchievementTier::Bronze), of(AchievementTier::Silver), of(AchievementTier::Gold), of(AchievementTier::Mythic)), (46, 6, 2, 1));
     }
 
     #[test]

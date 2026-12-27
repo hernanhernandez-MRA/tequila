@@ -1,25 +1,6 @@
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Trophies' | 'Console'
 
-/** A .dll or .asi in the mods folder, as `src-tauri/src/mods.rs` sends it. */
-export interface ModRow {
-  name: string
-  path: string
-  kind: 'dll' | 'asi'
-  size: number
-  enabled: boolean
-  /** 1-based load position; null while disabled. */
-  position: number | null
-}
-
-export interface ModList {
-  dir: string
-  allOff: boolean
-  envOff: boolean
-  /** Set when the mods folder is inside the game folder, which is never written to. */
-  gameFolder: string | null
-  mods: ModRow[]
-}
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -60,6 +41,10 @@ export interface LaunchOptions {
   lazyPipelines: boolean
   perfOverlay: boolean
   hidePipelineBanner: boolean
+  trophies: boolean
+  trophySize: string
+  trophyPlace: string
+  trophyVolume: string
   keyboardMouse: boolean
   ultrawide: boolean
   allowTearing: boolean
@@ -272,8 +257,11 @@ export interface Bindings {
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
-  /** Lines the game's own menus write (Walk, WalkScale, Horn, ...): sent back as they came. */
+  /** Unmanaged game and third-party settings preserved across saves. */
   others: [string, string][]
+  extraLines?: string[]
+  extraKeys?: Record<string, string[]>
+  warnings?: string[]
 }
 
 export interface BindingsPayload {
@@ -345,6 +333,48 @@ export interface VodkaProfilePreview {
 }
 
 export interface VodkaImportReport {
+  filesCopied: number
+  backupPath: string
+  importedSections: string[]
+  config: Config
+}
+
+// Adapted from Ememas07/tequila b42fc01 and dc78ab6 (GPL-3.0-or-later).
+export interface TequilaImportOptions {
+  saves: boolean
+  mods: boolean
+  settings: boolean
+  bindings: boolean
+  launcherOptions: boolean
+  shaders: boolean
+}
+
+export interface TequilaInstallPreview {
+  found: boolean
+  autoDetected: boolean
+  sourceDir: string
+  installDir: string | null
+  dataDir: string
+  sameDataDir: boolean
+  sameInstallDir: boolean
+  saveSlots: number
+  saveFiles: number
+  saveBytes: number
+  modFiles: number
+  modBytes: number
+  settingsFiles: number
+  hasBindingsIni: boolean
+  bindingsPath: string | null
+  hasLauncherConfig: boolean
+  hasCompatibleShaders: boolean
+  shaderFiles: number
+  shaderBytes: number
+  shaderSummary: string
+  detectedGameDir: string | null
+  detectedOptionsSummary: string
+}
+
+export interface TequilaImportReport {
   filesCopied: number
   backupPath: string
   importedSections: string[]

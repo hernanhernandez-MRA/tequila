@@ -100,12 +100,26 @@ keeper of settings is asked by once a frame, whether there is anything to do (+0
 new values in it goes to the keeper's own function for that, the way the console's menus would do it, and it makes them current when it is time. It is
 given one change at a time: while a former one still waits, the next one does too.
 
+### First-person shortcut
+
+Open **F10**, go to **HDR & FX** and confirm a **First-person shortcut** to use it immediately. The menu saves `pad_first_person` in `settings.ini`. The environment variable `LARP_PAD_FIRST_PERSON` takes precedence over the file.
+
+| Value | Input |
+|---|---|
+| `off` (default) | Disable this shortcut |
+| `square_dpad_down` | Square or Xbox X with D-Pad Down |
+| `stick_clicks` | Press L3 and R3 together |
+| `steam_grip` | Upper right grip on an SDL Steam controller |
+
+The shortcut changes the view for the current session. F7 still saves the view. Both use the same first-person FOV setting.
+A fully held trigger reserves the two button combinations for gameplay. After Square/X and Down toggle the view, both buttons must be released before either can act again.
+
 **The effects** (`engine/effects.rs`) are left out at their source, so that no work is done for them and no program of the game's is another one:
 
 | | |
 |---|---|
 | dark edges | after the engine has worked out the colours and strengths of the darkening towards the top and the bottom of the picture (+0x25F2A60), they are white and nought |
-| vignette | the same for the darkening of the corners (+0x67E110), except the one while aiming, which has an option of its own |
+| vignette | The general corners change live. At startup, disabling either `vignette` or `dark_edges` also removes the aim and speed vignette unless `aim_vignette` or `LARP_AIM_VIGNETTE` explicitly overrides it. |
 | edges and overlay by a part (`darkening_strength`) | the colours go so far towards white, and the strengths of the edges and of the overlay are multiplied; it has the say over their own two options |
 | overlay | how much there is of the texture the composite lays over the picture (+0x1FB4190) is nought, and its program skips it |
 | lens flare | every frame, where the engine goes through what changes its picture (+0x494DCB), it is handed its own set of numbers without flares |
@@ -127,6 +141,18 @@ given one change at a time: while a former one still waits, the next one does to
 | `rain_range` | the ground's fog jumped in the rain |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
 | `weather`, `rain` | only when asked for |
+
+### Retail 1.0.2.1 switches
+
+These Native changes are enabled by default. Set a switch to `0` before launch to opt out. A mismatch at a required site leaves the original behavior in place. If a partial installation cannot be undone, startup stops.
+
+| Variable | Behavior |
+|---|---|
+| `LARP_AUDIO_RING_8` | Give the frame audio client eight command slots. An allocation failure keeps the original two. |
+| `LARP_PHONE_EXPOSURE` | Keep exposure adaptation running when the phone opens or closes. Other modifiers retain their reset. |
+| `LARP_BUFFER_DEADLINE` | Count the save buffer allowance in unpaused milliseconds. The original 100 frames at 30 FPS allow about 3.33 seconds at any frame rate. |
+| `LARP_BVH_LARGE_POOL` | Use the 1,024-entry moving-object pool on cards with at least 10 GiB of dedicated memory. Smaller cards and unknown capacities keep the original allocation. |
+| `LARP_LOADING_FPS` | Limit loading and front-end screens to 60 FPS. Use 1 to 1000 to choose a limit or 0 to disable it. Gameplay, the pause menu, benchmarks and scripted runs retain their own pacing. |
 
 ## The trainer
 

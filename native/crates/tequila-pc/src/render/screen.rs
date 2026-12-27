@@ -35,6 +35,8 @@ use crate::title::get;
 #[path = "screen_generated.rs"]
 mod generated;
 use generated::{Engines, Generated};
+#[path = "screen_over.rs"]
+mod over;
 #[path = "screen_streamline.rs"]
 mod through;
 use through::{Record, Through, Turn};
@@ -60,6 +62,7 @@ fn buffers_asked(said: Option<&str>) -> u32 {
 /// Presents the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
+const TEXEL_WORDS: usize = 20;
 const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
 const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
 
@@ -247,6 +250,21 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
     })
 }
 
+// Nerr / beef-71 f3080e5 (GPL-3.0-or-later). The borderless window already handles its own bars.
+// Keep the swapchain, motion inputs and picture the same size, including during creation and resize.
+fn present_canvas(picture: [u32; 2], meant: [u32; 2], inside: Option<[u32; 2]>, generated_borderless: bool) -> Canvas {
+    if generated_borderless { Canvas::of(picture, None) } else { Canvas::of(meant, inside) }
+}
+
+fn borderless() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_POPUP};
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_FG_BORDERLESS")) && window::handle().is_some_and(|hwnd| {
+        // SAFETY: read the current style of the engine's window (a popup while it covers its screen).
+        unsafe { GetWindowLongPtrW(hwnd as _, GWL_STYLE) as u32 & WS_POPUP != 0 }
+    })
+}
+
 /// `LARP_PRESENT_QUEUE`: the window has a queue of its own (`0`: never); else with generated pictures, with neural rendering beside the
 /// engine's frame, where the end of a frame runs beside the next one, and on cards with less than 10 GB. (Not for Frame Warp alone: what it goes by is taken when its list is recorded, and the engine's
 /// queue, which else waits for the window's before each frame, stands still 0.2 ms less.)
@@ -353,15 +371,17 @@ impl State {
         // (While it is put away, a window has no size: it keeps the one it had.)
         self.inside = window::inside().or(self.inside);
         let meant = canvas::meant_for(size);
-        let canvas = Canvas::of(meant, self.inside);
         let picture_is = size;
-        let size = canvas.size;
         // A menu change during a present belongs to the next one. The proxy and the
         // ordinary generators must never both take the same frame.
         let request = generate::asked();
         let intel = generate::intel_chain(request, || xefg::why_not().is_none());
         let dlss = request.0 > 0 && request.1 == generate::Generator::Dlss;
         let proxied = !intel && streamline::takes_window(dlss);
+        // A cutscene pause (Ok(0)) keeps the same chain. An unavailable generator leaves the ordinary canvas alone.
+        let fit = request.0 != 0 && borderless() && (intel || dlss && proxied || generate::wanted_by(request).is_ok());
+        let canvas = present_canvas(picture_is, meant, self.inside, fit);
+        let size = canvas.size;
         let hands = match (intel, proxied) {
             (true, _) => Hands::Intels(request.0),
             (_, true) => Hands::Streamlines,
@@ -381,8 +401,12 @@ impl State {
             self.catch_up()?;
             let _its = lock(&turn);
             self.settle()?;
-            if self.chain.take().is_some_and(|c| c.intel.is_some() && !intel || c.streamline.is_some() && !proxied) {
-                generate::let_go();
+            if let Some(chain) = self.chain.take() {
+                let leaving = chain.intel.is_some() && !intel || chain.streamline.is_some() && !proxied;
+                chain.retire();
+                if leaving {
+                    generate::let_go();
+                }
             }
         }
         let window = match &self.chain {
@@ -746,9 +770,14 @@ impl Sheet {
     }
 
     fn new(device: &ID3D12Device, texels: usize, has: Arc<Pane>) -> Result<Sheet, String> {
+        let (buffer, at) = Self::upload(device, 4 * texels.max(1) as u64)?;
+        Ok(Sheet { buffer, at, texels, has, until: 0 })
+    }
+
+    fn upload(device: &ID3D12Device, bytes: u64) -> Result<(ID3D12Resource, *mut u32), String> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 4 * texels.max(1) as u64,
+            Width: bytes,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -765,7 +794,7 @@ impl Sheet {
                 .map_err(err("memory for a panel"))?;
             let buffer = buffer.ok_or("no memory for a panel")?;
             buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)).map_err(err("memory for a panel"))?;
-            Ok(Sheet { buffer, at: at.cast(), texels, has, until: 0 })
+            Ok((buffer, at.cast()))
         }
     }
 }
@@ -947,6 +976,8 @@ struct Chain {
     views: ID3D12DescriptorHeap,
     /// The buffers are those of NVIDIA's Streamline.
     streamline: Option<Through>,
+    /// Keeps the desktop visual attached while another program holds the old HWND swap chain.
+    composition: Option<over::Over>,
     swap: IDXGISwapChain3,
     /// How many buffers there are.
     count: u32,
@@ -968,6 +999,20 @@ struct Intel {
 }
 
 impl Chain {
+    /// Darner 4c86811 (GPL-3.0-or-later). After all queues settle, give overlays a resize
+    /// notification so they can release their buffer references before the next chain is made.
+    fn retire(mut self) {
+        self.targets.clear();
+        // Dropping Through notifies Streamline of the resize and releases its views.
+        drop(self.streamline.take());
+        if self.composition.is_none() {
+            // SAFETY: the present turn is locked and no list of ours still uses a back buffer.
+            if let Err(e) = unsafe { self.swap.ResizeBuffers(self.count, 8, 8, self.format, flags(self.tears)) } {
+                tracing::warn!("PC renderer: could not shrink the retiring swap chain: {e}");
+            }
+        }
+    }
+
     fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, hands: Hands) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
         let count = if hands == Hands::Streamlines { streamline::buffers() } else { buffers() };
@@ -976,7 +1021,7 @@ impl Chain {
             let factory: IDXGIFactory5 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err("a window's buffers"))?;
             let mut can = BOOL(0);
             let asked = factory.CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, (&raw mut can).cast(), size_of::<BOOL>() as u32);
-            let tears = asked.is_ok() && can.as_bool() && !on("LARP_NO_TEARING");
+            let mut tears = asked.is_ok() && can.as_bool() && !on("LARP_NO_TEARING");
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size[0],
                 Height: size[1],
@@ -989,6 +1034,7 @@ impl Chain {
                 ..Default::default()
             };
             // (The buffers are named last, to go first if this comes to nothing.)
+            let mut composition = None;
             let (proxy, swap) = if let Hands::Intels(many) = hands {
                 let (swap, proxy) = xefg::Proxy::new(device, queue, hwnd, &desc, &factory, many)?;
                 (Some(proxy), swap)
@@ -996,7 +1042,22 @@ impl Chain {
                 // (What the display can do was asked of Windows' own; Streamline's makes the buffers, with that one behind it.)
                 let its = if hands == Hands::Streamlines { Some(streamline::upgrade_factory(&factory).ok_or("Streamline takes no window")?) } else { None };
                 let maker: &IDXGIFactory2 = its.as_ref().unwrap_or(&factory);
-                let swap = maker.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?;
+                let swap = match maker.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None) {
+                    Ok(swap) => swap,
+                    // The generator paths fall back through Hands::Windows first. Composition
+                    // has no tearing flag and bypasses only the unavailable HWND attachment.
+                    Err(why) if hands == Hands::Windows => {
+                        tears = false;
+                        let desc = DXGI_SWAP_CHAIN_DESC1 { Flags: flags(false).0 as u32, ..desc };
+                        let swap = factory.CreateSwapChainForComposition(queue, &desc, None)
+                            .map_err(|e| format!("window buffers failed ({why}), composition buffers failed ({e})"))?;
+                        composition = Some(over::Over::new(window, &swap)
+                            .map_err(|e| format!("window buffers failed ({why}), DirectComposition failed ({e})"))?);
+                        tracing::warn!("PC renderer: HWND swap chain unavailable ({why}), presenting through DirectComposition");
+                        swap
+                    }
+                    Err(e) => return Err(err("a window's buffers")(e)),
+                };
                 (None, swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?)
             };
             // (Alt+Enter is the window's own affair: what DXGI makes of it shows nothing of a chain like this.)
@@ -1017,7 +1078,7 @@ impl Chain {
                 }
             };
             let streamline = (hands == Hands::Streamlines).then(|| Through::new(view));
-            Chain { targets: Vec::new(), views, streamline, swap, count, window, size, format, tears, bright: false, intel }
+            Chain { targets: Vec::new(), views, streamline, composition, swap, count, window, size, format, tears, bright: false, intel }
         };
         chain.take(device)?;
         tracing::info!(
@@ -1142,22 +1203,91 @@ struct Laid<'a> {
     shines: Option<f32>,
 }
 
+// Nerr / beef-71 244bfca and 835b4ea (GPL-3.0-or-later). One upload page holds a strip of
+// aligned slots per flight. Append pages instead of replacing storage referenced by a live list.
+const CBV_STRIDE: usize = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as usize;
+const PANES: usize = 65536 / (IN_THE_AIR * CBV_STRIDE);
+
+#[derive(Default)]
+struct PanelSlots {
+    pages: Vec<(ID3D12Resource, usize)>,
+    flight: usize,
+    next: usize,
+}
+
+impl PanelSlots {
+    fn slot(&self) -> (usize, usize) {
+        (self.next / PANES, (self.flight * PANES + self.next % PANES) * CBV_STRIDE)
+    }
+
+    fn put(&mut self, device: &ID3D12Device, constants: &[u32; 8]) -> Result<u64, String> {
+        let (page, offset) = self.slot();
+        if page == self.pages.len() {
+            let (buffer, cpu) = Sheet::upload(device, (IN_THE_AIR * PANES * CBV_STRIDE) as u64)?;
+            self.pages.push((buffer, cpu as usize));
+        }
+        self.next += 1; // Advance only after successful allocation.
+        let (buffer, cpu) = &self.pages[page];
+        // SAFETY: Air::open waited for this list. Each panel has a unique slot until the next reuse.
+        unsafe {
+            std::ptr::copy_nonoverlapping(constants.as_ptr(), (cpu + offset) as *mut u32, constants.len());
+            Ok(buffer.GetGPUVirtualAddress() + offset as u64)
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Draw {
+    Picture,
+    Panel,
+    InlinePanel,
+}
+
 struct Pass {
     signature: ID3D12RootSignature,
+    pane_signature: Option<ID3D12RootSignature>,
+    slots: PanelSlots,
     /// Two views for each list, and two more for what it draws beside the window.
     views: ID3D12DescriptorHeap,
-    /// The pipelines for each format of a window: for the pictures, for a panel (true).
-    made: Vec<((DXGI_FORMAT, bool), ID3D12PipelineState)>,
+    /// Keep both panel pipelines alive if we fall back after recording any CBV draws.
+    made: Vec<((DXGI_FORMAT, Draw), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
 }
 
 impl Pass {
+    fn panel_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+        // screen.hlsl: cbuffer P at b0 and ByteAddressBuffer sheet at t0.
+        let parameters = [D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV].map(|kind| D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1::default() },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        });
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                    NumParameters: parameters.len() as u32,
+                    pParameters: parameters.as_ptr(),
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: descriptions and serialized bytes live through their calls.
+        unsafe {
+            let mut blob = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).map_err(err("the panel's root signature"))?;
+            let blob = blob.ok_or("no root signature for a panel")?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes).map_err(err("the panel's root signature"))
+        }
+    }
+
     fn new(device: &ID3D12Device) -> Result<Pass, String> {
         let parameters = [
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 17, ..Default::default() } },
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: TEXEL_WORDS as u32, ..Default::default() } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             // A panel's texels.
@@ -1200,7 +1330,14 @@ impl Pass {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
+            let pane_signature = if super::dlss_inputs::says("LARP_PC_PANEL_CBV") {
+                Self::panel_signature(device).inspect_err(|why| tracing::warn!("PC renderer: using inline panel constants: {why}")).ok()
+            } else {
+                None
+            };
             Ok(Pass {
+                pane_signature,
+                slots: PanelSlots::default(),
                 signature: device.CreateRootSignature(0, bytes).map_err(err("the present's root signature"))?,
                 views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
                 made: Vec::new(),
@@ -1209,13 +1346,15 @@ impl Pass {
         }
     }
 
-    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, pane: bool) -> Result<ID3D12PipelineState, String> {
-        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, pane)) {
+    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, draw: Draw) -> Result<ID3D12PipelineState, String> {
+        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, draw)) {
             return Ok(p.clone());
         }
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
+        let pane = draw != Draw::Picture;
+        let signature = if draw == Draw::Panel { self.pane_signature.as_ref().ok_or("no panel signature")? } else { &self.signature };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: ManuallyDrop::new(Some(self.signature.clone())),
+            pRootSignature: ManuallyDrop::new(Some(signature.clone())),
             VS: code(CORNER),
             PS: code(if pane { PANE } else { TEXEL }),
             SampleMask: u32::MAX,
@@ -1239,7 +1378,7 @@ impl Pass {
         // SAFETY: the reference it took above, once.
         unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
         let made = made.map_err(err("the present's pipeline"))?;
-        self.made.push(((format, pane), made.clone()));
+        self.made.push(((format, draw), made.clone()));
         Ok(made)
     }
 
@@ -1256,14 +1395,29 @@ impl Pass {
         sheet: u64,
         white: f32,
     ) -> Result<(), String> {
-        let pipeline = self.pipeline(device, format, true)?;
         let ([x, y], [width, height]) = (pane.at, pane.size);
-        let constants = [x, y, width, height, white.to_bits()];
+        let constants = [x, y, width, height, white.to_bits(), 0, 0, 0];
+        let panel = if self.pane_signature.is_some() {
+            self.pipeline(device, format, Draw::Panel)
+                .and_then(|p| self.slots.put(device, &constants).map(|va| (p, va)))
+                .inspect_err(|why| tracing::warn!("PC renderer: falling back to inline panel constants: {why}"))
+                .ok()
+        } else {
+            None
+        };
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {
-            list.SetPipelineState(&pipeline);
-            list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            if let Some((pipeline, va)) = panel {
+                list.SetGraphicsRootSignature(self.pane_signature.as_ref().unwrap());
+                list.SetPipelineState(&pipeline);
+                list.SetGraphicsRootConstantBufferView(0, va);
+            } else {
+                let pipeline = self.pipeline(device, format, Draw::InlinePanel)?;
+                list.SetGraphicsRootSignature(&self.signature);
+                list.SetPipelineState(&pipeline);
+                list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            }
             list.SetGraphicsRootShaderResourceView(1, sheet);
             list.RSSetScissorRects(&[room]);
             list.DrawInstanced(3, 1, 0, 0);
@@ -1294,8 +1448,13 @@ impl Pass {
         const UNDER_IS_BRIGHT: u32 = 8;
         const OVER_IS_BRIGHT: u32 = 16;
         const IN_LIGHT: u32 = 32;
-        let pipeline = self.pipeline(device, format, false)?;
+        let pipeline = self.pipeline(device, format, Draw::Picture)?;
         let beside_the_window = n >= IN_THE_AIR as u32;
+        if !beside_the_window {
+            // Both the ordinary and generated present call draw once before all their lay calls.
+            self.slots.flight = n as usize;
+            self.slots.next = 0;
+        }
         let slot = 2 * (n % (2 * IN_THE_AIR as u32));
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
@@ -1345,8 +1504,11 @@ impl Pass {
             let by = picture[0] as f32 / size[0] as f32;
             let [width, height] = size.map(|n| (n as f32).to_bits());
             let times = wanted.times() * if bright { hdr::brightness() } else { 1.0 };
-            let constants =
-                [slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top, by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits()];
+            let [red, green, blue] = wanted.tint(bright).map(f32::to_bits);
+            let constants: [u32; TEXEL_WORDS] = [
+                slot, slot + 1, what, laid.white.to_bits(), width, height, times.to_bits(), fit, radar, edge, left, top,
+                by.to_bits(), beside.to_bits(), wanted.lift.to_bits(), hdr::ORDINARY.to_bits(), laid.shines.unwrap_or(0.0).to_bits(), red, green, blue,
+            ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);
@@ -1431,6 +1593,55 @@ fn dimmed(c: [f64; 3], white: f64, bend: bool) -> [f64; 3] {
     // BT.2020 to BT.709.
     const NARROW: [[f64; 3]; 3] = [[1.6604910, -0.5876411, -0.0728499], [-0.1245505, 1.1328999, -0.0083494], [-0.0181508, -0.1005789, 1.1187297]];
     NARROW.map(|row| (row.iter().zip(nits).map(|(m, n)| m * n).sum::<f64>() / white).max(0.0)).map(|light| if bend { bent(light) } else { light }.min(1.0).powf(1.0 / 2.2))
+}
+
+#[test]
+fn panel_slots_are_disjoint_across_flights_and_grow_without_a_draw_limit() {
+    let mut slots = PanelSlots::default();
+    let mut used = std::collections::HashSet::new();
+    for flight in 0..IN_THE_AIR {
+        slots.flight = flight;
+        slots.next = 0;
+        for _ in 0..(PANES * 2 + 1) {
+            let (page, offset) = slots.slot();
+            slots.next += 1;
+            assert!(used.insert((page, offset)));
+            assert!(offset.is_multiple_of(256) && offset + 256 <= 65536);
+        }
+    }
+}
+
+#[test]
+fn a_panel_pipeline_can_grow_its_upload_without_replacing_a_live_page() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    assert_eq!(pass.pane_signature.is_some(), super::dlss_inputs::says("LARP_PC_PANEL_CBV"));
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pass.pipeline(&gpu.device, format, Draw::InlinePanel).unwrap();
+    if pass.pane_signature.is_some() {
+        pass.pipeline(&gpu.device, format, Draw::Panel).unwrap();
+        let mut used = std::collections::HashSet::new();
+        for flight in 0..IN_THE_AIR {
+            pass.slots.flight = flight;
+            pass.slots.next = 0;
+            for panel in 0..=PANES {
+                let constants = [panel as u32, flight as u32, 1, 1, 0, 0, 0, 0];
+                let address = pass.slots.put(&gpu.device, &constants).unwrap();
+                assert!(address.is_multiple_of(CBV_STRIDE as u64) && used.insert(address));
+            }
+        }
+        assert_eq!(pass.slots.pages.len(), 2);
+    }
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
+fn borderless_frame_generation_keeps_picture_dimensions() {
+    let picture = [3840, 2160];
+    let meant = [1920, 1080];
+    let inside = Some([3440, 1440]);
+    assert_eq!(present_canvas(picture, meant, inside, true), Canvas { size: picture, picture, at: [0, 0] });
+    assert_eq!(present_canvas(picture, meant, inside, false), Canvas::of(meant, inside));
 }
 
 #[cfg(test)]

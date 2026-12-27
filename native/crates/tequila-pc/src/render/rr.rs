@@ -75,6 +75,16 @@ const NEEDS_CARD: u64 = 19 << 29;
 /// So long after that was so last it stays away: it is not to come and go.
 const STAYS_AWAY_MS: u64 = 15_000;
 
+pub(super) fn force_enabled() -> bool {
+    static FORCED: OnceLock<bool> = OnceLock::new();
+    *FORCED.get_or_init(|| std::env::var("LARP_RR_FORCE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")))
+}
+
+// Ememas07/tequila (GPL-3.0-or-later). A one-shot raw title patch must not outlive its denoiser.
+pub(super) fn enough_card_for_raw(room: u64, force: bool) -> bool {
+    force || room == 0 || room >= NEEDS_CARD
+}
+
 /// Whether there is no room for it: `was` and `last` (when that was so last, in milliseconds) from the look before.
 fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u64) -> (bool, u64) {
     if room != 0 && room < NEEDS_CARD && (generates || short) { (true, now) } else { (was && now.saturating_sub(last) < STAYS_AWAY_MS, last) }
@@ -83,13 +93,12 @@ fn no_room(room: u64, generates: bool, short: bool, was: bool, now: u64, last: u
 /// A frame ended, and so much of the card's memory is ours to use. On a small card Super Resolution and the engine's own filters take its place while
 /// pictures are generated or memory is short. (`LARP_RR_FORCE=1`: never.) From Tequila's `rr.rs` (GPL-3.0-or-later).
 pub(super) fn has_room(room: u64, short: bool) {
-    static FORCED: OnceLock<bool> = OnceLock::new();
     static BEGAN: OnceLock<Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
     if !ASKED.load(Relaxed) || !THERE.load(Relaxed) || room == 0 {
         return;
     }
-    if *FORCED.get_or_init(|| std::env::var("LARP_RR_FORCE").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))) {
+    if force_enabled() {
         return;
     }
     let now = BEGAN.get_or_init(Instant::now).elapsed().as_millis() as u64;

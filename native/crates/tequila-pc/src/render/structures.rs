@@ -284,7 +284,7 @@ impl Recorder {
         // SAFETY: the caller's: geometry the engine has described.
         let geometries = unsafe { job.of.geometries() };
         let sum = job.of.sum(&geometries);
-        let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0);
+        let again = job.again && before.is_some_and(|b| b.sum == sum && b.flags & ALLOW_UPDATE != 0 && all.may_be_updated(top, b.flags, job.of.wanted()));
         // (Asked now: what the engine was told once may have been for fewer instances.)
         let sizes = all.sizes(&job.of, &geometries);
         if !again && sizes[0] > room {
@@ -603,6 +603,11 @@ impl Recorder {
                 r.rays.counts.unpacked.fetch_add(batch.unpacking.iter().filter(|r| r.step != Step::Instances).count() as u64, Relaxed);
             }
             run(&batch.beside);
+            // Darner 667a533 (GPL-3.0-or-later). Finish the side dispatches even when
+            // the following builds are deferred to another list.
+            if r.rays.at_once().is_some() && !batch.beside.is_empty() {
+                rays::barrier(&list);
+            }
         }
         self.tracker.memory();
         self.worked = true;
@@ -626,7 +631,11 @@ impl Recorder {
         let r = self.shared();
         // SAFETY: the caller's list; buffers that live as long as it runs.
         unsafe {
-            for b in builds {
+            let at_once = r.rays.at_once();
+            for (i, b) in builds.iter().enumerate() {
+                if at_once.is_some_and(|most| i != 0 && i % most == 0) {
+                    rays::barrier(list);
+                }
                 if b.of.kind == TOP {
                     self.mark(clock::TOPS, || "structures for rays: of instances".into());
                 } else {

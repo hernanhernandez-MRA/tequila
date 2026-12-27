@@ -213,6 +213,19 @@ fn builds_beside_the_graphics_queue_are_of_what_was_there() {
 
 #[test]
 fn rays_hit_what_the_engine_described() {
+    rays_hit_what_was_described();
+}
+
+/// The same with the care AMD's driver wants, which changes nothing of what is hit.
+#[test]
+fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
+    use super::super::super::card::{Radeon, TEST_RADEON};
+    let before = TEST_RADEON.replace(Some(Radeon::Rdna2));
+    rays_hit_what_was_described();
+    TEST_RADEON.set(before);
+}
+
+fn rays_hit_what_was_described() {
     let Some(mut s) = Scene::new() else { return };
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);

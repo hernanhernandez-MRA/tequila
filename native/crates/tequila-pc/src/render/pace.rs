@@ -36,6 +36,35 @@ fn length(asked: Duration, cap: Option<u32>) -> Duration {
     }
 }
 
+// LMB v0.9.0 larp-gpu/frame.rs and overlay/ingame.rs (GPL-3.0-or-later).
+fn parse_loading_cap(raw: Option<&str>) -> Duration {
+    match raw.and_then(|s| s.trim().parse::<u32>().ok()) {
+        Some(0) => Duration::ZERO,
+        Some(fps @ 1..=1000) => Duration::from_micros(u64::from((1_000_000 + fps / 2) / fps)),
+        _ => SIXTIETH,
+    }
+}
+
+fn benchmark(key: &str) -> bool {
+    matches!(key, "LARP_BENCHMARK" | "LARP_INPUT_SCRIPT") || key.starts_with("LARP_BENCH_") && key != "LARP_BENCH_ROUTE"
+}
+
+fn loading_cap() -> Duration {
+    static CAP: OnceLock<Duration> = OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        if std::env::vars_os().any(|(key, _)| key.to_str().is_some_and(benchmark)) {
+            return Duration::ZERO;
+        }
+        parse_loading_cap(std::env::var("LARP_LOADING_FPS").ok().as_deref())
+    });
+    if !cap.is_zero() && tequila_input::on_loading_screen() { cap } else { Duration::ZERO }
+}
+
+fn scheduled(frame: Duration, loading: Duration, pace: impl FnOnce(Duration) -> Duration) -> Duration {
+    // Vblank alignment can shorten an interval. Keep the cap on both sides.
+    pace(frame.max(loading)).max(loading)
+}
+
 /// A switch that is on unless it says otherwise.
 fn on(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|o| v.trim().eq_ignore_ascii_case(o)))
@@ -130,7 +159,7 @@ impl Pace {
     /// The engine wants frames of so many microseconds (0: as it likes).
     pub(super) fn set(&self, microseconds: u32) {
         let asked = if microseconds == 0 { SIXTIETH } else { Duration::from_micros(microseconds.into()) };
-        let every = length(asked, (self.cap)());
+        let every = length(asked, (self.cap)()).max(loading_cap());
         {
             let mut c = self.clock();
             c.asked = asked;
@@ -143,11 +172,12 @@ impl Pace {
     pub(super) fn wait(&self, event: u32, milliseconds: u32, how: u32) -> (bool, Option<u64>) {
         let place = (event as usize).min(2);
         let limit = Duration::from_millis(milliseconds.into());
+        let loading = loading_cap();
         let (tick, left, every) = {
             let mut c = self.clock();
             let now = Instant::now();
             // (The player may have changed it.)
-            let every = super::vblanks::paced(length(c.asked, (self.cap)()));
+            let every = scheduled(length(c.asked, (self.cap)()), loading, super::vblanks::paced);
             if every != c.every {
                 c.set(every, now);
             }
@@ -162,7 +192,12 @@ impl Pace {
         };
         let came = left <= limit;
         let slept = left.min(limit);
-        sleep(slept, place);
+        if loading.is_zero() {
+            sleep(slept, place);
+        } else if !slept.is_zero() {
+            // Leave the CPU to the loading threads instead of spinning.
+            std::thread::sleep(slept);
+        }
         if came {
             let mut c = self.clock();
             c.last[place] = c.last[place].max(tick);
@@ -236,6 +271,31 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn loading_screen_fps_defaults_to_sixty_and_accepts_zero_or_valid_overrides() {
+        for raw in [None, Some("bogus"), Some("1001")] {
+            assert_eq!(parse_loading_cap(raw), Duration::from_micros(16_667));
+        }
+        assert_eq!(parse_loading_cap(Some("0")), Duration::ZERO);
+        assert_eq!(parse_loading_cap(Some(" 120 ")), Duration::from_micros(8_333));
+        assert_eq!(parse_loading_cap(Some("1")), Duration::from_secs(1));
+        assert_eq!(parse_loading_cap(Some("1000")), Duration::from_millis(1));
+        for key in ["LARP_BENCHMARK", "LARP_INPUT_SCRIPT", "LARP_BENCH_SECONDS"] {
+            assert!(benchmark(key));
+        }
+        assert!(!benchmark("LARP_BENCH_ROUTE"));
+    }
+
+    #[test]
+    fn loading_survives_vblank_shortening_and_gameplay_resumes_at_once() {
+        let gameplay = Duration::from_micros(4_167);
+        let paced = |frame: Duration| frame.min(Duration::from_micros(16_600));
+        assert_eq!(scheduled(gameplay, SIXTIETH, paced), SIXTIETH);
+        assert_eq!(scheduled(gameplay, Duration::ZERO, paced), gameplay);
+        let film = Duration::from_micros(33_333);
+        assert_eq!(scheduled(film, SIXTIETH, |it| it), film);
+    }
 
     #[test]
     fn a_frame_is_as_long_as_the_engine_and_the_player_want() {

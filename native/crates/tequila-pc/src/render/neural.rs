@@ -66,6 +66,29 @@ pub(crate) fn ask_part(part: f32) {
     PART.store(part.clamp(0.25, 1.0).to_bits(), Relaxed);
 }
 
+// Darner 91a50d0 (GPL-3.0-or-later). These are presentation settings, separate from
+// the NGX options in dlss5.ini. Editing those options must leave both F10 controls intact.
+const MOST_PASSES: u32 = 10;
+static REQUESTED_PASSES: AtomicU32 = AtomicU32::new(1);
+static COLOR: AtomicU32 = AtomicU32::new(1f32.to_bits());
+
+pub(crate) fn ask_passes(passes: u32) {
+    let passes = passes.clamp(1, MOST_PASSES);
+    if REQUESTED_PASSES.swap(passes, Relaxed) != passes {
+        EPOCH.fetch_add(1, Relaxed);
+        NO_USE.store(false, Relaxed);
+    }
+}
+
+pub(crate) fn ask_color(color: f32) {
+    let color = color.clamp(0.0, 1.0);
+    let before = f32::from_bits(COLOR.swap(color.to_bits(), Relaxed));
+    if (before < 1.0) != (color < 1.0) {
+        EPOCH.fetch_add(1, Relaxed);
+        NO_USE.store(false, Relaxed);
+    }
+}
+
 /// The model has worked since it was switched on.
 static WORKED: AtomicBool = AtomicBool::new(false);
 
@@ -257,6 +280,7 @@ struct Constants {
     work: [u32; 2],
     white: f32,
     most: f32,
+    colour: f32,
 }
 const WORDS: u32 = (size_of::<Constants>() / 4) as u32;
 
@@ -657,7 +681,8 @@ impl Room {
 /// What the textures around the model take.
 fn needs(key: &Key) -> u64 {
     let of = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
-    4 * of(key.size) + 8 * of(key.work)
+    // Extra passes alternate with one additional texture, independent of the pass count.
+    4 * of(key.size) + (8 + 4 * u64::from(key.passes > 1)) * of(key.work)
 }
 
 /// What it is made for. Anything else, and it is made anew.
@@ -668,11 +693,18 @@ struct Key {
     work: [u32; 2],
     format: u32,
     hdr: bool,
+    passes: u32,
+    /// Resolve even at full size in SDR when restoring the original colours.
+    laid: bool,
 }
 
 struct Made {
     key: Key,
-    feature: Feature,
+    /// Each pass owns its own temporal history.
+    features: Vec<Feature>,
+    /// Built once when the available pass count is known.
+    status: String,
+    aside: Option<ID3D12Resource>,
     /// What the model is shown and what it gives, where that is not the picture itself.
     between: Option<[ID3D12Resource; 2]>,
     out: ID3D12Resource,
@@ -804,7 +836,7 @@ impl Session {
 fn make(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, key: Key, seen: DXGI_FORMAT) -> Result<Made, String> {
     let &(ngx, able) = CORE.get().ok_or("there is no NGX")?;
     // (NGX has no views in a typeless texture's own format.)
-    let between = if key.hdr || key.work != key.size || typeless(key.format) {
+    let between = if key.hdr || key.laid || key.work != key.size || typeless(key.format) {
         Some([written(device, key.work, PROXY)?, written(device, key.work, PROXY)?])
     } else {
         None
@@ -818,9 +850,36 @@ fn make(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, key: Key, seen
         PAST.store(direct.is_ok(), Relaxed);
         direct.map_err(|why| format!("{}; past NGX: {why}", why_not(able, ngx, &said)))
     })?;
+    let direct = feature.direct;
+    let mut features = vec![feature];
+    let mut aside = None;
+    if key.passes > 1 {
+        let format = if between.is_some() { PROXY } else { seen };
+        let more = written(device, key.work, format).and_then(|extra| {
+            aside = Some(extra);
+            for _ in 1..key.passes {
+                features.push(Feature::new(ngx, direct, list, key.work)?);
+            }
+            Ok(())
+        });
+        if let Err(why) = more {
+            if features.len() == 1 {
+                aside = None;
+            }
+            tracing::warn!("neural rendering: created {} of {} passes: {why}", features.len(), key.passes);
+        }
+    }
     WORKED.store(true, Relaxed);
-    tracing::info!("neural rendering: made for a picture of {:?} (format {}{}), the model works at {:?}", key.size, key.format, if key.hdr { ", HDR10" } else { "" }, key.work);
-    Ok(Made { key, feature, between, out })
+    tracing::info!("neural rendering: made for a picture of {:?} (format {}{}), the model works at {:?}, {} pass(es)", key.size, key.format, if key.hdr { ", HDR10" } else { "" }, key.work, features.len());
+    let passes = features.len();
+    let status = if passes < key.passes as usize {
+        format!("running {passes} of {} passes, additional passes unavailable", key.passes)
+    } else if passes > 1 {
+        format!("it works on the picture as shown, {passes} passes")
+    } else {
+        "it works on the picture as shown".into()
+    };
+    Ok(Made { key, features, status, aside, between, out })
 }
 
 fn bridge(device: &ID3D12Device) -> Result<&'static Bridge, String> {
@@ -869,8 +928,11 @@ pub(super) unsafe fn over(
     let part = f32::from_bits(PART.load(Relaxed));
     // (Nothing is made yet: nothing would be made for nothing.)
     let part = if s.made.is_none() { s.settles = Settles { counts: part, wish: None }; part } else { s.settles.to(part, Instant::now()) };
+    let color = f32::from_bits(COLOR.load(Relaxed));
     let key = Key {
         epoch: EPOCH.load(Relaxed),
+        passes: REQUESTED_PASSES.load(Relaxed),
+        laid: color < 1.0,
         size,
         work: worked_at(size, part),
         format: desc.Format.0 as u32,
@@ -934,18 +996,18 @@ pub(super) unsafe fn over(
         keeps.push(Box::new(inputs.copies.clone()));
         let reset = inputs.said.reset || s.last.is_none_or(|last| last.elapsed() > GAP);
         // SAFETY: the caller's; what is ours is kept with the list, and lies at home between presents.
-        unsafe { made.work(device, list, picture, seen, white, &inputs, reset) }?;
-        Ok(made.out.clone())
+        unsafe { made.work(device, list, (picture, seen), (white, color), &inputs, reset) }?;
+        Ok(made)
     });
     match done {
-        Ok(out) => {
+        Ok(made) => {
             s.last = Some(Instant::now());
             #[cfg(test)]
             {
                 s.worked += 1;
             }
-            s.say("it works on the picture as shown", true);
-            Some((out, seen))
+            s.say(&made.status, true);
+            Some((made.out.clone(), seen))
         }
         Err(why) => {
             s.refuse(key, &why);
@@ -957,39 +1019,55 @@ pub(super) unsafe fn over(
 impl Made {
     /// # Safety
     /// As for [`over`]; this and the frame's copies live until the list has run.
-    #[allow(clippy::too_many_arguments)]
     unsafe fn work(
         &self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList7,
-        picture: &ID3D12Resource,
-        seen: DXGI_FORMAT,
-        white: Option<f32>,
+        (picture, seen): (&ID3D12Resource, DXGI_FORMAT),
+        (white, color): (Option<f32>, f32),
         inputs: &Inputs,
         reset: bool,
     ) -> Result<(), String> {
         let Key { size, work, .. } = self.key;
         let Some([shown, given]) = &self.between else {
             // SAFETY: the caller's.
-            return unsafe {
-                turn(list, &[&self.out], Lie::Home, Lie::Written);
-                let done = self.feature.evaluate(list, picture, &self.out, size, inputs, reset);
-                turn(list, &[&self.out], Lie::Written, Lie::Home);
-                done
-            };
+            return unsafe { passes(&self.features, list, picture, [&self.out, self.aside.as_ref().unwrap_or(&self.out)], size, inputs, reset) };
         };
         let bridge = bridge(device)?;
         // SAFETY: the caller's; each is turned before it is written and back before it is read.
         unsafe {
             encode(bridge, list, (picture, seen), shown, self.key, white);
-            turn(list, &[given], Lie::Home, Lie::Written);
-            let done = self.feature.evaluate(list, shown, given, work, inputs, reset);
-            turn(list, &[given], Lie::Written, Lie::Home);
-            done?;
-            resolve(bridge, list, (picture, seen), [shown, given], &self.out, self.key, white);
+            passes(&self.features, list, shown, [given, self.aside.as_ref().unwrap_or(given)], work, inputs, reset)?;
+            resolve(bridge, list, (picture, seen), [shown, given], &self.out, constants(self.key, white, true, color));
         }
         Ok(())
     }
+}
+
+/// Alternate destinations backwards from the final pass so the last result always lands in the output texture.
+fn gives_last(n: usize, of: usize) -> bool {
+    (of - 1 - n) % 2 == 0
+}
+
+/// The models one after the other: the first on `picture`, each other on what the one before gave. The last one's answer is in `last`; `aside` is
+/// another texture where there are several.
+///
+/// # Safety
+/// As for [`Feature::evaluate`]; `last` and `aside` are at home, and are again behind this.
+unsafe fn passes(features: &[Feature], list: &ID3D12GraphicsCommandList7, picture: &ID3D12Resource, [last, aside]: [&ID3D12Resource; 2], size: [u32; 2], inputs: &Inputs, reset: bool) -> Result<(), String> {
+    let mut from = picture;
+    for (n, feature) in features.iter().enumerate() {
+        let into = if gives_last(n, features.len()) { last } else { aside };
+        // SAFETY: the caller's; each is turned before it is written and back before it is read.
+        unsafe {
+            turn(list, &[into], Lie::Home, Lie::Written);
+            let done = feature.evaluate(list, from, into, size, inputs, reset);
+            turn(list, &[into], Lie::Written, Lie::Home);
+            done?;
+        }
+        from = into;
+    }
+    Ok(())
 }
 
 /// At the picture's own size each pixel the model sees is one of the picture's. `LARP_NR_ENCODE_ONE_TAP=0`: it is the mean of four times that one.
@@ -998,7 +1076,7 @@ fn one_tap() -> bool {
     *ON.get_or_init(|| says("LARP_NR_ENCODE_ONE_TAP"))
 }
 
-fn constants(key: Key, white: Option<f32>, resolve: bool) -> Constants {
+fn constants(key: Key, white: Option<f32>, resolve: bool, colour: f32) -> Constants {
     Constants {
         resolve: resolve.into(),
         hdr: key.hdr.into(),
@@ -1008,6 +1086,7 @@ fn constants(key: Key, white: Option<f32>, resolve: bool) -> Constants {
         work: key.work,
         white: white.unwrap_or(1.0).max(80.0),
         most: MOST,
+        colour,
     }
 }
 
@@ -1019,7 +1098,7 @@ unsafe fn encode(bridge: &Bridge, list: &ID3D12GraphicsCommandList7, picture: (&
     // SAFETY: the caller's.
     unsafe {
         turn(list, &[shown], Lie::Home, Lie::Written);
-        bridge.pass(list, &[picture], (shown, PROXY), key.work, constants(key, white, false));
+        bridge.pass(list, &[picture], (shown, PROXY), key.work, constants(key, white, false, 1.0));
         turn(list, &[shown], Lie::Written, Lie::Home);
     }
 }
@@ -1028,11 +1107,18 @@ unsafe fn encode(bridge: &Bridge, list: &ID3D12GraphicsCommandList7, picture: (&
 ///
 /// # Safety
 /// As for [`encode`].
-unsafe fn resolve(bridge: &Bridge, list: &ID3D12GraphicsCommandList7, picture: (&ID3D12Resource, DXGI_FORMAT), [shown, given]: [&ID3D12Resource; 2], out: &ID3D12Resource, key: Key, white: Option<f32>) {
+unsafe fn resolve(
+    bridge: &Bridge,
+    list: &ID3D12GraphicsCommandList7,
+    picture: (&ID3D12Resource, DXGI_FORMAT),
+    [shown, given]: [&ID3D12Resource; 2],
+    out: &ID3D12Resource,
+    params: Constants,
+) {
     // SAFETY: the caller's.
     unsafe {
         turn(list, &[out], Lie::Home, Lie::Written);
-        bridge.pass(list, &[picture, (shown, PROXY), (given, PROXY)], (out, picture.1), key.size, constants(key, white, true));
+        bridge.pass(list, &[picture, (shown, PROXY), (given, PROXY)], (out, picture.1), params.size, params);
         turn(list, &[out], Lie::Written, Lie::Home);
     }
 }

@@ -34,10 +34,7 @@ fn put<T>(at: usize, value: T) {
 extern "system" fn memory(bytes: u64, of_heap: u8) -> u64 {
     let Some(s) = STATE.get() else { return 0 };
     let rays = &s.r.rays;
-    // (With ray tracing off a structure is as big as nothing.)
-    if bytes == 0 && !rays.on() {
-        return 0;
-    }
+    let Some(bytes) = rays.room_for(bytes, of_heap != 0) else { return 0 };
     if of_heap != 0 {
         let at = if STRETCH.get() { rays.take_stretch(bytes) } else { rays.take(bytes) };
         return at.unwrap_or_else(|| {

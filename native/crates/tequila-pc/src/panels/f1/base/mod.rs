@@ -43,9 +43,9 @@ pub(crate) mod gpu {
         option_env!("TEQUILA_BUILD_ID").unwrap_or("dev")
     }
 
-    /// (The card traces rays for this program always.)
+    /// The card traces no rays for this program, whatever the row says.
     pub(crate) fn ray_tracing_off() -> bool {
-        false
+        !crate::render::card_traces()
     }
 
     /// The window covers its screen, or does not; what it does then.
@@ -104,7 +104,7 @@ pub(crate) mod gpu {
 
     pub(crate) mod slfg {
         pub(crate) fn live() -> bool {
-            true
+            crate::render::streamline::active()
         }
     }
 

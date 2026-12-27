@@ -1,4 +1,4 @@
-//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--before <pack>] [--only <hash>[,<hash>..]] [--threads n] [--card <kind> | --amd | --other]`: makes the pack from
+//! `make-pack <the game's folder, or a created-shaders.bin> <render.pack> [--check] [--against <a ready pack>] [--before <pack>] [--only <hash>[,<hash>..]] [--threads n] [--card <kind> | --amd | --other] [--no-rays]`: makes the pack from
 //! the game's files or collected containers. `--check` has each program looked at by Microsoft's validator (of the Windows SDK), `--against` says what a
 //! ready pack has and ours has not (it is only looked at for its list). `--before` takes over what did not change from a pack this made before; what
 //! it was made with stands beside each (`<render.pack>.recipe`). `--only`: a pack of these programs alone, to look at them in no time; a mesh program has
@@ -48,6 +48,7 @@ fn validator() -> Option<PathBuf> {
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut before, mut only, mut threads) = (Vec::new(), false, None, None, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let mut card = Card { nvidia: true, lanes: 32, half: true, ..Card::default() };
+    let mut no_rays = false;
     let mut arguments = std::env::args().skip(1);
     while let Some(a) = arguments.next() {
         match a.as_str() {
@@ -63,10 +64,12 @@ fn run() -> Result<(), String> {
             "--card" => card = arguments.next().and_then(|n| n.parse().ok()).ok_or("--card wants a word like nvidia-32+half (tequila native-card says this PC's)")?,
             "--amd" => card = Card { amd: true, lanes: 64, half: true, ..Card::default() },
             "--other" => card = Card { lanes: 32, half: true, ..Card::default() },
+            "--no-rays" => no_rays = true,
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--before <pack>] [--only <hash>[,<hash>..]] [--threads n] [--card <kind> | --amd | --other]".to_owned()) };
+    card.no_rays |= no_rays;
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--before <pack>] [--only <hash>[,<hash>..]] [--threads n] [--card <kind> | --amd | --other] [--no-rays]".to_owned()) };
     let of = |e: std::io::Error| format!("{from}: {e}");
     let mut containers = if std::path::Path::new(from).is_dir() {
         of_game(from.as_ref(), threads).map_err(of)?

@@ -119,10 +119,14 @@ pub(super) fn before_the_device() {
     }
 }
 
+/// The player's library is there, and may do all it can (`LARP_MFG_STREAMLINE_MOST=1`: no more than the card is offered).
+pub(super) fn makes_most() -> bool {
+    UNLOCKER.load(Relaxed) && var("LARP_MFG_STREAMLINE_MOST").as_deref() != Some("1")
+}
+
 /// How many pictures there are to a frame at the most, where the library says `most`.
 pub(super) fn most(most: u32) -> u32 {
-    let held = var("LARP_MFG_STREAMLINE_MOST").as_deref() == Some("1");
-    if UNLOCKER.load(Relaxed) && !held { MOST } else { most }
+    if makes_most() { MOST } else { most }
 }
 
 /// Whether pictures beyond what the card is offered, or all of them, are somebody else's work: `each` to a frame.

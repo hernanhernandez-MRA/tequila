@@ -22,6 +22,7 @@ pub(crate) struct Ours {
     pub(crate) hash: u64,
     pub(crate) stage: &'static str,
     code: &'static [u8],
+    no_rays: Option<&'static [u8]>,
     views: Option<&'static str>,
     interface: Option<&'static str>,
     cbvs: Option<&'static str>,
@@ -98,6 +99,13 @@ pub(crate) fn of(hash: u64, stage: HwStage) -> Option<&'static Ours> {
     OURS.iter().find(|o| o.hash == hash && o.stage == name(stage) && o.allowed())
 }
 
+// Darner f45d664 (GPL-3.0-or-later). A non-DXR card needs the miss-only form even
+// where the normal pack prefers the translation. All 64 ray sites are compute replacements.
+pub(crate) fn without_rays(hash: u64) -> Option<Ours> {
+    let own = OURS.iter().find(|o| o.hash == hash && o.stage == "compute")?;
+    Some(Ours { code: own.no_rays?, views: None, ..*own })
+}
+
 /// The version of our pixel program `hash` that takes its 16-bit values two to a dword (`shaders/replace/packed_halves.hlsli`). It binds what the other does.
 pub(crate) fn packed(hash: u64) -> Option<Ours> {
     let code = PACKED.iter().find(|p| p.0 == hash)?.1;
@@ -108,13 +116,14 @@ pub(crate) fn packed(hash: u64) -> Option<Ours> {
 /// Beside it stands what stands beside ours for that program, if there is one; if not, it binds what the translation does.
 pub(crate) fn raw(hash: u64) -> Option<Ours> {
     let code = RAW.iter().find(|r| r.0 == hash)?.1;
-    let none = Ours { hash, stage: "compute", code, views: None, interface: None, cbvs: None, srvs: None, tsrvs: None, tuavs: None };
+    let none = Ours { hash, stage: "compute", code, no_rays: None, views: None, interface: None, cbvs: None, srvs: None, tsrvs: None, tuavs: None };
     let own = OURS.iter().find(|o| o.hash == hash && o.stage == "compute").map_or(none, |o| Ours { code, ..*o });
     own.allowed().then_some(own)
 }
 
-/// A digest of each of ours, with what it binds and its raw version, by the program it stands for.
-pub(crate) fn digests() -> BTreeMap<u64, [u8; 32]> {
+/// A digest of each of ours, with what it binds and its raw version, by the program it stands for. `no_rays`: with the version for a card without rays,
+/// which no other's pack holds.
+pub(crate) fn digests(no_rays: bool) -> BTreeMap<u64, [u8; 32]> {
     let mut all = BTreeMap::<u64, blake3::Hasher>::new();
     let mut part = |hash: u64, b: &[u8]| {
         all.entry(hash).or_default().update(&(b.len() as u64).to_le_bytes()).update(b);
@@ -122,6 +131,9 @@ pub(crate) fn digests() -> BTreeMap<u64, [u8; 32]> {
     for o in OURS {
         part(o.hash, o.stage.as_bytes());
         part(o.hash, o.code);
+        if let Some(code) = o.no_rays.filter(|_| no_rays) {
+            part(o.hash, code);
+        }
         [o.views, o.interface, o.cbvs, o.srvs, o.tsrvs, o.tuavs].into_iter().for_each(|t| part(o.hash, t.unwrap_or_default().as_bytes()));
     }
     for (hash, code) in RAW.iter().chain(PACKED) {
@@ -478,4 +490,27 @@ mod tests {
             assert!(room(&mut tight.iter().map(|v| v.2)) < room(&mut usual.iter().map(|v| v.2)), "{hash:016x}");
         }
     }
+}
+
+// Darner f45d664 (GPL-3.0-or-later).
+#[test]
+fn every_tracing_replacement_has_a_version_without_ray_queries() {
+    let traces = |code| {
+        let dxil = larp_shader::Container::parse(code).unwrap();
+        dxil.part(larp_shader::FourCC::SFI0).is_some_and(|part| {
+            u64::from_le_bytes(*part.data.first_chunk().unwrap()) & 0x10_0000 != 0
+        })
+    };
+    let mut count = 0;
+    for own in OURS {
+        assert_eq!(traces(own.code), own.no_rays.is_some(), "{:016x}", own.hash);
+        if own.no_rays.is_some() {
+            count += 1;
+            let plain = without_rays(own.hash).unwrap();
+            assert!(!traces(plain.code) && plain.named().unwrap().structures.is_empty());
+            let usual = bindings::declared(own.code).unwrap();
+            assert!(bindings::declared(plain.code).unwrap().iter().all(|d| !d.structure() && usual.iter().any(|u| u.has(d))), "{:016x}", own.hash);
+        }
+    }
+    assert_eq!(count, 64);
 }

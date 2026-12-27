@@ -449,6 +449,7 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    larp_hle::modules::achievements::install_for(&hash, image.base());
     // Task-graph join wake (`LARP_JOIN_WAKE`, `LARP_JOINWAKE_5DF640`): it
     // compares `Job_PoolWakeWorkers` and `Job_QueuePop` byte for byte, so it
     // goes in before the SysDependency futex detours the one and the spin

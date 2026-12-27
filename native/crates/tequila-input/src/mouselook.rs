@@ -1104,6 +1104,34 @@ pub(crate) unsafe fn paused(base: usize) -> bool {
     }
 }
 
+/// LMB v0.9.0 mousehook::pause_state_at (GPL-3.0-or-later).
+/// # Safety
+/// The verified image is mapped at base on the input thread.
+pub(crate) unsafe fn playing(base: usize) -> bool {
+    // SAFETY: the player slot and the pause flags belong to this image.
+    unsafe { ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0 && !paused(base) }
+}
+
+// LMB v0.9.0 mousehook::pause_state_at (GPL-3.0-or-later). A normal
+// pause must not impose a loading cap. Only the image's own flags are read:
+// this is asked on the renderer's thread, while the game may be making or
+// ending the tables of its menus.
+fn loading_screen(frontend: bool, system_pause: bool, player: bool, paused: impl FnOnce() -> bool) -> bool {
+    (frontend || system_pause || !player) && !paused()
+}
+
+/// # Safety
+/// The retail title is mapped at base.
+pub(crate) unsafe fn loading(base: usize) -> bool {
+    // SAFETY: the flags and player slot are in the host's mapped image.
+    unsafe {
+        let flag = |rva| ((base + rva) as *const u8).read_volatile() != 0;
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_volatile() != 0;
+        // (The game stopped by itself in the world, as behind its map: no loading screen either.)
+        loading_screen(flag(UI_FRONTEND_ACTIVE), flag(SYS_PAUSE) && !player, player, || flag(USER_PAUSE) || flag(MENU_PAUSE))
+    }
+}
+
 /// Why the mouse is not the look's now, of the title's screens: frontend,
 /// pause, no player yet, the pause or shop menu, a modal; `None` in the
 /// world (the weapon wheel included).
@@ -2334,6 +2362,16 @@ mod tests {
         assert!(!lock.record(us + 3_000, ms, false));
         let (us, ms) = tick(6);
         assert!(!lock.record(us, ms, true));
+    }
+
+    #[test]
+    fn loading_includes_the_front_end_but_not_the_pause_menu_or_gameplay() {
+        use super::loading_screen;
+        assert!(!loading_screen(false, false, true, || panic!("no HUD lookup in gameplay")));
+        for (frontend, system_pause, player) in [(true, false, true), (false, true, true), (false, false, false)] {
+            assert!(loading_screen(frontend, system_pause, player, || false));
+            assert!(!loading_screen(frontend, system_pause, player, || true));
+        }
     }
 
     #[test]

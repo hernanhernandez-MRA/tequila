@@ -148,6 +148,20 @@ pub(super) enum Call {
     Draw(Work),
 }
 
+/// The replacement's arguments that the title's own calls may change.
+#[derive(Default)]
+struct Overrides {
+    first_word: Option<u32>,
+    first_group: u32,
+}
+
+impl Overrides {
+    fn swap(&mut self, word: &mut Option<u32>, group: &mut u32) {
+        std::mem::swap(&mut self.first_word, word);
+        std::mem::swap(&mut self.first_group, group);
+    }
+}
+
 /// Something a call reads or writes.
 enum What {
     Texture(Arc<Tex>),
@@ -602,7 +616,8 @@ impl Recorder {
             self.copied_out(list, &case, BEFORE);
             self.put_aside(list, &case, false);
             self.as_before(&case);
-            let word = self.first_word.take();
+            let mut ours = Overrides::default();
+            ours.swap(&mut self.first_word, &mut self.first_group);
             for n in [TITLE, AGAIN] {
                 let ran = self.call(list, pipe, &title, call);
                 self.at_home(list, &case);
@@ -616,8 +631,8 @@ impl Recorder {
                     break;
                 }
             }
-            self.first_word = word;
-            // As it was found.
+            // The first part uses this binding, including the paired bit of the group base.
+            ours.swap(&mut self.first_word, &mut self.first_group);
             if pipe == Pipe::Graphics {
                 _ = self.bind_targets(list);
             }
@@ -846,4 +861,21 @@ fn kept(folder: &std::path::Path, case: &Case, copies: [&[u8]; 4], lines: &str) 
 
 fn rows_of(item: &Item, part: usize, copy: &[u8], to: &mut Vec<u8>) {
     rows(item, part, [copy; 4]).for_each(|(_, row)| to.extend(row[0]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_replacement_gets_its_whole_group_base_back() {
+        for base in [0, PART, parts::PAIRED, parts::PAIRED | PART] {
+            let (mut word, mut group) = (Some(17), base);
+            let mut ours = Overrides::default();
+            ours.swap(&mut word, &mut group);
+            assert_eq!((word, group), (None, 0));
+            ours.swap(&mut word, &mut group);
+            assert_eq!((word, group), (Some(17), base));
+        }
+    }
 }

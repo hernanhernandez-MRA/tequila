@@ -129,6 +129,7 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
         if std::thread::Builder::new().name("pc-aside".into()).spawn(told).is_ok() && ready.recv_timeout(ASIDE).is_err() {
             tracing::info!("the engine did not put itself aside in time");
         }
+        crate::render::streamline::ended_in_good_order();
         last_things();
         then();
         gone(0);
@@ -158,6 +159,9 @@ pub(crate) fn gone(code: u32) -> ! {
 /// The game ends itself.
 extern "system" fn leave(code: i32) -> ! {
     tracing::info!("the game ends itself ({code}), asked at {}", from());
+    if code == 0 {
+        crate::render::streamline::ended_in_good_order();
+    }
     last_things();
     gone(code as u32)
 }

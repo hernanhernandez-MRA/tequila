@@ -145,16 +145,17 @@ fn cores() -> Vec<String> {
 
 /// Gets the driver's part ready. `models`: folders with `nvngx_dlss.dll`. An error says why DLSS is not to be had.
 pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     // SAFETY: texts with an end; the driver's own library.
     let found = cores().into_iter().find_map(|path| {
         let library = unsafe { LoadLibraryExW(wide(&path).as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
         (!library.is_null()).then_some((library, path))
     });
     let (library, path) = found.ok_or("the driver has no part for it")?;
+    let lookup = super::streamline::lookup();
     let export = |name: &CStr| {
         // SAFETY: a library that stays, a text with an end.
-        unsafe { GetProcAddress(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("the driver's part has no {}", name.to_string_lossy()))
+        unsafe { lookup(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("the driver's part has no {}", name.to_string_lossy()))
     };
     // SAFETY: the exports by their header.
     let (init, able, ngx) = unsafe {
@@ -789,6 +790,11 @@ const A_MENU: u64 = 3600;
 /// Ray Reconstruction's feature goes when nobody has wanted it for so many pictures.
 const UNWANTED: u32 = 300;
 
+// Ememas07/tequila (GPL-3.0-or-later). Wait for RR's own pressure debounce before reclaiming it.
+fn release_rr(unwanted: u32, short: bool, release_on_pressure: bool) -> bool {
+    unwanted >= UNWANTED || (unwanted != 0 && short && release_on_pressure)
+}
+
 /// What Ray Reconstruction wants to know of the surfaces, out of the engine's textures.
 fn rays_guides(
     renderer: &super::recorder::Renderer,
@@ -959,7 +965,9 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         asked.last = asked.last.filter(|rays| *rays);
     }
     asked.unwanted = if rr::on() { 0 } else { asked.unwanted.saturating_add(1) };
-    if asked.unwanted >= UNWANTED || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
+    static RELEASE: OnceLock<bool> = OnceLock::new();
+    let idle = release_rr(asked.unwanted, super::card::short(), *RELEASE.get_or_init(|| says("LARP_PC_RR_RELEASE_ON_SHORT")));
+    if idle || !asked.rays.as_ref().is_some_and(|f| fits(f, Some(rr::model()))) {
         if asked.rays.is_some() && !rr::on() {
             rr::forget_guides();
         }
@@ -1264,6 +1272,15 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_releases_only_inactive_rr_without_waiting_for_idle() {
+        assert!(!release_rr(0, true, true));
+        assert!(release_rr(1, true, true));
+        assert!(!release_rr(1, false, true));
+        assert!(!release_rr(1, true, false));
+        assert!(release_rr(UNWANTED, false, false));
+    }
 
     /// The cases of Tequila's own test.
     #[test]

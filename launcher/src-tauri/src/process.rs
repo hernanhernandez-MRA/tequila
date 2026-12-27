@@ -144,7 +144,18 @@ pub fn command(path: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 fn ps_single_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    // PowerShell also ends a '...' string at the typographic quotes, which are
+    // legal in Windows folder names. Doubling any of them keeps it literal.
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for c in text.chars() {
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    quoted.push('\'');
+    quoted
 }
 
 fn clear_embed_files(dir: &Path) {
@@ -193,13 +204,44 @@ fn watch_native_embed(app: AppHandle, dir: PathBuf, stop: Arc<AtomicBool>) {
     }
 }
 
-#[cfg(windows)]
-pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
-    let script = format!(
-        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile' -WorkingDirectory {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+#[cfg(any(windows, test))]
+fn caller_dxcache(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if var("LARP_CACHE_DIR").is_some() {
+        return None;
+    }
+    let local = PathBuf::from(var("LOCALAPPDATA").filter(|v| !v.is_empty())?);
+    Some(local.join("larp").join("dxcache"))
+}
+
+#[cfg(any(windows, test))]
+fn nvprofile_script(exe: &Path, root: &Path, dxcache: Option<&Path>) -> String {
+    // Start-Process joins ArgumentList with spaces. Preserve literal double quotes
+    // for the child's argv as well as quoting the string for PowerShell itself.
+    let extra = dxcache.map_or_else(String::new, |path| {
+        format!(", '--dxcache-dir', {}", ps_single_quote(&format!("\"{}\"", path.display())))
+    });
+    format!(
+        "$p = Start-Process -FilePath {} -ArgumentList 'nvprofile'{extra} -WorkingDirectory {} -Verb RunAs -Wait -PassThru -ErrorAction Stop; exit $p.ExitCode",
         ps_single_quote(&exe.to_string_lossy()),
         ps_single_quote(&root.to_string_lossy()),
-    );
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn run_nvprofile_elevated(exe: &Path, root: &Path) -> bool {
+    let dxcache = caller_dxcache(|name| std::env::var_os(name));
+    if let Some(dir) = &dxcache {
+        // Create it before UAC so a different administrator cannot become its owner.
+        if !dir.is_absolute() {
+            eprintln!("launcher: expected an absolute NVIDIA DXCache directory, got {}", dir.display());
+            return false;
+        }
+        if let Err(error) = fs::create_dir_all(dir) {
+            eprintln!("launcher: could not create NVIDIA DXCache directory {}: {error}", dir.display());
+            return false;
+        }
+    }
+    let script = nvprofile_script(exe, root, dxcache.as_deref());
     command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
         .status()
@@ -434,6 +476,10 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LAZY_PIPELINES",
     "LARP_PERF_OVERLAY",
     "LARP_HIDE_PIPELINE_BANNER",
+    "LARP_ACHIEVEMENTS",
+    "LARP_ACHIEVEMENT_SIZE",
+    "LARP_ACHIEVEMENT_PLACE",
+    "LARP_ACHIEVEMENT_VOLUME",
     "LARP_ULTRAWIDE",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
@@ -479,6 +525,10 @@ fn prepare_args(mode: &str) -> &'static [&'static str] {
     }
 }
 
+fn shader_args(config: &Config) -> &'static [&'static str] {
+    if native::chosen(config) { &["--native"] } else { prepare_args(&config.launch.prepare_mode) }
+}
+
 // This diagnostic override is inherited, never written by the launcher.
 fn software_preparation() -> bool {
     std::env::var_os("LARP_WARP").is_some_and(|v| v == "1")
@@ -512,12 +562,23 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     config::validate_path("gameDir", &paths.game_dir)?;
     config::validate_path("cacheDir", &paths.cache_dir)?;
-    config::validate_path("shaderReplace", &paths.shader_replace)?;
 
     fs::create_dir_all(&paths.cache_dir).context("Creating the shader cache directory")?;
     child
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
+    let launch = &config.launch;
+    if paths.data_dir.is_absolute() {
+        // Preparation reads the same settings.ini (including postfx_strips) as Play.
+        child.env("LARP_DATA_DIR", &paths.data_dir);
+    }
+    if kind == Kind::Shaders && native::chosen(config) {
+        child
+            .env("LARP_ENGINE", &launch.engine)
+            .env("LARP_OVERLAY_THEME", overlay_theme_env(&config.theme));
+        return Ok(child);
+    }
+    config::validate_path("shaderReplace", &paths.shader_replace)?;
     let shader_replace = crate::pcsetup::resolve_shader_replace_dir(config, root);
     let Some(dir) = shader_replace else {
         anyhow::bail!(
@@ -526,11 +587,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     };
     child.env("LARP_SHADER_REPLACE", dir);
-    let launch = &config.launch;
-    if paths.data_dir.is_absolute() {
-        // Preparation reads the same settings.ini (including postfx_strips) as Play.
-        child.env("LARP_DATA_DIR", &paths.data_dir);
-    }
     if kind == Kind::Shaders {
         if launch.prepare_mode != "balanced" || software_preparation() {
             return Ok(child);
@@ -705,6 +761,20 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         );
     if launch.hide_pipeline_banner {
         child.env("LARP_HIDE_PIPELINE_BANNER", "1");
+    }
+    // Both engines read it. Off is not "0": the native menu's own switch keeps its say.
+    if launch.trophies {
+        child.env("LARP_ACHIEVEMENTS", "1");
+        // Unset, both engines take the first of each.
+        if launch.trophy_size != config::TROPHY_SIZES[0] {
+            child.env("LARP_ACHIEVEMENT_SIZE", &launch.trophy_size);
+        }
+        if launch.trophy_place != config::TROPHY_PLACES[0] {
+            child.env("LARP_ACHIEVEMENT_PLACE", &launch.trophy_place);
+        }
+        if let Some(volume) = config::trophy_volume(&launch.trophy_volume).filter(|&volume| volume != 50) {
+            child.env("LARP_ACHIEVEMENT_VOLUME", volume.to_string());
+        }
     }
     // Both engines read it. On is not "1": bindings.ini and the native F1 menu keep their say.
     if !launch.keyboard_mouse {
@@ -885,7 +955,7 @@ impl Findings {
         {
             self.fault.push(text.trim().trim_start_matches("larp: ").to_owned());
         }
-        self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("--prepare-mode"))
+        self.unknown_prepare |= (lower.contains("prepare-shaders") || lower.contains("--prepare-mode") || lower.contains("--native"))
             && (lower.contains("unrecognized subcommand")
                 || lower.contains("unknown command")
                 || lower.contains("unexpected argument")
@@ -1090,14 +1160,17 @@ impl Runner {
     /// Sends "play" (Play now) or "quit" (Cancel) to an active embedded native preparation stage.
     pub fn native_progress_action(&self, action: &str) -> Result<()> {
         ensure!(matches!(action, "play" | "quit"), "Unknown native preparation action");
-        let dir = self
-            .active
-            .lock()
-            .unwrap()
+        let mut active = self.active.lock().unwrap();
+        let dir = active
             .embed_dir
             .clone()
             .context("No native preparation is active")?;
-        write_embed_action(&dir, action)
+        ensure!(action != "play" || active.kind == Some(Kind::Play), "Only Play can skip preparation");
+        write_embed_action(&dir, action)?;
+        if action == "quit" {
+            active.cancelled = true;
+        }
+        Ok(())
     }
 
     pub fn last_launch_env(&self) -> Vec<(String, String)> {
@@ -1134,19 +1207,21 @@ impl Runner {
                 || first.get_envs().any(|(key, _)| key == "LARP_D3D12_DRED");
             let lost = DEVICE_LOST.swap(false, Ordering::Relaxed);
             details = crash_details(&mut first, lost, off, chosen);
-            if native::chosen(&config) {
-                let inherited = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
-                first.envs(native::environment(&config, &logs, inherited));
-                let dir = logs.join("native-embed");
-                let _ = fs::create_dir_all(&dir);
-                clear_embed_files(&dir);
-                first.env(NATIVE_EMBED_ENV, &dir);
-                embed_dir = Some(dir);
-                if details {
-                    // (What of it costs the native version next to nothing.)
-                    first.env("LARP_D3D12_DRED", "faults");
-                }
+        }
+        if matches!(kind, Kind::Play | Kind::Shaders) && native::chosen(&config) {
+            let inherited = std::env::var_os("LARP_LOG_FILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+            first.envs(native::environment(&config, &logs, inherited));
+            let dir = logs.join("native-embed");
+            let _ = fs::create_dir_all(&dir);
+            clear_embed_files(&dir);
+            first.env(NATIVE_EMBED_ENV, &dir);
+            embed_dir = Some(dir);
+            if kind == Kind::Play && details {
+                // (What of it costs the native version next to nothing.)
+                first.env("LARP_D3D12_DRED", "faults");
             }
+        }
+        if kind == Kind::Play {
             *self.last_env.lock().unwrap() = first
                 .get_envs()
                 .filter_map(|(key, value)| {
@@ -1287,11 +1362,10 @@ impl Runner {
                 ensure_nvprofile(&config.paths.larp_exe, root, output);
             }
             Kind::Shaders => {
-                warn_foreign_shaders(config, root, output);
-                first
-                    .arg("prepare-shaders")
-                    .arg(&config.paths.game_dir)
-                    .args(prepare_args(&config.launch.prepare_mode));
+                if !native::chosen(config) {
+                    warn_foreign_shaders(config, root, output);
+                }
+                first.arg("prepare-shaders").arg(&config.paths.game_dir).args(shader_args(config));
             }
             Kind::Profile => {
                 first.arg("nvprofile");
@@ -1314,6 +1388,10 @@ impl Runner {
             && report.unknown_prepare
             && !self.active.lock().unwrap().cancelled
         {
+            ensure!(
+                !native::chosen(config),
+                "Preparing native shaders requires a newer TEQUILA core (tequila.exe). Update or rebuild tequila.exe."
+            );
             ensure!(
                 config.launch.prepare_mode != "balanced",
                 "Balanced requires a newer TEQUILA core. Update or choose Fast or Full."
@@ -1694,6 +1772,8 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion (0x80000003): Series S does not support Native/DLAA upscaler mode. Set Upscaler Mode to Quality or Performance.".into()
             } else if lower.contains("+0x1ce6e13") || lower.contains("+0x29defb1") {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
+            } else if lower.contains("+0x56abfa5") {
+                "Game Assertion (0x80000003): No graphics memory was left for a ray tracing structure. Close other programs that use the graphics card, or lower Texture Quality or the output resolution.".into()
             } else if lower.contains("+0x2215c35") || lower.contains("+0x23cf683") {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
             } else {
@@ -1754,6 +1834,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nvprofile_elevation_quotes_both_shell_and_child_arguments() {
+        let root = Path::new(r"C:\User A's games\$test");
+        let exe = root.join("tequila.exe");
+        let cache = caller_dxcache(|name| (name == "LOCALAPPDATA").then(|| root.as_os_str().to_owned())).unwrap();
+        assert_eq!(cache, root.join("larp").join("dxcache"));
+        let script = nvprofile_script(&exe, root, Some(&cache));
+        assert!(script.contains(&format!("-FilePath {}", ps_single_quote(&exe.to_string_lossy()))));
+        assert!(script.contains(&format!("-ArgumentList 'nvprofile', '--dxcache-dir', '\"{}\"'", cache.display().to_string().replace('\'', "''"))));
+        assert!(script.contains(r"-WorkingDirectory 'C:\User A''s games\$test' -Verb RunAs -Wait -PassThru -ErrorAction Stop"));
+        assert!(nvprofile_script(&exe, root, None).contains("-ArgumentList 'nvprofile' -WorkingDirectory"));
+        assert_eq!(caller_dxcache(|_| Some("override".into())), None);
+        assert_eq!(caller_dxcache(|_| None), None);
+        assert_eq!(caller_dxcache(|name| (name == "LOCALAPPDATA").then(Default::default)), None);
+    }
+
+    #[test]
+    fn powershell_quoting_doubles_every_quote_that_ends_a_string() {
+        assert_eq!(ps_single_quote("plain $x"), "'plain $x'");
+        assert_eq!(
+            ps_single_quote("a'b\u{2018}c\u{2019}d\u{201a}e\u{201b}f"),
+            "'a''b\u{2018}\u{2018}c\u{2019}\u{2019}d\u{201a}\u{201a}e\u{201b}\u{201b}f'"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nvprofile_arguments_survive_windows_powershell_parsing_without_elevation() {
+        for root in ["C:\\User A's games\\$test", "C:\\O\u{2019}Connor \u{2018}\u{201a}\u{201b}; exit 7 #\\$test"] {
+            check_nvprofile_arguments(Path::new(root));
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_nvprofile_arguments(root: &Path) {
+        let cache = root.join("larp").join("dxcache");
+        let script = nvprofile_script(&root.join("tequila.exe"), root, Some(&cache));
+        // Exercise powershell.exe's real -Command quoting, replacing the launch
+        // with a local argument check. No UAC prompt or driver changes.
+        let probe = r#"function Test-Args {
+            param($FilePath, [string[]]$ArgumentList, $WorkingDirectory, $Verb, [switch]$Wait, [switch]$PassThru, $ErrorAction)
+            if ($ArgumentList.Count -ne 3 -or $ArgumentList[0] -ne 'nvprofile' -or
+                $ArgumentList[1] -ne '--dxcache-dir' -or $ArgumentList[2] -cne $env:TEST_CACHE_ARG) { exit 9 }
+            return @{ExitCode=0}
+        }
+        "#;
+        let script = script.replace("Start-Process", "Test-Args");
+        let output = command("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &format!("{probe}{script}")])
+            .env("TEST_CACHE_ARG", format!("\"{}\"", cache.display()))
+            .output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
     fn sunset_theme_reaches_the_overlay_as_the_sunset_preset() {
         let env = overlay_theme_env(&config::Theme::default());
         assert!(env.starts_with("sunset;"), "{env}");
@@ -1761,7 +1895,23 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_reaches_tequila_only_for_play_and_keeps_the_classic_arguments() {
+    fn native_preparation_can_cancel_but_cannot_launch_the_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::default();
+        *runner.active.lock().unwrap() = Active {
+            kind: Some(Kind::Shaders),
+            embed_dir: Some(dir.path().into()),
+            ..Active::default()
+        };
+        assert!(runner.native_progress_action("play").is_err());
+        assert!(!dir.path().join("action.txt").exists());
+        runner.native_progress_action("quit").unwrap();
+        assert_eq!(fs::read_to_string(dir.path().join("action.txt")).unwrap(), "quit");
+        assert!(runner.active.lock().unwrap().cancelled);
+    }
+
+    #[test]
+    fn native_preparation_and_play_select_the_engine_and_keep_classic_arguments() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::write(root.join(GAME_EXE), b"exe").unwrap();
@@ -1782,9 +1932,17 @@ mod tests {
         for name in [config::ENGINE_NATIVE, config::ENGINE_CLASSIC] {
             cfg.launch.engine = name.into();
             assert_eq!(engine(&cfg, Kind::Play).as_deref(), Some(name));
-            assert_eq!(engine(&cfg, Kind::Shaders), None);
+            let expected_shaders = (name == config::ENGINE_NATIVE).then_some(name);
+            assert_eq!(engine(&cfg, Kind::Shaders).as_deref(), expected_shaders);
         }
         cfg.launch.engine = config::ENGINE_NATIVE.into();
+        cfg.paths.shader_replace = root.join("absent-classic-pack");
+        assert_eq!(engine(&cfg, Kind::Shaders).as_deref(), Some(config::ENGINE_NATIVE));
+        cfg.paths.shader_replace.clear();
+        for mode in ["fast", "balanced", "full"] {
+            cfg.launch.prepare_mode = mode.into();
+            assert_eq!(shader_args(&cfg), ["--native"]);
+        }
         let mut native = prepare_command(&cfg, root, Kind::Play).unwrap();
         assert!(native.get_args().eq(classic.get_args()));
         native.env("LARP_LOG_FILE", root.join("tequila.log"));
@@ -2013,7 +2171,7 @@ mod tests {
             ("full", &["--pipelines"]),
         ] {
             cfg.launch.prepare_mode = mode.into();
-            assert_eq!(prepare_args(mode), args);
+            assert_eq!(shader_args(&cfg), args);
             let child = prepare_command(&cfg, root, Kind::Shaders).unwrap();
             let vars: std::collections::HashMap<_, _> = child.get_envs().collect();
             assert_eq!(
@@ -2344,6 +2502,8 @@ mod tests {
         launch.ultimate_edition = true;
         launch.allow_tearing = false;
         launch.hide_pipeline_banner = true;
+        launch.trophies = true;
+        (launch.trophy_size, launch.trophy_place, launch.trophy_volume) = ("small".into(), "top-right".into(), "low".into());
         launch.keyboard_mouse = false;
         launch.ds_triggers = false;
         launch.ds_haptics = false;
@@ -2369,7 +2529,7 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
-        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA"] {
+        for key in ["LARP_RESOLUTION", "LARP_NO_TEARING", "LARP_HIDE_PIPELINE_BANNER", "LARP_ACHIEVEMENTS", "LARP_ACHIEVEMENT_SIZE", "LARP_ACHIEVEMENT_PLACE", "LARP_ACHIEVEMENT_VOLUME", "LARP_MNK", "LARP_MIP_BIAS", "LARP_DSTORAGE_CACHE_GB", "LARP_TEXTURE_POLICY", "LARP_QUAD_PREWARM", "LARP_RAIN_BARRIERS", "LARP_DS_SPEAKER", "LARP_DS_POLICE_RADIO", "LARP_DS_PS5_FEEL", "LARP_HAPTICS_GAIN_DB", "LARP_DS_SPEAKER_GAIN_DB", "LARP_HAPTICS_LOG", "LARP_FG_CAMERA"] {
             assert!(set.iter().any(|k| k == key), "{key} not set by the test launch");
         }
         for key in &set {

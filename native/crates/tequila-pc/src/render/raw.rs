@@ -113,6 +113,13 @@ pub(super) unsafe fn install(base: usize, pack: &Pack, device: &ID3D12Device) ->
         if !rr::on() {
             return Err("it needs Ray Reconstruction, which is not switched on or not to be had".to_owned());
         }
+        let room = super::card::memory_used().map_or(0, |[_, budget]| budget);
+        if !rr::enough_card_for_raw(room, rr::force_enabled()) {
+            return Err(format!(
+                "the {} MiB budget can force Ray Reconstruction to step aside, leaving raw rays undenoised (LARP_RR_FORCE=1 overrides)",
+                room >> 20
+            ));
+        }
         for (hash, form) in forms() {
             match pack.second(hash, Stage::Compute, form) {
                 Some(Ok(_)) => {}

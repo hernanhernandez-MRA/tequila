@@ -63,6 +63,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", native.display());
     println!("cargo:rerun-if-changed=../larp-gpu/src/retired_shaders.rs");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=no_rays.hlsli");
     println!("cargo:rerun-if-env-changed=DXC");
     // Overlay `shaders/native-replace` over Classic's untouched `shaders/replace`.
     let mut merged = std::collections::BTreeMap::new();
@@ -82,6 +83,9 @@ fn main() {
     let packed: Vec<_> = usual.iter().filter(|(_, from)| halves(from)).collect();
     // Where each goes, its source and what it is built with.
     let mut jobs: Vec<(PathBuf, &str, &Path, &str)> = usual.iter().map(|(name, from)| (out.join(format!("{name}.dxil")), &**name, &**from, "")).collect();
+    // Darner f45d664 (GPL-3.0-or-later). Build a second version of every ray program for non-DXR devices.
+    let traces = |name: &str| [&native_replace, &root].iter().any(|dir| dir.join(format!("{name}.views")).is_file());
+    jobs.extend(usual.iter().filter(|(name, _)| traces(name)).map(|(name, from)| (out.join(format!("{name}.no-rays.dxil")), &**name, &**from, "NO_RAYS")));
     jobs.extend(raw.iter().map(|(name, from)| (out.join(format!("{name}.raw.dxil")), &**name, &**from, "")));
     jobs.extend(packed.iter().map(|(name, from)| (out.join(format!("{name}.packed.dxil")), &**name, &**from, "PACKED_HALVES=1")));
     for (name, from) in &native {
@@ -97,9 +101,10 @@ fn main() {
                     let text = std::fs::read_to_string(from).expect("a source");
                     let counts = |l: &str| l.trim_start().starts_with("rt_counts.") || l.contains("rt_counts : register(u252");
                     let mut source = from.to_path_buf();
-                    if text.lines().any(counts) {
+                    if *with == "NO_RAYS" || text.lines().any(counts) {
                         source = to.with_extension("hlsl");
                         let kept: String = text.lines().filter(|l| !counts(l)).map(|l| l.to_owned() + "\n").collect();
+                        let kept = if *with == "NO_RAYS" { include_str!("no_rays.hlsli").to_owned() + "\n" + &kept } else { kept };
                         std::fs::write(&source, kept).expect("a source without its counts");
                     }
                     // (As `apps/larp/build.rs` compiles them.)
@@ -134,6 +139,11 @@ fn main() {
         let (hash, stage) = name.split_once('.').expect("two parts");
         let code = out.join(format!("{name}.dxil"));
         list += &format!("Ours {{ hash: 0x{hash}, stage: {stage:?}, code: include_bytes!({code:?})");
+        if traces(name) {
+            list += &format!(", no_rays: Some(include_bytes!({:?}))", out.join(format!("{name}.no-rays.dxil")));
+        } else {
+            list += ", no_rays: None";
+        }
         for kind in BESIDE {
             let at = root.join(format!("{name}.{kind}"));
             let text = if at.is_file() { format!("Some(include_str!({at:?}))") } else { "None".to_owned() };

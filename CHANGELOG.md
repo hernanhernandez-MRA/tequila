@@ -1,5 +1,63 @@
 # Changelog — Tequila
 
+## v0.7.2 (2026-12-26) — Trophies, fixes for the native version, mods and Series S
+
+**Your shaders are kept** when you come from 0.7.1: only the one for fog is made again.
+
+### Trophies
+- **The game's 54 trophies, on your PC.** A new **Trophies** page in the launcher shows the ones you have and how far you are with the others. Those worth 50 G or more have a golden cup and a sound of their own.
+- **A notice in the game** when you unlock one, in the colours of your theme with a soft sound.
+- **Make it yours:** **Customize** on that page has three sizes, six places on the screen, and how loud it is.
+- **Classic and native** share the same list. What your save already has is taken over at the first start, without a row of notices.
+- **On by default;** **Record trophies** on that page turns it off. It stays on your PC and has no link to an Xbox account.
+
+### Fixed in both versions
+- **Fog and clouds:** one of our programs wrote its light into the wrong textures (found by Stervakim in #91, by Ememas07 in #95).
+
+### Fixed in the native version
+- **It starts with ray tracing off** (#55, #59, by Ememas07 in #96). It closed there with 0x80000003.
+- **Series S: pitch-black shadows** (#55, by ssobii2 in #57, with pictures before and after). In that mode a program of the game wrote past the end of its list and wiped the settings of the light probes behind it. This may help with the white glare too, but that is not confirmed.
+- **Textures that were already gone** no longer stay in use by the graphics card, which could show wrong textures or end the game (by spidercraft in #60).
+- **Roads, walls and floors seen at a flat angle are sharp:** 16x anisotropic filtering on every surface texture (from Darner). `LARP_ANISO_ALL=0` goes back.
+- **Stains and markings** no longer lose whole squares of 8 by 8 pixels (from Darner).
+- **Moving objects no longer go missing from ray traced reflections** in crowded places, on cards with 10 GB or more (from LMB).
+- **HDR:** no more white dots with sharpening (from Darner).
+- **Sound no longer drops out at high frame rates,** and saving works at any frame rate (from LMB).
+- **Phone camera:** its picture is no longer too bright. The dark edges when aiming and driving fast follow your setting (from LMB).
+- **Loading screens and the main menu stop at 60 FPS,** so the graphics card no longer runs at full load there. The pause menu, the map and the game are not capped. `LARP_LOADING_FPS=0` turns it off.
+- **Frame Generation** starts once the picture is steady after a loading screen, and its panels are drawn right in borderless.
+- **Windows 10, and Windows 11 before 24H2:** the native version can start there with Resizable BAR on and Windows' Developer Mode on. The message says what is missing (#61, by Ememas07 in #67).
+- **RTX 20 and other cards Windows says no for:** NVIDIA's driver is asked for the memory too, without a setting (by Ememas07 in #67).
+- **PCs without Resizable BAR stay on the classic version,** which is much faster there. `LARP_PC_RENDER_SHARED=1` starts the native one anyway, at 7 to 15 FPS (by Ememas07 in #67).
+- **PCs with two graphics cards:** the card that was checked is the one that is used.
+- **Cards under 10 GB:** Max Ray Tracing stays off where Ray Reconstruction would have to step aside for lack of memory. F10 shows if it is really on (by Ememas07 in #73).
+
+### Mods
+- **New Mods page:** drop a `.zip`, a folder, a `.dll` or an `.asi` on it, or use **Add files…** and **Add folder…**. It asks before it replaces a file, says when a mod cannot load and why, and **Remove** keeps the mod in `mods\removed`.
+- **Mods made for the classic version, and VISE, load in the native one too** (by Ememas07 in #66).
+- **MFG Unlocker's dynamic mode** works in the native version, also with a DLSS preset of your choice (by Ememas07 in #74).
+
+### Controllers
+- **First-person shortcut** for controllers, off by default, in F10 of the native version: Square/X with D-Pad Down, L3 with R3, or a Steam grip (from LMB).
+- **Xbox controllers:** vibration follows the game's slider and no longer stays on (by Ememas07 in #66).
+- **PlayStation button pictures** corrected (by Ememas07 in #35).
+- **A button that is stuck when the controller connects** is ignored until it is let go (from Darner).
+
+### New options in the native version (F10, all off or neutral by default)
+- **Sharper textures**, **Color temperature**, and the strength of the dark screen edges without a restart (from Darner).
+- **NR Passes** and **NR Color Tone** for DLSS 5 neural rendering (from Darner).
+
+### Launcher
+- **Lists (resolution, aspect ratio, DLSS and the others) open in the look of the launcher,** no longer as a grey Windows list.
+- **Prepare Shaders works for the native version** (by Ememas07 in #52): prepare everything before you play.
+- **Import from Previous TEQUILA**, in PC Setup: brings your saves, settings, keys, mods and compatible shaders from another folder. It only copies, and backs up what is there first.
+- **NVIDIA shader cache:** the button works on Windows accounts that are not administrators.
+- **Keybinds** opens even when `bindings.ini` has lines Tequila does not know, and keeps them (#54, by Ememas07 in #75 and timorjay in #70).
+- **All 14 translations** have the new texts.
+
+### Not tested
+- Tested on one PC (RTX 4080 SUPER, Windows 11). Windows 10, AMD cards, cards without ray tracing, PCs without Resizable BAR and PCs with two graphics cards were not tested by us.
+
 ## v0.7.1 (2026-12-26) — Native PC version: the update brings all its files
 
 **Your shaders are kept:** nothing is rebuilt when you come from 0.6.0 or 0.7.0.

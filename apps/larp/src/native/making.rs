@@ -283,6 +283,12 @@ mod tests {
         assert_eq!(missing(&folder, GAME, &steps).len(), 1);
         all(&game, &folder, GAME, &steps).unwrap();
         assert!(!folder.join("making").exists());
+        // Darner f45d664 (GPL-3.0-or-later). DXR and non-DXR packs are never interchangeable, even on the same vendor.
+        let without = Source { build: "0123456789abcdef0123 nvidia-32+without-rays", ..*GAME };
+        assert!(!will_do(&folder, &without, &steps));
+        all(&game, &folder, &without, &steps).unwrap();
+        assert!(will_do(&folder, &without, &steps) && !will_do(&folder, GAME, &steps));
+        all(&game, &folder, GAME, &steps).unwrap();
         assert_eq!(missing(&folder, OTHER, &steps).len(), 1);
         assert_eq!(missing(&folder, GAME, &[Step { version: 2, ..step(stand_in) }]).len(), 1);
         all(&game, &folder, OTHER, &steps).unwrap();

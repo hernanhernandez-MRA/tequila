@@ -27,6 +27,8 @@ cbuffer C : register(b0) {
     float ordinary;
     // On a screen in HDR, for an interface laid over the picture as light (`IN_LIGHT`): how bright its white is (nits).
     float shines;
+    // Darner b71ed85 (GPL-3.0-or-later). Scene only, in the output's colour space.
+    float3 tint;
 };
 SamplerState stretch : register(s0);
 
@@ -134,8 +136,9 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
         c = brought(c, white);
     if (what & UNDER_IS_BRIGHT)
         c = back(c);
-    if (times != 1.0)
-        c.rgb = white > 0.0 ? pq(nits_of(c.rgb) * times) : pow(saturate(pow(max(c.rgb, 0.0), 2.2) * times), 1.0 / 2.2);
+    float3 more = times * tint;
+    if (any(more != 1.0))
+        c.rgb = white > 0.0 ? pq(nits_of(c.rgb) * more) : pow(saturate(pow(max(c.rgb, 0.0), 2.2) * more), 1.0 / 2.2);
     if (lift > 0.0 && !(white > 0.0)) {
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
         c.rgb += lift * dark * dark;

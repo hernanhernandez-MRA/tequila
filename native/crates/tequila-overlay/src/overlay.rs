@@ -19,6 +19,8 @@ mod tequila_perf;
 mod tequila_ui;
 #[path = "../../../../crates/larp-gpu/src/overlay/theme.rs"]
 mod theme;
+#[path = "../../../../crates/larp-gpu/src/overlay/trophy.rs"]
+pub mod trophy;
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -399,8 +401,9 @@ pub enum MenuHit {
     Tab(usize),
     /// A visible setting row, counted from the first one shown.
     Row(usize),
-    /// The FOV slider's track or reset button (its own drag code handles it).
-    Slider,
+    /// A visible slider row, counted from the first row shown.
+    SliderTrack(usize),
+    SliderReset(usize),
 }
 
 /// Hit-tests a normalized client cursor against the shown settings menu.
@@ -427,7 +430,8 @@ pub fn menu_hit(output: (u32, u32), cursor: [f32; 2]) -> Option<MenuHit> {
     Some(match hit {
         tequila_ui::HitTarget::Tab(i) => MenuHit::Tab(i),
         tequila_ui::HitTarget::Row(i) | tequila_ui::HitTarget::Toggle(i) => MenuHit::Row(i),
-        tequila_ui::HitTarget::SliderTrack(_) | tequila_ui::HitTarget::SliderReset(_) => MenuHit::Slider,
+        tequila_ui::HitTarget::SliderTrack(i) => MenuHit::SliderTrack(i),
+        tequila_ui::HitTarget::SliderReset(i) => MenuHit::SliderReset(i),
     })
 }
 

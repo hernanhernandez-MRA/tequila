@@ -4,6 +4,7 @@ use std::path::Path;
 
 /// The rows, the variables, and what the variable gets for a value of the row where that is another text.
 const ROWS: &[(&str, &str, &[(&str, &str)])] = &[
+    ("fg_backend", "LARP_FG_BACKEND", &[]),
     ("hdr_max_nits", "LARP_HDR_MAX_NITS", &[]),
     ("perf_overlay", "LARP_PERF_OVERLAY", &[]),
     ("cutscene_bars", "LARP_CUTSCENE_BARS", &[]),
@@ -83,6 +84,8 @@ mod tests {
             assert!(super::super::super::extra::start(row).is_some(), "{row}");
         }
         let of = |row: &str, value| said(ROWS.iter().position(|r| r.0 == row).unwrap(), value);
+        assert!(has("fg_backend"));
+        assert_eq!(of("fg_backend", "streamline"), "streamline");
         assert_eq!((of("tearing", "0"), of("recording_threads", "title"), of("stream_budget", "3000")), ("1".into(), "5".into(), "3000".into()));
     }
 }

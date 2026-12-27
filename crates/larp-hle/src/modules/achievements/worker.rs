@@ -6,14 +6,15 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use larp_gpu::overlay::Panel;
+use larp_gpu::overlay::{show_trophy, trophy};
 
 use super::{
     AchievementNotice, AchievementStore, AchievementsConfig, QUIET_IMPORT_WINDOW, ToastsMode,
     current_unix_secs, parse_progress_update, sound,
 };
 
-const HOLD: Duration = Duration::from_millis(4500);
+/// A notice's time, and a breath before the next.
+const HOLD: Duration = Duration::from_millis((trophy::LASTS * 1000.0) as u64 + 250);
 const MENU_RETRY: Duration = Duration::from_millis(250);
 const QUEUE_CAP: usize = 16;
 
@@ -103,6 +104,11 @@ pub(in crate::modules) fn observe(body: &[u8]) {
     }
 }
 
+/// The title counted: called on its own thread, so it only leaves the number.
+pub(super) fn counted(id: u32, percent: u8) {
+    post(|pending| pending.merge(vec![(id, percent)]));
+}
+
 pub(in crate::modules) fn show_summary() {
     post(|pending| pending.summary = true);
 }
@@ -184,7 +190,7 @@ fn run(inbox: &Inbox) {
     let overrides: Vec<_> = paths.iter().map(|p| p.as_path()).collect();
 
     let mut queue = VecDeque::with_capacity(QUEUE_CAP);
-    let mut active = None;
+    let mut active: Option<Instant> = None;
     let mut deadline = None;
     loop {
         let batch = inbox.next(deadline);
@@ -211,27 +217,27 @@ fn run(inbox: &Inbox) {
         }
 
         let now = Instant::now();
-        if active.as_ref().is_some_and(|(until, _)| *until <= now) {
-            active = None; // dropping the guard only hides its own generation
+        if active.is_some_and(|until| until <= now) {
+            active = None;
         }
         if active.is_none()
             && let Some(next) = queue.front()
-            && let Some(guard) = Panel::try_show_achievement(
-                next.heading,
-                &next.title,
-                &next.badge,
-                next.tier.is_rare(),
-            )
+            && show_trophy(trophy::Notice {
+                heading: next.heading.to_owned(),
+                name: next.title.clone(),
+                about: next.about.clone(),
+                worth: next.worth.clone(),
+                unit: next.unit.to_owned(),
+                rich: next.tier.is_rare(),
+            })
         {
-            active = Some((Instant::now() + HOLD, guard));
+            active = Some(Instant::now() + HOLD);
             if next.chime && volume > 0 {
-                sound::play_chime(next.tier, volume, &overrides);
+                sound::play(next.tier.is_rare(), volume, &overrides);
             }
             queue.pop_front();
         }
         deadline = active
-            .as_ref()
-            .map(|(until, _)| *until)
             .or_else(|| (!queue.is_empty()).then(|| Instant::now() + MENU_RETRY));
         if !store.seeded_quiet_import
             && let Some(start) = store.quiet_window_started
@@ -268,7 +274,7 @@ mod tests {
         }
         assert_eq!(queue.len(), QUEUE_CAP);
         assert_eq!(queue.front().unwrap().id, 2);
-        assert_eq!(queue.front().unwrap().title, "Secret achievement");
+        assert_eq!(queue.front().unwrap().title, "Paradise lost");
         assert!(!queue.front().unwrap().chime);
         enqueue(&mut queue, AchievementNotice::unlock(catalog.resolve(2)));
         assert_eq!(queue.len(), QUEUE_CAP);

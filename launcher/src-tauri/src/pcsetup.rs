@@ -654,8 +654,8 @@ pub(crate) const SHADER_SUBDIRS: &[&str] = &["nvidia-od", "raw"];
 /// Opt-in variant builds of release shaders: none in this release (PR245 and
 /// the facing walk ship in the plain builds).
 const VARIANT_DIRS: &[&str] = &[];
-const PACK_SHA256: &str = "b6554c617fa83cb6711804563674ff80114ad578cefd2747e81f0fc1c5ec3473";
-const PACK_OD_SHA256: &str = "7c82943bcccd5d07f1d41f5620f3b332be470206338b2e6045ac095d5d3b2b4a";
+const PACK_SHA256: &str = "4b58ec33441323583481d094588ba47ae1173e4119088d38e3c5480f0e3b77ff";
+const PACK_OD_SHA256: &str = "e7c0bd7e54d62f6cb9fcda96817dff0e1a07d9b4137005bf5f9a1e2e5f96965d";
 
 macro_rules! bundled_sidecars {
     ($($name:literal),+ $(,)?) => {

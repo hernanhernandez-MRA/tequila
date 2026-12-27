@@ -43,9 +43,11 @@ these, never by nought.
 (DXR 1.1), enhanced barriers, and memory of the card's that the processor writes in place (resizable BAR). The first card that has all of it, in
 Windows' order for games, is the one; if there is none, the game does not start and the message says what each card lacks.
 
-Where Windows or the driver has no such heaps, NVIDIA's driver may still make them through NVAPI (`cvv.rs`, setting `nvapi_cvv = on`, `LARP_CVV=1`; from the
-next start). It is asked only if the setting is on, and is good enough if it shows the processor more than 256 MiB, which is what a card without resizable
-BAR shows. Those heaps then are what the renderer's memory for the processor is placed in.
+Windows has such heaps from 11 24H2 on. An older one, 10 included, is asked for them before the first device (`D3D12GPUUploadHeapsOnUnsupportedOS`), here
+and in the check before the start, and agrees only in its Developer Mode. `LARP_UPLOAD_HEAPS_OPT_IN=0`: it is not asked.
+
+Where Windows or the driver has no such heaps, NVIDIA's driver may still make them through NVAPI (`cvv.rs`; `LARP_CVV=0` leaves it out). It is good enough
+if it shows the processor more than 256 MiB, which is what a card without resizable BAR shows. Those heaps then are what the renderer's memory for the processor is placed in.
 
 The device and the queue for graphics are made here, before anything asks for one, with the debug layer (`LARP_D3D12_DEBUG=1`) or the record of
 what the card is at (`LARP_D3D12_DRED=1`) in front of it if they are wanted.
@@ -617,7 +619,8 @@ functions of both kinds of contexts), `shaders/rays.hlsl`.
 
 A program names a structure by a view in a table; it is bound as a root view (`t248` and on). `rt_pack.py` of the notes puts these rows into the
 binding data. The setting `ray_tracing` = off (`LARP_RAY_TRACING`; `LARP_PC_RENDER_RAYS=0` does the same) builds nothing: every structure is an empty one,
-and the engine is told that one of geometry takes no memory, so it keeps none for them. It counts from the start of the program.
+and the engine is told that one of geometry takes no memory, so it keeps none for them. (All but its own cubes and quads: they take theirs through
+`+0x56ABF90`, which stops the game at a breakpoint when it gets no address, so each has the least a structure can take.) It counts from the start of the program.
 
 **Programs written by hand take a table's word as a view's number** wherever they do not read constants with it. The binding data has to
 name those entries (`slot_views`), or the recorder hands out the short address the other programs understand as well, the program looks up
@@ -809,12 +812,26 @@ even if the saved choice is Off. That choice takes effect again when generation 
 `tickhold.rs`: with no generated pictures or one a frame, and presents the screen does not hold, we hold the tick ourselves instead (`LARP_SL_REFLEX_SLEEP`:
 `1` leaves it to the driver). It follows on a fence when the card is done with each submission, and lets a tick begin just so early that its lists come as the card runs out of work.
 `LARP_TICK_HOLD_...` are Tequila's switches for trying.
+
+When another application holds the old window buffers during a queue or frame generation change, `screen.rs` retires them after the queues settle.
+A resize gives overlays a chance to release their references. If DXGI still cannot attach a new chain to the window, `screen_over.rs` presents the
+ordinary chain through DirectComposition with tearing disabled. The log records the failed attachment and the fallback.
+
 What the player wants of the finished picture stands in `laid.rs`, and the same draw does it. `exposure` multiplies the light of the engine's picture, on a
 screen in HDR in nits, on another one with a gamma of 2.2; the interface and the panels stay as they are. `hud_scale` and `hud_placement` are for the radar: the
 lower left corner of the interface's picture (a fifth of its width, a quarter of its height) is laid down larger, smaller or further left than the rest.
 A menu may have something in that corner, so this is done only while the engine draws into the texture its radar has for itself. On a picture wider than
 the interface, that lies in the middle in its own shape. At 3840x2160 the engine would draw it into the picture; ours
 has it keep the picture of its own there too (`engine/budget.rs`; `LARP_UI_PLANE_4K=0`: it does not, and neither option does anything).
+
+F10 **Native** previews the following controls live and saves them in `settings.ini`. Drag a slider or use Left and Right. Down resets a slider,
+Enter saves a keyboard change and Esc cancels the preview.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `color_temperature` | `0%` | From `-100%` (blue) to `+100%` (yellow), in 1% steps. The present shader adjusts the scene in linear light, preserving grey luminance in SDR and HDR. Separate UI and panels retain their colours. `LARP_COLOR_TEMPERATURE` overrides the file. |
+| `darkening_strength` | `custom` | From `0%` to `100%` in 1% steps. Scales the screen gradient and overlay together. Reset to `custom` to use the two individual switches. `LARP_DARKENING_STRENGTH` overrides the file. |
+| `sharper_textures` | `off` | When on, the engine requests up to one finer mip level according to the render scale and continues loading detail above 28 m/s. This can increase streaming traffic and video memory use. |
 
 ### Neural rendering
 
@@ -830,6 +847,11 @@ If file, card or driver will not do, the log has one line that says which, and t
 The file of the same name that Darner's releases come with is refused by NGX, so it is called past NGX (`render/neural_direct.rs`), as Darner does. It is
 looked for in the folders above, then in the game's folder beside `darner.exe` and in `dlss5-compat` there. The calls go through `tequila_nvngx.dll`, which
 the program has in it and writes beside itself. `LARP_DLSS5_DIRECT=0` leaves that file out.
+
+F10 **Native** and the F1 **DLSS 5** tab share two live `settings.ini` choices. `nr_passes` runs the model 1 to 10 times per picture (default 1).
+Each pass has its own temporal history and reads the previous result. Additional passes cost GPU time and memory. If only some fit, the log and
+menu report how many ran. `nr_color_tone` blends in the model's colours from 0% to 100% in 5% steps (default 100%). At 0% the model still changes
+lighting and detail. Changing the pass count or crossing the 100% colour boundary reloads the model.
 
 ### Panels
 
@@ -1070,13 +1092,14 @@ Milliseconds for the draws of a frame by day, without their pixels (RTX 4080), a
 | `LARP_PC_RENDER_SHARED=1` | a card whose memory the processor cannot write in place (Resizable BAR is off, an older Windows) draws with this renderer all the same, out of ordinary memory: slower than with it. Otherwise the classic version draws there (`cvv.rs`) |
 | `LARP_ULTRAWIDE=1` | the size of the picture, the camera's angle and the size of the interface come from `ultrawide\uw-options.ini` beside the program, made at the first such start (`engine/wide.rs`). A `resolution` the engine does not list comes before it. `0`: at such a size the interface keeps 16:9 in the middle instead of taking the whole width |
 | `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
-| `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver (`LARP_CVV=1`) |
+| `LARP_PC_RENDER_GPU_UPLOAD=0` | Windows is taken not to have heaps of the card's that the processor writes, to try those of NVIDIA's driver |
+| `LARP_UPLOAD_HEAPS_OPT_IN=0` | a Windows before 11 24H2 is not asked for heaps of the card's that the processor writes |
 | `LARP_VSYNC=1` | every present waits for the screen's refresh, including generated pictures |
 | `LARP_ASYNC_COMPUTE=0` | the launcher CPU profile can select direct dispatch queues and lists at startup. The default uses compute queues. The title's own async setting is separate |
 | `LARP_MIP_BIAS` | stable by default, auto, auto-soft, off or a numeric offset clamped to ±16. Zero keeps the sampler's secondary bias |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F3, F9) are there from the start |
-| `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16; `LARP_ANISO_16=0`: as the engine wants it); also for samplers that only mix two levels |
+| `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=0` | Slanted surfaces use 16 samples by default, including trilinear samplers. Set `LARP_ANISO_ALL=0` to restrict this to anisotropic samplers or `LARP_ANISO_16=0` to use the engine's settings. |
 | `LARP_PC_RENDER_WAIT=0` | a draw whose pipeline is not made yet is left out instead of waiting up to 60 s |
 | `LARP_PC_RENDER_RAYS=0` | no structures for rays are built: all are empty |
 | `LARP_PC_RENDER_OVERLAP=0` | Ray Reconstruction and what follows it in a frame run on the engine's queue, not beside the next frame; `says`: the log has all that stands in the way |
@@ -1161,7 +1184,8 @@ The first two count while the game runs: once a choice has stood for 1.2 s and t
 targets anew; the log says `upscaler: from now on ...` when it did. `LARP_DLSS_PATH`, or the folder `dlss` beside the program, has `nvngx_dlss.dll`. `LARP_FSR_PATH`, or the folder `fsr`, has AMD's `amd_fidelityfx_loader_dx12.dll` and
 `amd_fidelityfx_upscaler_dx12.dll` (`fsr.rs`). AMD's library records with the older kind of barriers, so what it reads leaves home for
 `SHADER_RESOURCE` and what it writes for `UNORDERED_ACCESS`, and all of it is at home again behind it. FSR sharpens by itself, with the same strength. What DLSS made
-is sharpened by the classic version's own programs (`shaders/sharpen.hlsl`, `nis.hlsl`), so the picture is the same.
+is sharpened with the Classic programs (`shaders/sharpen.hlsl`, `nis.hlsl`). HDR CAS also limits the linear peak to 5/3 of the brightest
+of the five colour taps, preventing bright diagonal neighbours from causing white dots. It scales all three channels together.
 
 Ray Reconstruction wants `nvngx_dlssd.dll` beside `nvngx_dlss.dll`. It needs the surfaces' colours, normals and roughness, how far mirrored light
 went, and the camera; all of those are the engine's, found by the formats of its targets and by a few of its programs. What is not found is said once

@@ -114,6 +114,11 @@ impl File {
 
 /// The values an option takes, for its comment and for a warning.
 pub(super) fn values(setting: &Setting) -> String {
+    match setting.key {
+        "color_temperature" => return "default, -100% to +100%".into(),
+        "darkening_strength" => return "default, custom, 0% to 100%".into(),
+        _ => {}
+    }
     let numbers: Vec<Option<i64>> = setting
         .choices
         .iter()

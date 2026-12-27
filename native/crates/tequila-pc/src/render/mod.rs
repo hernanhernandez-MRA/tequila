@@ -115,6 +115,7 @@ mod rectangles;
 mod rings;
 pub(crate) mod reflex;
 pub(crate) mod records;
+mod renewed;
 pub(crate) mod resources;
 mod sampler_places;
 pub(crate) mod samplers;
@@ -124,7 +125,7 @@ pub(crate) mod space;
 mod sides;
 mod start;
 mod stock;
-mod streamline;
+pub(crate) mod streamline;
 pub(crate) mod submit;
 pub(crate) mod targets;
 pub(crate) mod textures;
@@ -230,6 +231,11 @@ pub(crate) fn card_memory() -> u64 {
 
 pub(crate) fn is_nvidia() -> bool {
     card::get().is_some_and(|card| card.vendor == driver_profile::NVIDIA)
+}
+
+/// The card runs programs that trace rays (`true` while none is chosen).
+pub(crate) fn card_traces() -> bool {
+    card::traces()
 }
 
 /// The graphics cards of this PC by name, the fastest first.

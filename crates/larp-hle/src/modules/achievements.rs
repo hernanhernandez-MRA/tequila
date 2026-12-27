@@ -2,23 +2,79 @@
 //! Set LARP_ACHIEVEMENTS=1 to enable offline achievements capture, persistence, quiet-import state machine,
 //! mod coexistence, and overlay bridge.
 //!
-//! Achievement progress updates emitted by the title's statically linked XSAPI
-//! layer are observed read-only inside `modules/xuser.rs::token_async` before
-//! returning `FAILED_TO_GET_TOKEN`. No guest memory or `libHttpClient.GDK.dll`
-//! IAT slots are patched, keeping third-party achievement DLLs compatible.
+//! The title puts every new count into its own table with one function, which
+//! is looked at on its way in ([`install_for`], as the native version does):
+//! the achievement's number and its percent. What the title then sends to the
+//! console's online library is observed too, read-only, inside
+//! `modules/xuser.rs::token_async`; offline it never gets that far.
 //!
 //! LARP_ACHIEVEMENT_TOASTS=auto (default) yields to known loaded notifiers.
 //! Use on/off to force or suppress automatic notices, LARP_ACHIEVEMENT_VOLUME
 //! for chime volume (0-100, default 50), and LARP_ACHIEVEMENT_PROGRESS=1 for
 //! silent 25%, 50% and 75% milestones. XGameUi summaries use the same opt-in.
 
-// Coordinator: add LARP_ACHIEVEMENTS and LARP_ACHIEVEMENT_{TOASTS,VOLUME,PROGRESS} to pipeline/manifest.rs RUNTIME_ONLY.
+// Coordinator: add LARP_ACHIEVEMENTS and LARP_ACHIEVEMENT_{TOASTS,SIZE,PLACE,VOLUME,PROGRESS} to pipeline/manifest.rs RUNTIME_ONLY.
 /// Resolve once, before touching any guest request data or starting the worker.
 pub(super) fn enabled() -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("LARP_ACHIEVEMENTS").is_ok_and(|v| v.trim() == "1")
     });
     *ENABLED
+}
+
+/// `(which, its place in the table, flags)`: the place holds the achievement's
+/// number and its percent. (`native/crates/tequila-pc/src/achievements.rs`.)
+const COUNTED: usize = 0x220_C530;
+const COUNTED_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+const NUMBER: u64 = 0x10;
+const PERCENT: u64 = 0x14;
+
+/// # Safety
+/// `regs` are the registers the title's function was called with.
+unsafe extern "C" fn counted(regs: *mut Regs) {
+    // SAFETY: by contract; the second argument is the achievement's place, whose percent the function itself reads first.
+    let (number, percent) = unsafe {
+        let place = (*regs).rdx;
+        (((place + NUMBER) as *const u32).read(), ((place + PERCENT) as *const u32).read())
+    };
+    if (1..=catalog::BASE_COUNT).contains(&number) && percent <= 100 {
+        worker::counted(number, percent as u8);
+    }
+}
+
+/// Listens to the title's own counts. Only for the retail build, and only with
+/// `LARP_ACHIEVEMENTS=1`. Call before the title starts running.
+pub fn install_for(blake3_hex: &str, base: usize) {
+    if !enabled() {
+        return;
+    }
+    if !blake3_hex.eq_ignore_ascii_case(crate::native_actions::BUILD) {
+        return tracing::warn!("achievements: not recorded (no hook for this build)");
+    }
+    // SAFETY: the mapped image of that build, no title thread runs yet; the bytes are compared, and are whole
+    // instructions that name no place.
+    match unsafe { hook_entry(base + COUNTED, &COUNTED_PROLOGUE, counted) } {
+        Ok(()) => tracing::info!("achievements: recorded"),
+        Err(error) => tracing::warn!(%error, "achievements: not recorded"),
+    }
+}
+
+/// The language the names are in: `LARP_LANGUAGE`, else that of Windows.
+fn language() -> &'static str {
+    static TAG: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        std::env::var("LARP_LANGUAGE")
+            .ok()
+            .filter(|tag| !matches!(tag.trim(), "" | "auto" | "system"))
+            .unwrap_or_else(|| {
+                let mut name = [0u16; 85];
+                // SAFETY: room for a name as long as they get.
+                let n = unsafe {
+                    windows_sys::Win32::Globalization::GetUserDefaultLocaleName(name.as_mut_ptr(), name.len() as i32)
+                };
+                String::from_utf16_lossy(&name[..(n.max(1) - 1) as usize])
+            })
+    });
+    if cfg!(test) { "en" } else { &TAG }
 }
 
 mod catalog;
@@ -28,6 +84,8 @@ mod worker;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use larp_loader::callhook::{Regs, hook_entry};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use self::catalog::{BASE_COUNT, Catalog, CatalogEntry, PLATINUM_ID};
@@ -78,8 +136,11 @@ impl AchievementsConfig {
 struct AchievementNotice {
     id: u32,
     title: String,
+    about: String,
     heading: &'static str,
-    badge: String,
+    /// A number and what it counts.
+    worth: String,
+    unit: &'static str,
     tier: AchievementTier,
     chime: bool,
 }
@@ -89,18 +150,11 @@ impl AchievementNotice {
         Self {
             id: meta.id,
             title: meta.title,
-            heading: if meta.tier == AchievementTier::Mythic {
-                "All achievements unlocked"
-            } else if meta.hidden {
-                "Secret achievement unlocked"
-            } else {
-                "Achievement unlocked"
-            },
-            badge: if meta.gamerscore > 0 {
-                format!("{}G", meta.gamerscore)
-            } else {
-                format!("{:?}", meta.tier)
-            },
+            about: meta.description,
+            heading: catalog::unlocked_heading(language()).unwrap_or("Trophy unlocked"),
+            // (That for all of them is worth nothing by itself.)
+            worth: if meta.gamerscore > 0 { meta.gamerscore } else { 100 }.to_string(),
+            unit: if meta.gamerscore > 0 { "G" } else { "%" },
             tier: meta.tier,
             chime: true,
         }
@@ -110,12 +164,14 @@ impl AchievementNotice {
         Self {
             id: meta.id,
             title: if meta.hidden {
-                "Secret achievement".into()
+                "Secret trophy".into()
             } else {
                 meta.title
             },
-            heading: "Achievement progress",
-            badge: format!("{percent}%"),
+            about: if meta.hidden { String::new() } else { meta.description },
+            heading: "Trophy progress",
+            worth: percent.to_string(),
+            unit: "%",
             tier: meta.tier,
             chime: false,
         }
@@ -635,12 +691,14 @@ impl AchievementStore {
         AchievementNotice {
             id: 0,
             title: if total == 0 {
-                "No achievements recorded".to_owned()
+                "No trophies recorded".to_owned()
             } else {
                 format!("{unlocked} of {total} unlocked")
             },
-            heading: "Xbox achievements",
-            badge: format!("{earned}G"),
+            about: String::new(),
+            heading: "Trophies",
+            worth: earned.to_string(),
+            unit: "G",
             tier: AchievementTier::Silver,
             chime: false,
         }
@@ -747,23 +805,24 @@ mod tests {
         let mut cfg = AchievementsConfig::default();
         assert!(
             store
-                .apply_updates(&[(1, 25)], t, 1, &cfg, false)
+                .apply_updates(&[(46, 25)], t, 1, &cfg, false)
                 .notices
                 .is_empty()
         );
         cfg.progress_toasts = true;
-        let half = store.apply_updates(&[(1, 50)], t, 1, &cfg, false);
-        assert_eq!(half.notices[0].title, "Secret achievement");
-        assert_eq!(half.notices[0].badge, "50%");
+        let half = store.apply_updates(&[(46, 50)], t, 1, &cfg, false);
+        assert_eq!(half.notices[0].title, "Secret trophy");
+        assert_eq!((half.notices[0].worth.as_str(), half.notices[0].unit), ("50", "%"));
+        assert!(half.notices[0].about.is_empty(), "nothing of a secret one is said before");
         assert!(!half.notices[0].chime);
         assert!(
             store
-                .apply_updates(&[(1, 73)], t, 1, &cfg, false)
+                .apply_updates(&[(46, 73)], t, 1, &cfg, false)
                 .notices
                 .is_empty()
         );
-        let unlocked = store.apply_updates(&[(1, 100)], t, 2, &cfg, false);
-        assert_eq!(unlocked.notices[0].title, "Keys Arrival");
+        let unlocked = store.apply_updates(&[(46, 100)], t, 2, &cfg, false);
+        assert_eq!(unlocked.notices[0].title, "Personal best");
         assert!(unlocked.notices[0].chime);
         cfg.toasts = ToastsMode::Off;
         assert!(
@@ -933,7 +992,7 @@ mod tests {
 
         let snap = store.summary();
         assert_eq!(snap.title, "1 of 54 unlocked");
-        assert_eq!(snap.badge, "10G");
+        assert_eq!((snap.worth.as_str(), snap.unit), ("5", "G"));
         assert!(!snap.chime);
         let _ = std::fs::remove_dir_all(&dir);
     }

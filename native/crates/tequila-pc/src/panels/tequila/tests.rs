@@ -62,6 +62,137 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
+/// Feed the renderer's status to the same panel the overlay parses, without
+/// arming the engine or depending on the test machine's GPU.
+fn max_rt_panel(state: &str, value: &str, badge: &str) {
+    let mut menu = menu::Menu::default();
+    menu.cursor[menu::PICTURE_PAGE] = menu.rows().iter().position(|&key| key == "beer_rr").unwrap();
+    menu.scroll();
+    let panel = menu.panel(state);
+    let selected = panel.rows.iter().find(|r| r.band == overlay::Band::Selected).unwrap();
+    assert_eq!(selected.spans[0].text, "Max Ray Tracing");
+    assert_eq!(selected.spans[1].text, value);
+    assert_eq!(selected.spans[2].text, badge);
+    let details = &panel.rows[panel.rows.len() - 5..];
+    assert_eq!(details[2].spans[0].text, state);
+    let tone = match badge {
+        "active" | "ready" => overlay::Tone::Now,
+        "off" => overlay::Tone::Dim,
+        _ => overlay::Tone::Later,
+    };
+    assert_eq!(selected.spans[2].tone, tone);
+    assert_eq!(details[2].spans[0].tone, tone);
+    assert_eq!(details[0].spans[0].text.contains("next launch"), badge == "next start");
+    if pictures().is_some() {
+        overlay::show(panel);
+        seen(&format!("f10-max-rt-{badge}-{value}"), [1600, 900]);
+        overlay::hide();
+    }
+}
+
+#[test]
+fn max_rt_distinguishes_active_ready_and_blocked_without_changing_the_file() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("max-rt");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nbeer_rr = on\nray_reconstruction = on\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    max_rt_panel("Active: Ray Reconstruction gets the raw reflection rays.", "on", "active");
+    max_rt_panel("Ready, not used in this picture.", "on", "ready");
+    max_rt_panel("Waiting for Ray Reconstruction: turn it on to use Max Ray Tracing.", "Saved on", "inactive");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+    let blocked = original.replace("reconstruction = on", "reconstruction = off");
+    std::fs::write(&file, &blocked).unwrap();
+    settings::load(file.clone());
+    max_rt_panel("Not active: turn on DLSS and Ray Reconstruction, then restart the game.", "Saved on", "inactive");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), blocked);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn max_rt_only_marks_effective_changes_until_reverted_or_reloaded() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("max-rt-change");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[picture]\nbeer_rr = off\nray_reconstruction = on\n").unwrap();
+    settings::load(file.clone());
+    let set = |value| settings::choose("beer_rr", settings::named("beer_rr", value).unwrap()).unwrap();
+    set("default");
+    max_rt_panel("Off.", "default (off)", "off");
+    set("on");
+    max_rt_panel("Off.", "on", "next start");
+    set("off");
+    max_rt_panel("Off.", "off", "off");
+    set("on");
+    settings::load(file);
+    let active = "Active: Ray Reconstruction gets the raw reflection rays.";
+    max_rt_panel(active, "on", "active");
+    set("off");
+    max_rt_panel(active, "off", "next start");
+    set("on");
+    max_rt_panel(active, "on", "active");
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn f10_changes_the_pad_shortcut_live_and_the_camera_only_for_this_session() {
+    use tequila_input::pad_camera::{Bind, binding};
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("pad-camera");
+    let file = folder.join("settings.ini");
+    std::fs::write(&file, "[controls]\npad_first_person = off\nfirst_person = off\n").unwrap();
+    settings::load(file.clone());
+    let mut menu = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut menu, f1::TOGGLE);
+    menu.page = menu::HDR_FX_PAGE;
+    menu.cursor[menu.page] = menu.rows().iter().position(|&key| key == "pad_first_person").unwrap();
+    assert_eq!(binding(), Bind::Off);
+    for (bind, text) in [
+        (Bind::SquareDpadDown, "square_dpad_down"),
+        (Bind::StickClicks, "stick_clicks"),
+        (Bind::SteamGrip, "steam_grip"),
+        (Bind::Off, "off"),
+    ] {
+        press(&mut menu, menu::CONFIRM);
+        press(&mut menu, menu::RIGHT);
+        press(&mut menu, menu::CONFIRM);
+        assert_eq!(binding(), bind);
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(saved.contains(&format!("pad_first_person = {text}")));
+        settings::load(file.clone());
+        assert_eq!(binding(), bind);
+        for on in [true, false] {
+            crate::panels::asked(tequila_input::Asked::FirstPersonSession);
+            assert_eq!(crate::engine::first_person::on(), on);
+            assert_eq!(pick("first_person"), Some(usize::from(on)));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        }
+    }
+    press(&mut menu, f1::TOGGLE);
+
+    // F7 saves asynchronously. A pad toggle before its writer finishes must
+    // change the live view without changing the value F7 asked it to save.
+    let writer = settings::hold_writes();
+    settings::change_first_person();
+    assert!(crate::engine::first_person::on());
+    crate::panels::asked(tequila_input::Asked::FirstPersonSession);
+    assert!(!crate::engine::first_person::on());
+    assert_eq!(pick("first_person"), Some(0));
+    drop(writer);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !std::fs::read_to_string(&file).unwrap().lines().any(|line| line == "first_person = on") {
+        assert!(std::time::Instant::now() < until, "F7's choice was not saved");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
@@ -127,6 +258,83 @@ fn f10_opens_tequilas_menu_and_what_is_chosen_is_kept() {
 }
 
 #[test]
+fn native_visual_controls_preview_cancel_and_save_independently() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let folder = folder("native-visuals");
+    let file = folder.join("settings.ini");
+    let original = "[picture]\nunchanged = 7\n";
+    std::fs::write(&file, original).unwrap();
+    settings::load(file.clone());
+    let mut m = menu::Menu::default();
+    let press = |m: &mut menu::Menu, key| {
+        m.poll(key, &[]);
+        m.poll(0, &[]);
+    };
+    press(&mut m, f1::TOGGLE);
+    press(&mut m, menu::LEFT);
+    let page = menu::NATIVE_PAGE;
+    assert_eq!(m.page, page);
+    let rows = m.rows();
+    let at = |key| rows.iter().position(|&k| k == key).unwrap();
+    let select = |m: &mut menu::Menu, key| {
+        m.cursor[page] = at(key);
+        m.scroll();
+        m.show();
+        press(m, menu::CONFIRM);
+    };
+    select(&mut m, "color_temperature");
+    press(&mut m, menu::LEFT);
+    assert_eq!(pick("color_temperature"), settings::named("color_temperature", "-1%").unwrap());
+    press(&mut m, menu::BACK);
+    assert_eq!(pick("color_temperature"), None);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+
+    for (key, direction, value) in [
+        ("color_temperature", menu::RIGHT, "+1%"),
+        ("darkening_strength", menu::RIGHT, "0%"),
+        ("nr_color_tone", menu::LEFT, "95%"),
+        ("nr_passes", menu::RIGHT, "2"),
+        ("sharper_textures", menu::RIGHT, "on"),
+    ] {
+        select(&mut m, key);
+        press(&mut m, direction);
+        press(&mut m, menu::CONFIRM);
+        assert_eq!(pick(key), settings::named(key, value).unwrap(), "{key}");
+        assert!(std::fs::read_to_string(&file).unwrap().contains(&format!("{key} = {value}")));
+    }
+    // All three sliders are visible at once. The pointer must move only the one it hit.
+    let size = [1920, 1080];
+    let _ = seen("f10-native-visuals", size);
+    let hit = |target| {
+        (0..180).flat_map(|y| (0..320).map(move |x| [x as f32 / 320.0, y as f32 / 180.0]))
+            .find(|&point| overlay::menu_hit((size[0], size[1]), point) == Some(target)).expect("visible slider")
+    };
+    for (key, lo, hi) in [("darkening_strength", "0%", "100%"), ("nr_color_tone", "0%", "100%"), ("color_temperature", "-100%", "+100%")] {
+        let slot = at(key) - m.top[page];
+        let start = hit(overlay::MenuHit::SliderTrack(slot));
+        m.click(size, start, false);
+        assert!(m.drags());
+        m.dragged(size, Some([0.0, start[1]]), true);
+        assert_eq!(pick(key), settings::named(key, lo).unwrap());
+        m.dragged(size, Some([1.0, start[1]]), false);
+        assert_eq!(pick(key), settings::named(key, hi).unwrap());
+        assert!(!m.drags());
+    }
+    let reset = hit(overlay::MenuHit::SliderReset(at("darkening_strength") - m.top[page]));
+    m.click(size, reset, false);
+    assert_eq!(pick("darkening_strength"), None);
+    press(&mut m, f1::TOGGLE);
+    settings::load(file.clone());
+    assert_eq!(pick("color_temperature"), settings::named("color_temperature", "+100%").unwrap());
+    assert_eq!(pick("darkening_strength"), None);
+    assert_eq!(pick("nr_color_tone"), settings::named("nr_color_tone", "100%").unwrap());
+    assert!(std::fs::read_to_string(&file).unwrap().contains("unchanged = 7"));
+    std::fs::write(&file, original).unwrap();
+    settings::load(file);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn the_mouse_turns_pages_and_changes_rows() {
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let folder = folder("own-mouse");
@@ -183,7 +391,7 @@ fn f9_shows_a_little_then_all_then_nothing() {
         ..Now::default()
     });
     let mut own = Panels { picture: output, ..Panels::default() };
-    let mut run = |millis: u64| {
+    let run = |millis: u64| {
         for n in 0..millis / 16 {
             tequila_overlay::generated_frame();
             tequila_overlay::frame(n * 5000);

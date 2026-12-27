@@ -380,7 +380,11 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) -> Came {
         1 => "one".to_owned(),
         n => n.to_string(),
     };
-    other.env(COMPILES, threads).envs(card::chosen().map(|which| (card::CHOSEN_BY, which)));
+    // Use the device that actually passed the checks, including fallback from an
+    // unsuitable preference. A child may enumerate the same cards in another order.
+    // SAFETY: a plain query on the live renderer device.
+    let id = card::luid(unsafe { device.GetAdapterLuid() });
+    other.env(COMPILES, threads).env(card::ADAPTER_LUID, format!("{id:016x}"));
     other.env(SECONDS, seconds);
     let came = by_another(other, &mut look);
     let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);

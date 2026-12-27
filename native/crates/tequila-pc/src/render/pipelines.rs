@@ -578,8 +578,7 @@ impl Pipelines {
         let s = &*self.shared;
         let compiled = s.compiled.as_ref().ok_or("there is no place to keep pipelines")?;
         let recipe = s.recipe(of, quad)?.1;
-        let (first, pixel) = recipe.programs.code(&s.pack).map_err(|why| format!("{}: {why}", recipe.programs))?;
-        Ok(recipe.missing(recipe.name_with(&first, pixel.as_deref()), compiled, s.finished.get()))
+        recipe.with_code(&s.device, &s.pack, Some(compiled), |_, _, name| Ok(recipe.missing(name, compiled, s.finished.get())))
     }
 
     /// What the driver has to do for a pipeline whose programs are new to it, in milliseconds of a thread: by how long their code is. (From 1,500 of
@@ -1112,21 +1111,50 @@ struct Recipe {
 }
 
 impl Recipe {
+    /// Darner a16566f and cd1ef4b (GPL-3.0-or-later). Retry a refused program once, on a live device, with the same bindings.
+    /// A successful alternate is remembered in the driver-specific cache under both shader digests. An old pack PSO alone must
+    /// never take precedence over a newly fixed shader. Never substitute a different dispatch convention or a special form.
+    fn with_code<T>(
+        &self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>,
+        mut make: impl FnMut(&[u8], Option<&[u8]>, Name) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let programs = &self.programs;
+        let (first, pixel) = programs.code(pack).map_err(|why| format!("{programs}: {why}"))?;
+        let pixel = pixel.as_deref();
+        let name = self.name_with(&first, pixel);
+        let of = &programs.first;
+        let other = if programs.usual && of.stage == Stage::Compute && pixel.is_none() && !super::parts::may_pair(Some(of.hash)) {
+            pack.alternate(of.hash, of.stage, &first).map(|code| (compiled::name(name, mark(&code)), code))
+        } else {
+            None
+        };
+        if let Some((key, code)) = &other
+            && self.lasting && compiled.is_some_and(|kept| kept.has(*key))
+        {
+            return make(code, None, *key).map_err(|why| format!("{programs}: alternate: {why}"));
+        }
+        make(&first, pixel, name).or_else(|why| {
+            // SAFETY: this only queries the device. A removed device refuses every program.
+            let Some((key, code)) = other.filter(|_| unsafe { device.GetDeviceRemovedReason() }.is_ok()) else {
+                return Err(format!("{programs}: {why}"));
+            };
+            tracing::warn!("PC renderer: {programs}: {why}; trying its alternate ({name:032x})");
+            make(&code, None, key).map_err(|second| format!("{programs}: {why}; alternate: {second}"))
+        })
+    }
+
     /// The pipeline, and whether the driver had made it before and only had to be given that back.
     fn make(&self, device: &ID3D12Device2, pack: &Pack, compiled: Option<&Compiled>) -> Result<(ID3D12PipelineState, bool), String> {
-        let make = || {
-            let (first, pixel) = self.programs.code(pack)?;
-            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, &first, pixel.as_deref(), None)?, false)) };
-            let name = self.name_with(&first, pixel.as_deref());
+        self.with_code(device, pack, compiled, |first, pixel, name| {
+            let Some(compiled) = compiled.filter(|_| self.lasting) else { return Ok((self.make_of(device, first, pixel, None)?, false)) };
             if let Some(blob) = compiled.get(name) {
-                if let Ok(state) = self.make_of(device, &first, pixel.as_deref(), Some(&blob)) {
+                if let Ok(state) = self.make_of(device, first, pixel, Some(&blob)) {
                     return Ok((state, true));
                 }
                 compiled.refused();
             }
-            self.compile(device, &first, pixel.as_deref(), compiled, name).map(|state| (state, false))
-        };
-        make().map_err(|why: String| format!("{}: {why}", self.programs))
+            self.compile(device, first, pixel, compiled, name).map(|state| (state, false))
+        })
     }
 
     /// `finished`: none where nobody knows what Windows has; then what is kept is all there is.
@@ -1141,22 +1169,19 @@ impl Recipe {
 
     /// Has the driver do what is missing. `Ok(false)`: nothing was.
     fn keep(&self, device: &ID3D12Device2, pack: &Pack, compiled: &Compiled, finished: Option<&Finished>) -> Result<bool, String> {
-        let keep = || {
-            let (first, pixel) = self.programs.code(pack)?;
-            let name = self.name_with(&first, pixel.as_deref());
+        self.with_code(device, pack, Some(compiled), |first, pixel, name| {
             let missing = self.missing(name, compiled, finished);
             if missing == Missing::Nothing {
                 return Ok(false);
             }
             // (One that waits to be written cannot be read yet: it has only just been compiled.)
             let half = if missing == Missing::Rest { compiled.get(name) } else { None };
-            if half.is_none_or(|half| self.make_of(device, &first, pixel.as_deref(), Some(&half)).is_err()) {
-                self.compile(device, &first, pixel.as_deref(), compiled, name)?;
+            if half.is_none_or(|half| self.make_of(device, first, pixel, Some(&half)).is_err()) {
+                self.compile(device, first, pixel, compiled, name)?;
             }
             finished.inspect(|f| f.add(name));
             Ok(true)
-        };
-        keep().map_err(|why: String| format!("{}: {why}", self.programs))
+        })
     }
 
     fn compile(&self, device: &ID3D12Device2, first: &[u8], pixel: Option<&[u8]>, compiled: &Compiled, name: Name) -> Result<ID3D12PipelineState, String> {
@@ -1977,6 +2002,45 @@ pub(crate) mod tests {
         assert_eq!(run(&[2]), (1, 1));
         println!("{} bytes a pipeline", first.len());
         let _ = std::fs::remove_dir_all(&at);
+    }
+
+    #[test]
+    fn where_the_driver_refuses_a_program_its_plain_form_runs() {
+        use super::super::bindings::tests::COMPUTE;
+        use super::super::compiled::{Compiled, card, tests::folder};
+        // The usual form declares a UAV that the pack does not bind. Refusal must retry in play and during preparation.
+        const LAMP: u64 = 0x0679_6b9a_23b4_a7b1;
+        const BAD: &str = "RWByteAddressBuffer outbuf : register(u4); [numthreads(1,1,1)] void main() { outbuf.Store(0, 42); }";
+        const GOOD: &str = "[numthreads(1,1,1)] void main() {}";
+        let (Some(usual), Some(plain)) = (compiled("cs_6_0", BAD), compiled("cs_6_0", GOOD)) else { return };
+        let device = device().unwrap_or_else(software_device);
+        let form = |form, bindings, code: &[u8]| (LAMP, 3, form, bindings, code.to_vec());
+        let pack = Arc::new(pack("plain", &[form(0, Data::of(COMPUTE).written(), &usual), form(3, Vec::new(), &plain)]));
+        assert!(pack.packed(LAMP, Stage::Compute).is_none());
+        let at = folder("plain");
+        let open = |threads| {
+            let kept = Compiled::open(&at, card(&device).expect("the card")).unwrap();
+            Pipelines::with(&device, pack.clone(), threads, Some(kept)).unwrap()
+        };
+        let of = Pipeline::compute(LAMP, 0);
+        {
+            let pipelines = open(1);
+            let made = pipelines.get(&of, false);
+            assert!(made.wait(Duration::from_secs(20)).is_some(), "{:?}", made.failed());
+            assert_eq!(pipelines.stats().failed, 0);
+        }
+        {
+            let pipelines = open(0);
+            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+            assert!(!pipelines.keep(&of, false).unwrap());
+        }
+        std::fs::remove_dir_all(&at).unwrap();
+        {
+            let pipelines = open(0);
+            assert!(pipelines.keep(&of, false).unwrap());
+            assert_eq!(pipelines.missing(&of, false).unwrap(), Missing::Nothing);
+        }
+        std::fs::remove_dir_all(&at).unwrap();
     }
 
     /// D3D12's own checks work on the software device as on the card: what the runs over the game's pipelines there are worth.

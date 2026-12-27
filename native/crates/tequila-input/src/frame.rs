@@ -13,6 +13,7 @@ use crate::chord_gate::Gate;
 use crate::hotkeys::{Hotkeys, OURS};
 use crate::pad::{A, LastInput, MENU, PADS, PadState, fallback, note_input, with_keys};
 use crate::pad_bindings::Router;
+use crate::pad_camera::{self, Bind, Camera, PadConnection};
 use crate::script::Scripted;
 use crate::taps::PadTaps;
 use crate::{Asked, Look, flight, menumouse, mnk, pads, playstation, rumble, strength};
@@ -120,6 +121,9 @@ struct Reader {
     motors: Vec<MotorTarget>,
     /// The pads' presses since the last frame.
     taps: PadTaps,
+    connections: [PadConnection; PADS],
+    camera: Option<(Bind, Camera)>,
+    in_play: bool,
     /// Which pad was used between the last frame and this one.
     used: Option<LastInput>,
     /// A pad was used: from then on a keyboard without bindings is a keyboard, and no stand-in for a pad.
@@ -156,6 +160,9 @@ impl Reader {
             reports: Vec::new(),
             motors: Vec::new(),
             taps: PadTaps::default(),
+            connections: [PadConnection::XInput; PADS],
+            camera: None,
+            in_play: false,
             used: None,
             pad_used: false,
             hotkeys: Hotkeys::from_env(),
@@ -167,6 +174,17 @@ impl Reader {
             out: false,
             every_press: false,
             held: Keys::default(),
+        }
+    }
+
+    /// The game thread checks menus and camera settings. Between-frame samples
+    /// use that decision without touching title objects on the polling thread.
+    fn camera(&mut self, bind: Bind, in_play: bool) {
+        self.in_play = in_play;
+        if bind == Bind::Off {
+            self.camera = None;
+        } else if self.camera.as_ref().is_none_or(|(old, _)| *old != bind) {
+            self.camera = Some((bind, Camera::default()));
         }
     }
 
@@ -183,18 +201,23 @@ impl Reader {
             self.motors.clear();
         }
         let active = any_pressed(&pads);
-        // The script plays on the first pad, for runs nobody plays: without the focus too, and it is no player's hand.
-        if let Some(script) = &self.script {
+        let mut hid = self.reports.first().copied();
+        let used = select_host_pads(mode, &mut pads, active, hid.map(|(_, pad)| pad));
+        if let Some((bind, camera)) = &mut self.camera {
+            let consumed = camera.poll(*bind, &self.connections, &mut pads, &mut hid, focused && self.in_play);
+            self.taps.consume(consumed);
+        }
+        // A script is not a physical pad. It cannot complete a camera chord with
+        // a player's hand, nor replace the native PlayStation pad.
+        if let Some(script) = &self.script && !(mode == playstation::Mode::Native && hid.is_some()) {
             pads[0] = Some(script.over(pads[0].unwrap_or_default()));
         }
-        let hid = self.reports.first().map(|&(_, pad)| pad);
-        let used = select_host_pads(mode, &mut pads, active, hid);
-        Pads { all: joined_input(mode, &pads, hid), used }
+        Pads { all: joined_input(mode, &pads, hid.map(|(_, pad)| pad)), used }
     }
 
     /// Reads the pads between two frames, so that a press that begins and ends there is in the next frame.
     fn between(&mut self) {
-        self.pads = pads::read(&mut self.xbox);
+        self.pads = pads::read(&mut self.xbox, &mut self.connections);
         let now = self.began.elapsed().as_micros() as u64;
         let Pads { all, used } = self.pads(playstation::mode(), !pads::left_out(), now, playstation_pads);
         self.used = used.or(self.used);
@@ -212,8 +235,11 @@ impl Reader {
             asked.push(Asked::Menu);
         }
         pad.buttons &= !OURS;
+        let shortcut = self.camera.as_mut().is_some_and(|(_, camera)| camera.take());
         if out {
             asked.retain(|asked| *asked != Asked::FirstPerson);
+        } else if shortcut && !asked.contains(&Asked::FirstPerson) {
+            asked.push(Asked::FirstPersonSession);
         }
         (pad, asked)
     }
@@ -272,7 +298,10 @@ pub(crate) fn next() -> Keys {
     if let Some(script) = &mut reader.script {
         script.advance(Instant::now(), made, world);
     }
-    reader.pads = pads::read(&mut reader.xbox);
+    let bind = pad_camera::binding();
+    let playing = bind != Bind::Off && focused && !out && world && crate::playing();
+    reader.camera(bind, playing);
+    reader.pads = pads::read(&mut reader.xbox, &mut reader.connections);
     let now = reader.began.elapsed().as_micros() as u64;
     let Pads { all, used } = reader.pads(playstation::mode(), focused && !pads::left_out(), now, playstation_pads);
     rumble::route(&reader.motors);
@@ -364,6 +393,29 @@ mod tests {
 
     fn frame(reader: &mut Reader, focused: bool, now: u64, reports: &[(u64, PadState)]) -> PadState {
         reader.pads(Mode::Auto, focused, now, |out| out.extend_from_slice(reports)).all
+    }
+
+    #[test]
+    fn a_short_camera_chord_cannot_reappear_as_a_queued_tap() {
+        use crate::pad::DOWN;
+        let mut r = Reader::new(None);
+        r.camera(Bind::SquareDpadDown, true);
+        let mut poll = |at, buttons, read: bool| {
+            r.pads[0] = Some(PadState { buttons, ..PadState::REST });
+            let sample = frame(&mut r, true, at, &[]);
+            let pad = r.taps.poll(sample, true, at);
+            if !read { return (0, Vec::new()); }
+            r.taps.read(pad);
+            let (shown, asked) = r.asks(false, pad, Instant::now());
+            (shown.buttons, asked)
+        };
+        poll(0, 0, true);
+        poll(1, DOWN, false);
+        poll(2, X | DOWN | A, false);
+        poll(3, DOWN, false);
+        assert_eq!(poll(4, 0, true), (A, vec![Asked::FirstPersonSession]));
+        assert_eq!(poll(5, 0, true), (0, vec![]));
+        assert_eq!(poll(6, X, true), (X, vec![]));
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn unix(time: SystemTime) -> u64 {
         .as_secs()
 }
 
-fn linked(meta: &fs::Metadata) -> bool {
+pub(crate) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

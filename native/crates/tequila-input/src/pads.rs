@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use crate::feedback::Motors;
+use crate::pad_camera::PadConnection;
 use crate::pad::{PADS, PadState};
 use crate::{generic, impulse, sdl, stadia, xinput};
 
@@ -119,16 +120,29 @@ pub(crate) fn left_out() -> bool {
 }
 
 /// What the pads read now, by their places; `xbox` is what the Xbox pads read before. For the game's thread: nothing here waits for a pad.
-pub(crate) fn read(xbox: &mut [Option<PadState>; PADS]) -> [Option<PadState>; PADS] {
+pub(crate) fn read(xbox: &mut [Option<PadState>; PADS], connections: &mut [PadConnection; PADS]) -> [Option<PadState>; PADS] {
     if sdl::active() {
-        return sdl::pads();
+        let samples = sdl::pads();
+        *connections = samples.map(|p| p.map_or(PadConnection::XInput, |(_, id)| id));
+        return samples.map(|p| p.map(|(state, _)| state));
     }
+    connections.fill(PadConnection::XInput);
     xinput::read(xbox);
     let mut places = *xbox;
     if OURSELVES.load(Relaxed) {
         fill(&mut places, others());
     }
     places
+}
+
+/// Clears any held SDL3/XInput rumble on `place`, bypassing `impulse::grip` so
+/// SDL3's resend loop stops fighting `Windows.Gaming.Input` after takeover.
+pub(crate) fn clear_host_rumble(place: usize) {
+    if sdl::active() {
+        sdl::rumble(place, Motors::NONE);
+    } else {
+        xinput::rumble(place, Motors::NONE);
+    }
 }
 
 /// Turns the motors of the pad in a place. This can take a while.

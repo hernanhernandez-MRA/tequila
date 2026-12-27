@@ -74,7 +74,7 @@ fn choices(k: &str) -> Vec<String> {
         }
     }
 }
-/// Whether it is on is a setting of this program (`neural_rendering`); the rest is in `dlss5.ini`, as Darner has it.
+/// The enable switch, NR Passes and NR Color Tone use settings.ini. The other model options use dlss5.ini.
 const ENABLED: &str = "neural_rendering";
 fn enabled() -> usize {
     crate::settings::shown().iter().find(|o| o.def.key == ENABLED).map_or(0, |o| match &o.fixed {

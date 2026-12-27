@@ -770,6 +770,13 @@ html[data-game-running="true"] .top-tab[aria-selected="true"]::after {
   outline-offset: 2px;
 }
 
+/* Rings are for who goes about with the Tab key (data-tabbing, main.ts). The browser also
+   shows them when a page drawn again gives the focus back after a click. */
+html:not([data-tabbing]) :is(.teq-shell, .palette-drawer) :focus-visible,
+html:not([data-tabbing]) .switch input:focus-visible + .switch-track {
+  outline-color: transparent;
+}
+
 ::-webkit-scrollbar {
   width: 10px;
   height: 10px;
@@ -1149,9 +1156,18 @@ input.range:hover::-webkit-slider-thumb {
   background-color: var(--track-hi);
 }
 
+/* A hairline while one writes in it or its list is open; the ring is for the keyboard */
 .input:focus,
 .select-native:focus {
   outline: none;
+}
+
+.input:focus,
+.select-native[data-picking] {
+  box-shadow: 0 0 0 1px var(--line-strong);
+}
+
+html[data-tabbing] .select-native:focus-visible:not([data-picking]) {
   box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
 }
 
@@ -3617,7 +3633,7 @@ button.fact-item:hover {
 
 .swatch-hex:focus {
   outline: none;
-  box-shadow: 0 0 0 1px var(--accent), 0 0 0 3px color-mix(in srgb, var(--accent) 24%, transparent);
+  box-shadow: 0 0 0 1px var(--line-strong);
 }
 
 .swatch-hex[aria-invalid="true"] {

@@ -18,6 +18,7 @@ mod overlay;
 mod page;
 mod paint;
 pub(crate) mod tequila;
+pub(crate) mod trophy;
 pub(crate) mod waiting;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::*};
@@ -165,6 +166,7 @@ pub(crate) fn asked(what: Asked) {
         Asked::Menu if THREAD.get().is_some() => tell(Event::Menu),
         Asked::Figures => more_figures(),
         Asked::FirstPerson => settings::change_first_person(),
+        Asked::FirstPersonSession => settings::first_person_session(),
         Asked::Screenshot => screenshot::take(),
         Asked::Trainer(name) if crate::trainer::action_index(name).is_some() => {
             crate::trainer::action_index(name).into_iter().for_each(|i| notice::brief(&crate::trainer::rows::run(i)));
@@ -405,6 +407,7 @@ struct Panels {
     overlay: overlay::Overlay,
     next: Option<Instant>,
     notices: Notices,
+    trophies: trophy::Trophies,
     /// What limits the frames is painted.
     limits: bool,
     /// The frame rate is, while there are no figures.
@@ -432,6 +435,7 @@ impl Panels {
             let look = if open() { Self::OPEN } else { Self::CLOSED };
             let next = self.next.into_iter().chain(self.notices.until()).min();
             let wait = next.map_or(look, |next| next.saturating_duration_since(Instant::now()).min(look));
+            let wait = self.trophies.soon().map_or(wait, |soon| soon.min(wait));
             let event = heard.recv_timeout(wait);
             let event = match event {
                 Ok(event) => Some(event),
@@ -443,6 +447,7 @@ impl Panels {
             while let Ok(event) = heard.try_recv() {
                 self.turn(Some(event), Instant::now());
             }
+            self.stale |= self.trophies.turn(self.picture, open(), Instant::now());
             self.lay();
         }
     }
@@ -560,7 +565,8 @@ impl Panels {
         if !std::mem::take(&mut self.stale) {
             return;
         }
-        let panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).cloned().collect();
+        let mut panes: Vec<_> = self.painted.iter().rev().flatten().chain(&self.ours).cloned().collect();
+        panes.extend(self.trophies.pane(&panes, self.picture));
         let any = !panes.is_empty();
         *lock(&PANES) = panes;
         ANY.store(any, Release);

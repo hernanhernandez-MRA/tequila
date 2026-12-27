@@ -1,7 +1,7 @@
 //! Where NVIDIA's files for DLSS are looked for, which the player has: this program brings none.
 //!
-//! In this order: the folder `LARP_DLSS_PATH` names; `dlss` beside the program; beside the program; the folder of frame generation's model, which
-//! `LARP_STREAMLINE_DIR` names or is `streamline` beside the program; and the folder `darner get-dlss` fills, once every
+//! In this order: the folder `LARP_DLSS_PATH` names, `dlss` beside the program or one level up, the program's own folder,
+//! then `LARP_STREAMLINE_DIR` and `streamline` beside the program or one level up, and the folder `darner get-dlss` fills, once every
 //! file of that is there (Darner's `fetched.rs`, GPL-3.0-or-later). NGX gets the folders in the order they are to count.
 //!
 //! Frame Warp's library may lie in a folder of its own, as in Tequila: `LARP_LATEWARP_PATH` names it or the file, else `reflex2` beside the program, or
@@ -12,6 +12,8 @@
 use std::path::{Path, PathBuf};
 
 pub(super) const NEURAL: &str = "nvngx_dlssnr.dll";
+const DLSS: &str = "nvngx_dlss.dll";
+const RAYS: &str = "nvngx_dlssd.dll";
 /// Frame generation's, which Tequila's launcher keeps in a folder of its own.
 const BETWEEN: &str = "nvngx_dlssg.dll";
 pub(super) const LATE: &str = "nvngx_latewarp.dll";
@@ -37,7 +39,7 @@ fn with_late(mut all: Vec<PathBuf>, named: Option<PathBuf>, beside: Option<PathB
     let named = named.map(|p| if p.is_file() { p.parent().map(PathBuf::from).unwrap_or_default() } else { p }).filter(has);
     if let Some(named) = named {
         // (One with DLSS in it does not go before the others: DLSS would come from there too.)
-        let first = !named.join("nvngx_dlss.dll").is_file();
+        let first = !named.join(DLSS).is_file();
         all.retain(|f| *f != named);
         all.insert(if first { 0 } else { all.len() }, named);
     } else if !all.iter().any(has) {
@@ -57,12 +59,16 @@ fn below(folder: &Path, deep: u32) -> Option<PathBuf> {
 
 fn there(named: Option<PathBuf>, streamline: Option<PathBuf>, program: Option<PathBuf>, home: Option<PathBuf>) -> Vec<PathBuf> {
     let has = |folder: &PathBuf, file: &str| folder.join(file).is_file();
-    let dlss = program.as_ref().map(|p| p.join("dlss"));
-    let streamline = streamline.or_else(|| Some(program.as_ref()?.join("streamline"))).filter(|p| has(p, BETWEEN));
-    let program = program.filter(|p| has(p, NEURAL) || has(p, "nvngx_dlss.dll"));
+    // The launcher keeps the models beside native/, one level above native/tequila.exe.
+    let near = [program.as_deref(), program.as_deref().and_then(Path::parent)];
+    let [dlss, above] = near.map(|p| p.map(|p| p.join("dlss")));
+    let [beside, parent] = near.map(|p| p.map(|p| p.join("streamline")));
+    let model = |p: &PathBuf| has(p, DLSS) || has(p, RAYS);
+    let streams = [streamline, beside, parent].into_iter().flatten().filter(|p| has(p, BETWEEN) || model(p));
+    let program = program.filter(|p| has(p, NEURAL) || model(p));
     let fetched = home.map(|h| h.join("nvidia-sdk").join("Streamline").join("bin").join("x64")).filter(|f| FETCHED.iter().all(|file| has(f, file)));
     let mut all: Vec<PathBuf> = Vec::new();
-    for folder in [named, dlss, program, streamline, fetched].into_iter().flatten().filter(|f| f.is_dir()) {
+    for folder in [named, dlss, above, program].into_iter().flatten().chain(streams).chain(fetched).filter(|f| f.is_dir()) {
         if !all.contains(&folder) {
             all.push(folder);
         }
@@ -122,6 +128,36 @@ mod tests {
     fn put(folder: &Path, files: &[&str]) {
         std::fs::create_dir_all(folder).unwrap();
         files.iter().for_each(|f| std::fs::write(folder.join(f), b"x").unwrap());
+    }
+
+    #[test]
+    fn native_finds_the_launchers_models_without_overrides() {
+        let root = std::env::temp_dir().join(format!("tequila-native-models-{}", std::process::id()));
+        let [program, dlss, stream] = ["native", "dlss", "streamline"].map(|f| root.join(f));
+        let all = || there(None, None, Some(program.clone()), None);
+        put(&program, &[]);
+        put(&dlss, &[DLSS, RAYS]);
+        put(&stream, &["sl.interposer.dll"]);
+        assert_eq!(all(), [dlss.clone()]);
+        put(&stream, &[BETWEEN]);
+        assert_eq!(all(), [dlss.clone(), stream.clone()]);
+        let (local, beside) = (program.join("dlss"), program.join("streamline"));
+        put(&local, &[DLSS]);
+        put(&beside, &[BETWEEN]);
+        assert_eq!(all(), [local.clone(), dlss.clone(), beside.clone(), stream.clone()]);
+        assert_eq!(there(Some(dlss.clone()), Some(stream.clone()), Some(program), None), [dlss, local, stream, beside]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn streamline_can_supply_dlss_without_frame_generation() {
+        let root = std::env::temp_dir().join(format!("tequila-stream-models-{}", std::process::id()));
+        let program = root.join("native");
+        let stream = root.join("streamline");
+        put(&program, &[RAYS]);
+        put(&stream, &[DLSS]);
+        assert_eq!(there(None, Some(root.join("missing")), Some(program.clone()), None), [program, stream]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

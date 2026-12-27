@@ -99,24 +99,90 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
         super::change(base, probes::LIMIT_READ, &probes::HAS, &probes::GETS, "how far apart the light's probes are")?;
     }
     if !crate::settings::screen_effect_kept(ScreenEffect::AimVignette) {
-        // The dark edges when the player aims or moves fast: both jumps around them are always taken. (Found by TrustNo1 and ZiZc3: Darner, GPL-3.0.)
         let edges = super::known(hooks.aim_vignette.as_ref(), "the dark edges")?;
-        for (jump, (rva, code)) in edges.jumps().into_iter().zip(edges.guards) {
-            // SAFETY: the engine's code, which nobody runs yet.
-            if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) } != code {
-                return Err(format!("the engine: the dark edges at +{rva:#x} are others"));
-            }
-            let old = &code[code.len() - 2..];
-            // SAFETY: by contract: `jne` becomes `jmp` to the same place.
-            unsafe { super::change(base, jump, old, &[0xEB, old[1]], "the dark edges") }?;
-        }
+        // SAFETY: by contract, before any thread can run the two branches.
+        unsafe { without_aim_vignette(base, edges) }?;
     }
     Ok(())
+}
+
+/// TrustNo1 and ZiZc3 (Darner), paired guards and rollback from LMB v0.9.0
+/// hooks::aim_vignette (GPL-3.0-or-later). Preserve both branch displacements.
+unsafe fn without_aim_vignette(base: usize, edges: &larp_game::hooks::AimVignette) -> Result<(), String> {
+    for (rva, code) in edges.guards {
+        if !super::image::matches(base, rva, code) {
+            tracing::warn!("aim and speed vignette: unexpected guard at title+{rva:#x}, keeping both effects");
+            return Ok(());
+        }
+    }
+    let sites = edges.guards.map(|(rva, code)| (rva + code.len() - 2, &code[code.len() - 2..]));
+    // SAFETY: both full guards matched the retail table. Only jne becomes jmp.
+    unsafe {
+        super::patch_pair::apply(base, "aim and speed vignette off", sites, |_, at, old| {
+            larp_loader::patch(at, old, &[0xEB, old[1]]).map_err(|e| e.to_string())
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aim_and_speed_guards_are_checked_together_before_changing_only_the_jumps() {
+        let original = super::super::places().unwrap().aim_vignette.as_ref().unwrap();
+        let mut edges = *original;
+        let offset = edges.guards[0].0;
+        let mut code = [0u8; 256];
+        for (rva, bytes) in &mut edges.guards {
+            *rva -= offset;
+            code[*rva..*rva + bytes.len()].copy_from_slice(bytes);
+        }
+        let base = code.as_mut_ptr() as usize;
+        for (rva, _) in edges.guards {
+            code[rva] ^= 0x80;
+            let before = code;
+            unsafe { without_aim_vignette(base, &edges) }.unwrap();
+            assert_eq!(code, before);
+            code[rva] ^= 0x80;
+        }
+        let mut expected = code;
+        for jump in edges.jumps() {
+            assert_eq!(expected[jump], 0x75);
+            expected[jump] = 0xeb;
+        }
+        unsafe { without_aim_vignette(base, &edges) }.unwrap();
+        assert_eq!(code, expected);
+    }
+
+    #[test]
+    #[ignore = "needs the game's program (TEQUILA_TEST_PROGRAM)"]
+    fn retail_vignette_follows_the_saved_setting_and_environment_override() {
+        let folder = std::env::temp_dir().join(format!("tequila-test-vignette-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("settings.ini");
+        std::fs::write(&file, "vignette = off\naim_vignette = default\n").unwrap();
+        crate::settings::load(file.clone());
+        let hooks = super::super::places().unwrap();
+        let base = super::super::program_tests::lay_out().base;
+        let kept = crate::settings::screen_effect_kept(ScreenEffect::AimVignette);
+        if std::env::var_os("LARP_VIGNETTE").is_none() {
+            match std::env::var("LARP_AIM_VIGNETTE").as_deref() {
+                Ok("1") => assert!(kept),
+                Ok("0") | Err(_) => assert!(!kept),
+                _ => {}
+            }
+        }
+        // SAFETY: isolated verified image, no title threads.
+        unsafe { install(base, hooks) }.unwrap();
+        let edges = hooks.aim_vignette.as_ref().unwrap();
+        for (jump, (_, guard)) in edges.jumps().into_iter().zip(edges.guards) {
+            let opcode = if kept { 0x75 } else { 0xeb };
+            assert!(super::super::image::matches(base, jump, &[opcode, *guard.last().unwrap()]));
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
 
     #[test]
     fn textures_are_as_fine_as_the_engine_asks_less_what_the_player_leaves_out() {

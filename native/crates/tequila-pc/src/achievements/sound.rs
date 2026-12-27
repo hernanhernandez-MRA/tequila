@@ -1,91 +1,24 @@
 // Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later (862f596).
-//! Synthesized 44.1 kHz 16-bit mono PCM WAV chime generator and async Win32 playback.
-//!
-//! Generates non-jarring harmonic unlock chimes in memory (Standard warm 2-note
-//! chord and Gold/Mythic ascending shimmer) and optionally loads a user override
-//! from `<data>/achievement-sound.wav` (or `<data>/<title_id>/achievement-sound.wav`).
+//! The sound of an unlocked trophy, and its playback by Windows on a thread of
+//! its own. Ours are `trophy.wav`, three soft notes made for Tequila, and
+//! `trophy-gold.wav`, one step more and a wider chord for the few worth most; the
+//! first as the cup lands. A player's own comes first: `<data>/achievement-sound.wav`
+//! (or `<data>/<title_id>/achievement-sound.wav`).
 
-use std::f32::consts::TAU;
 use std::path::Path;
 
-pub const SAMPLE_RATE: u32 = 44_100;
+/// 44.1 kHz, 16 bits, two channels.
+/// The second for the few worth most.
+static OURS: [&[u8]; 2] = [include_bytes!("../../../../../crates/larp-hle/src/modules/achievements/trophy.wav"), include_bytes!("../../../../../crates/larp-hle/src/modules/achievements/trophy-gold.wav")];
 const MAX_OVERRIDE_WAV_BYTES: usize = 4 * 1024 * 1024;
-/// Soft headroom ceiling so even 100% volume stays clean and non-clipping.
-const BASE_GAIN: f32 = 0.48;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChimeKind {
-    Standard,
-    Rare,
+fn ours(rich: bool, volume: u8) -> Vec<u8> {
+    let mut wav = OURS[rich as usize].to_vec();
+    scale_pcm16_wav_in_place(&mut wav, volume);
+    wav
 }
 
-impl ChimeKind {
-    pub const fn of(rare: bool) -> Self {
-        if rare {
-            Self::Rare
-        } else {
-            Self::Standard
-        }
-    }
-}
-
-/// Builds a complete, valid RIFF/WAVE 44.1 kHz 16-bit mono PCM buffer in memory.
-pub fn synthesize_chime_wav(kind: ChimeKind, volume: u8) -> Vec<u8> {
-    let gain = (f32::from(volume.min(100)) / 100.0) * BASE_GAIN;
-    let duration_s = match kind {
-        ChimeKind::Standard => 0.68_f32,
-        ChimeKind::Rare => 0.92_f32,
-    };
-    let sample_count = (SAMPLE_RATE as f32 * duration_s) as usize;
-    let mut pcm = Vec::with_capacity(sample_count);
-
-    // Note specifications: (start_sec, freq_hz, amp, decay_rate).
-    let notes: &[(f32, f32, f32, f32)] = match kind {
-        // Warm, subtle two-note rising fifth (C5 -> G5 with soft bell overtone).
-        ChimeKind::Standard => &[
-            (0.00, 523.25, 0.55, 7.5),
-            (0.00, 1046.50, 0.16, 11.0),
-            (0.11, 783.99, 0.65, 5.2),
-            (0.11, 1567.98, 0.18, 8.5),
-        ],
-        // Richer three-note ascending shimmer (D5 -> F#5 -> A5 -> D6 sparkle).
-        ChimeKind::Rare => &[
-            (0.00, 587.33, 0.45, 7.0),
-            (0.00, 1174.66, 0.14, 10.5),
-            (0.10, 739.99, 0.50, 6.2),
-            (0.10, 1479.98, 0.15, 9.5),
-            (0.20, 880.00, 0.58, 4.6),
-            (0.20, 1760.00, 0.18, 7.5),
-            (0.30, 1174.66, 0.42, 3.8),
-        ],
-    };
-
-    let fade_out_start = duration_s - 0.04;
-    for i in 0..sample_count {
-        let t = i as f32 / SAMPLE_RATE as f32;
-        let mut acc = 0.0_f32;
-        for &(start, freq, amp, decay) in notes {
-            let dt = t - start;
-            if dt < 0.0 {
-                continue;
-            }
-            // Fast 7 ms linear attack prevents onset clicks.
-            let attack = (dt / 0.007).min(1.0);
-            let env = attack * (-decay * dt).exp();
-            acc += (TAU * freq * dt).sin() * amp * env;
-        }
-        let tail = if t > fade_out_start {
-            ((duration_s - t) / 0.04).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let scaled = (acc * gain * tail).clamp(-0.98, 0.98);
-        pcm.push((scaled * f32::from(i16::MAX)).round() as i16);
-    }
-
-    encode_pcm16_wav(&pcm, SAMPLE_RATE, 1)
-}
-
+#[cfg(test)]
 /// Encodes 16-bit PCM samples into a canonical RIFF/WAVE header + data chunk.
 pub fn encode_pcm16_wav(samples: &[i16], sample_rate: u32, channels: u16) -> Vec<u8> {
     let data_bytes = (samples.len() * 2) as u32;
@@ -218,16 +151,15 @@ fn scale_pcm16_wav_in_place(wav: &mut [u8], volume: u8) {
     }
 }
 
-/// Plays a synthesized (or overridden) unlock chime asynchronously on Windows.
-/// Called on the achievement worker so synthesis and override I/O stay off the game thread.
-pub fn play_chime(rare: bool, volume: u8, override_paths: &[&Path]) {
+/// Plays the player's sound, or ours. Not for the game's thread: it reads files.
+pub fn play(rich: bool, volume: u8, override_paths: &[&Path]) {
     if volume == 0 {
         return;
     }
     let wav = override_paths
         .iter()
         .find_map(|p| load_override_wav(p, volume))
-        .unwrap_or_else(|| synthesize_chime_wav(ChimeKind::of(rare), volume));
+        .unwrap_or_else(|| ours(rich, volume));
     play_wav_memory(wav);
 }
 
@@ -264,41 +196,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn synthesized_standard_and_rare_wav_have_valid_headers_and_volume_scaling() {
-        let std_50 = synthesize_chime_wav(ChimeKind::Standard, 50);
-        let std_100 = synthesize_chime_wav(ChimeKind::Standard, 100);
-        let rare_80 = synthesize_chime_wav(ChimeKind::Rare, 80);
-        let muted = synthesize_chime_wav(ChimeKind::Standard, 0);
-
-        for wav in [&std_50, &std_100, &rare_80, &muted] {
-            assert!(wav.len() > 44);
-            assert_eq!(&wav[0..4], b"RIFF");
-            assert_eq!(&wav[8..12], b"WAVE");
-            assert_eq!(&wav[12..16], b"fmt ");
-            assert_eq!(&wav[36..40], b"data");
-            let sr = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
-            assert_eq!(sr, SAMPLE_RATE);
-            let data_len = u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]) as usize;
-            assert_eq!(data_len + 44, wav.len());
+    fn our_sound_is_whole_and_as_loud_as_asked() {
+        assert!(OURS.iter().all(|wav| validate_wav_bounds(wav) && wav.len() < MAX_OVERRIDE_WAV_BYTES));
+        let peak = |wav: &[u8]| wav[44..].chunks_exact(2).map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs()).max().unwrap();
+        for rich in [false, true] {
+            let [none, half, all] = [0, 50, 100].map(|volume| peak(&ours(rich, volume)));
+            assert_eq!(none, 0);
+            assert!(all > 8000 && all < 32767, "{all}");
+            assert!((2 * half - all).abs() <= 2, "{half} {all}");
         }
-        assert!(rare_80.len() > std_50.len());
-
-        let peak = |wav: &[u8]| -> i32 {
-            wav[44..]
-                .chunks_exact(2)
-                .map(|c| i32::from(i16::from_le_bytes([c[0], c[1]])).abs())
-                .max()
-                .unwrap_or(0)
-        };
-        assert_eq!(peak(&muted), 0);
-        assert!(peak(&std_50) > 500);
-        assert!(peak(&std_100) > peak(&std_50));
-        assert!(peak(&rare_80) > 500);
     }
 
     #[test]
     fn override_wav_scales_in_place() {
-        let mut wav = encode_pcm16_wav(&[10_000, -10_000, 4_000], SAMPLE_RATE, 1);
+        let mut wav = encode_pcm16_wav(&[10_000, -10_000, 4_000], 44_100, 1);
         scale_pcm16_wav_in_place(&mut wav, 50);
         let s0 = i16::from_le_bytes([wav[44], wav[45]]);
         let s1 = i16::from_le_bytes([wav[46], wav[47]]);
@@ -308,7 +219,7 @@ mod tests {
 
     #[test]
     fn validate_wav_bounds_rejects_lying_riff_and_data_sizes() {
-        let valid = encode_pcm16_wav(&[1_000, -1_000, 2_000, -2_000], SAMPLE_RATE, 1);
+        let valid = encode_pcm16_wav(&[1_000, -1_000, 2_000, -2_000], 44_100, 1);
         assert!(validate_wav_bounds(&valid));
 
         // Lying RIFF size past end of buffer.

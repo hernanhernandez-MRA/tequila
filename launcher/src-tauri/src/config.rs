@@ -15,6 +15,12 @@ pub const ENGINE_NATIVE: &str = "native";
 pub const ENGINE_CLASSIC: &str = "classic";
 /// What new profiles, and those from before the choice, start with.
 pub const DEFAULT_ENGINE: &str = ENGINE_CLASSIC;
+
+/// LARP_BINDINGS_COMPAT=0 restores strict parsing without changing the player's bindings.
+pub fn third_party_bindings() -> bool {
+    !env::var("LARP_BINDINGS_COMPAT").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
 /// What DLSS Frame Generation is told of the camera, in the words `LARP_FG_CAMERA` takes: the game's own, or one that
 /// never moves. Both engines read it while they run: no shader is made again for it.
 pub const FG_CAMERA_REAL: &str = "real";
@@ -95,6 +101,12 @@ pub struct LaunchOptions {
     pub perf_overlay: bool,
     /// Hides the "Compiling pipelines" bar of the game (`LARP_HIDE_PIPELINE_BANNER`).
     pub hide_pipeline_banner: bool,
+    /// The game's trophies are kept on this PC and announced (`LARP_ACHIEVEMENTS=1`).
+    pub trophies: bool,
+    /// The notice of an unlocked one: [`TROPHY_SIZES`], [`TROPHY_PLACES`] and [`TROPHY_VOLUMES`].
+    pub trophy_size: String,
+    pub trophy_place: String,
+    pub trophy_volume: String,
     /// Off leaves the game to controllers alone and the cursor free (`LARP_MNK=0`).
     pub keyboard_mouse: bool,
     pub ultrawide: bool,
@@ -232,6 +244,10 @@ impl Default for LaunchOptions {
             lazy_pipelines: false,
             perf_overlay: false,
             hide_pipeline_banner: false,
+            trophies: true,
+            trophy_size: TROPHY_SIZES[0].into(),
+            trophy_place: TROPHY_PLACES[0].into(),
+            trophy_volume: TROPHY_VOLUMES[0].0.into(),
             keyboard_mouse: true,
             ultrawide: false,
             allow_tearing: true,
@@ -494,7 +510,7 @@ impl Config {
         settings::atomic_write(&path, &bytes)
     }
 
-    fn parse_saved(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn parse_saved(bytes: &[u8]) -> Result<Self> {
         // Windows editors may add a UTF-8 byte order mark on each save.
         let json = std::str::from_utf8(bytes)?;
         Ok(serde_json::from_str(json.trim_start_matches('\u{feff}'))?)
@@ -503,7 +519,7 @@ impl Config {
     /// A file of another version, or one edited by hand, can hold values this build rejects. Each goes back to its
     /// default, so that one of them does not block every save and the Play button. Whether one did.
     /// (From VODKA v0.9.0 d601add, GPL-3.0-or-later.)
-    fn repair_values(&mut self) -> bool {
+    pub(crate) fn repair_values(&mut self) -> bool {
         let before = self.clone();
         let defaults = LaunchOptions::default();
         let launch = &mut self.launch;
@@ -533,6 +549,15 @@ impl Config {
         }
         if !fg_camera_supported(&launch.fg_camera) {
             launch.fg_camera = defaults.fg_camera;
+        }
+        if !TROPHY_SIZES.contains(&launch.trophy_size.as_str()) {
+            launch.trophy_size = defaults.trophy_size;
+        }
+        if !TROPHY_PLACES.contains(&launch.trophy_place.as_str()) {
+            launch.trophy_place = defaults.trophy_place;
+        }
+        if trophy_volume(&launch.trophy_volume).is_none() {
+            launch.trophy_volume = defaults.trophy_volume;
         }
         launch.mip_bias = launch.mip_bias.filter(|value| value.is_finite());
         launch.texture_policy = launch.texture_policy.take().filter(|v| texture_policy_supported(v));
@@ -575,6 +600,12 @@ impl Config {
             "Choose a supported CPU profile"
         );
         ensure!(fg_camera_supported(&options.fg_camera), "Choose a supported Frame Generation camera");
+        ensure!(
+            TROPHY_SIZES.contains(&options.trophy_size.as_str())
+                && TROPHY_PLACES.contains(&options.trophy_place.as_str())
+                && trophy_volume(&options.trophy_volume).is_some(),
+            "Choose a supported size, place and volume for the trophies"
+        );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
             ("Card budget", options.card_budget),
@@ -617,6 +648,16 @@ fn engine_supported(engine: &str) -> bool {
 
 fn fg_camera_supported(value: &str) -> bool {
     matches!(value, FG_CAMERA_REAL | FG_CAMERA_PROJECTION)
+}
+
+/// What the engines take for the notice of a trophy, each with its default first.
+pub const TROPHY_SIZES: [&str; 3] = ["normal", "small", "large"];
+pub const TROPHY_PLACES: [&str; 6] = ["top", "top-left", "top-right", "bottom-left", "bottom", "bottom-right"];
+/// How loud it is, out of 100. (As in `launcher/src/trophies/trophies.ts`.)
+const TROPHY_VOLUMES: [(&str, u8); 4] = [("normal", 50), ("off", 0), ("low", 25), ("high", 85)];
+
+pub fn trophy_volume(name: &str) -> Option<u8> {
+    TROPHY_VOLUMES.iter().find(|(known, _)| *known == name).map(|&(_, volume)| volume)
 }
 
 fn console_supported(value: &str) -> bool {
@@ -1235,7 +1276,7 @@ mod tests {
             &path,
             concat!(
                 "\u{feff}",
-                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
+                r##"{"launch":{"console":"series-z","consoleReviewed":true,"resolution":"9999x9999","prepareMode":"weird","dlssPreset":"Q","dlssInt8":"m-int4","mipBias":"blurry","cpuProfile":"warp","fgCamera":"sideways","trophySize":"huge","trophyPlace":"middle","trophyVolume":"loudest","texturePolicy":"tiny","rainBarriers":"on","streamBudget":0,"cardBudget":18446744073709551615,"keptMipsMb":512,"dstorageCacheGb":18446744073709551615,"skipIntro":false},"theme":{"preset":"neon","colors":{"accent":"#xyzxyz","bg":"#123abc","obsolete":"#abcdef"}}}"##
             ),
         )
         .unwrap();
@@ -1250,6 +1291,7 @@ mod tests {
         assert_eq!((launch.mip_bias, launch.mip_bias_mode.as_str()), (None, "stable"));
         assert_eq!(launch.cpu_profile, "custom");
         assert_eq!(launch.fg_camera, FG_CAMERA_REAL);
+        assert_eq!([&launch.trophy_size, &launch.trophy_place, &launch.trophy_volume], ["normal", "top", "normal"]);
         assert_eq!((&launch.texture_policy, &launch.rain_barriers), (&None, &None));
         assert_eq!((launch.stream_budget, launch.card_budget, launch.dstorage_cache_gb), (None, None, None));
         // What was right stays.
@@ -1258,7 +1300,7 @@ mod tests {
         assert_eq!(loaded.theme.colors.iter().collect::<Vec<_>>(), [(&"bg".to_owned(), &"#123abc".to_owned())]);
         // The repair is in the file, and no copy was needed: the file did read.
         let text = std::fs::read_to_string(&path).unwrap();
-        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {
+        for stale in ["series-z", "9999x9999", "weird", "m-int4", "blurry", "warp", "sideways", "huge", "middle", "loudest", "tiny", "18446744073709551615", "xyzxyz", "obsolete"] {
             assert!(!text.contains(stale), "{stale} left in {text}");
         }
         assert_eq!(Config::load(dir.path()).unwrap(), loaded);
