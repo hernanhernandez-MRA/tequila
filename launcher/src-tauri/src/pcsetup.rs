@@ -225,7 +225,15 @@ fn facts() -> Facts {
 
 #[cfg(not(windows))]
 fn facts() -> Facts {
-    Facts::default()
+    let (gpu, vendor, vram_gb, nvidia_driver, adapters) = crate::hardware::linux_facts();
+    Facts {
+        gpu,
+        vendor,
+        vram_gb,
+        nvidia_driver,
+        adapters,
+        ram_gb: crate::config::host_ram() as f64 / (1u64 << 30) as f64,
+    }
 }
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
@@ -1393,8 +1401,142 @@ fn free_gb(path: &Path) -> Option<f64> {
 }
 
 #[cfg(not(windows))]
-fn free_gb(_path: &Path) -> Option<f64> {
-    None
+fn free_gb(path: &Path) -> Option<f64> {
+    // `df -Pk` in 1K blocks: the same figure the shell shows; the folder may not be made yet.
+    let mut dir = path.to_owned();
+    while !dir.as_os_str().is_empty() && !dir.exists() {
+        if !dir.pop() {
+            break;
+        }
+    }
+    let out = Command::new("df")
+        .args(["-Pk"])
+        .arg(if dir.as_os_str().is_empty() {
+            Path::new("/")
+        } else {
+            &dir
+        })
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let avail_kb: u64 = text
+        .lines()
+        .nth(1)?
+        .split_whitespace()
+        .nth(3)?
+        .parse()
+        .ok()?;
+    Some(avail_kb as f64 * 1024.0 / (1u64 << 30) as f64)
+}
+
+/// Linux: the Wine runner, the prefix, and (for the native renderer) the Direct3D 12 runtime.
+#[cfg(not(windows))]
+fn check_wine(_facts: &Facts) -> Check {
+    let title = "Wine / Proton";
+    let Some(runner) = crate::platform::linux::runner() else {
+        return Check::new(
+            "wine",
+            title,
+            Status::Bad,
+            "No Wine or Proton found. Install GE-Proton (or set TEQUILA_WINE / TEQUILA_PROTON).",
+        );
+    };
+    let mut detail = format!(
+        "{} · prefix {}",
+        runner.wine.display(),
+        runner.prefix.display()
+    );
+    if !runner.prefix.is_dir() {
+        detail.push_str(" · the prefix is made at the first start");
+    }
+    if runner.proton.is_none() {
+        detail.push_str(" · no Proton folder (WINEDLLPATH not set)");
+    }
+    let gamescope = crate::platform::linux::gamescope_available();
+    Check::new(
+        "wine",
+        title,
+        if gamescope { Status::Ok } else { Status::Warn },
+        format!(
+            "{detail}. gamescope: {}.",
+            if gamescope {
+                "found (the Wayland presentation shim)"
+            } else {
+                "not found — the native renderer may fail to present on NVIDIA Wayland (install gamescope)"
+            }
+        ),
+    )
+}
+
+/// Linux: `vkd3d-proton` (d3d12/proton) + DXVK's `dxgi.dll` beside `native\tequila.exe` or in the
+/// prefix, and Microsoft's `D3D12\D3D12Core.dll` 1.620 the native route's version gate needs.
+#[cfg(not(windows))]
+fn check_d3d12(root: &Path, runner: Option<&crate::platform::linux::Runner>) -> Check {
+    let title = "Direct3D 12 (vkd3d-proton / DXVK)";
+    let native = root.join("native");
+    let prefix_sys = runner.map(|r| r.prefix.join("drive_c/windows/system32"));
+    let there = |name: &str, dir: &Path| dir.join(name).is_file();
+    let found = |name: &str| {
+        [native.as_path(), root].into_iter().any(|d| there(name, d))
+            || prefix_sys.as_ref().is_some_and(|s| there(name, s))
+    };
+    let mut notes: Vec<String> = Vec::new();
+    let mut status = Status::Ok;
+    let beside_native = there("d3d12core.dll", &native) && there("d3d12.dll", &native);
+    if !found("d3d12core.dll") || !found("d3d12.dll") {
+        status = Status::Bad;
+        notes.push("no d3d12.dll / d3d12core.dll (vkd3d-proton): install vkd3d-proton or copy it from a GE-Proton build into native\\ beside tequila.exe".into());
+    } else if beside_native {
+        notes.push("vkd3d-proton beside native\\tequila.exe".into());
+    } else {
+        // The native pipeline compiler crashed in vkCreateComputePipelines on a patched vkd3d-proton.
+        status = Status::Warn;
+        notes.push("vkd3d-proton used from the prefix: the native route wants a stock vkd3d-proton beside native\\tequila.exe (a patched dxil-spirv build crashes its pipeline compiler)".into());
+    }
+    if found("dxgi.dll") {
+        notes.push("DXVK dxgi.dll found".into());
+    } else {
+        status = Status::Bad;
+        notes.push(
+            "no DXVK dxgi.dll: Wine's builtin dxgi.dll crashes the native renderer at present"
+                .into(),
+        );
+    }
+    let core = root.join("D3D12/D3D12Core.dll");
+    match std::fs::read(&core)
+        .ok()
+        .and_then(|bytes| agility_version(&bytes))
+    {
+        Some(620) => notes.push("D3D12\\D3D12Core.dll 1.620 beside tequila.exe".into()),
+        Some(other) => {
+            status = Status::Bad;
+            notes.push(format!("D3D12\\D3D12Core.dll is 1.{other}, the native renderer asks for 1.620 (Get Runtimes → Direct3D 12 Agility SDK)"));
+        }
+        None if core.exists() => {
+            status = Status::Bad;
+            notes.push(
+                "D3D12\\D3D12Core.dll has no version (not Microsoft's Agility runtime)".into(),
+            );
+        }
+        None => {
+            status = Status::Warn;
+            notes.push("no D3D12\\D3D12Core.dll beside tequila.exe: the native renderer needs 1.620 (Get Runtimes → Direct3D 12 Agility SDK)".into());
+        }
+    }
+    Check::new("d3d12", title, status, notes.join(". "))
+}
+
+/// The Agility SDK version of a `D3D12Core.dll`: its `VS_FIXEDFILEINFO` (`1.<sdk>.patch.0`).
+#[cfg(not(windows))]
+fn agility_version(dll: &[u8]) -> Option<u32> {
+    let marker = 0xFEEF_04BD_u32.to_le_bytes();
+    let at = dll.windows(4).position(|w| w == marker)?;
+    let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+    let (major, minor) = (most >> 16, most & 0xffff);
+    (major == 1).then_some(minor)
 }
 
 fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
@@ -1424,14 +1566,24 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
+    #[allow(unused_variables)]
     let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
-    checks.push(check_pagefile(&facts));
-    checks.extend(check_nvprofile(&facts, exe, root));
-    checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
-    checks.extend(check_hags(&facts));
+    #[cfg(windows)]
+    {
+        checks.push(check_pagefile(&facts));
+        checks.extend(check_nvprofile(&facts, exe, root));
+        checks.extend(check_gpu_preference(&facts, &gpu_programs(config)));
+        checks.extend(check_hags(&facts));
+    }
+    #[cfg(not(windows))]
+    {
+        let runner = crate::platform::linux::runner();
+        checks.push(check_wine(&facts));
+        checks.push(check_d3d12(root, runner.as_ref()));
+    }
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
     checks.push(check_controllers(&procs));
@@ -1440,7 +1592,6 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_native(config));
     checks
 }
-
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
     let exe = &config.paths.larp_exe;

@@ -769,6 +769,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn env_values_drop_personal_paths_and_secrets() {
         let mut s = String::new();

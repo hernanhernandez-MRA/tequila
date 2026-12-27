@@ -44,6 +44,9 @@ fn primary_display() -> Option<(u32, u32)> {
 
 #[cfg(not(windows))]
 fn primary_display() -> Option<(u32, u32)> {
+    // Wayland: no portable query without a compositor protocol; the launcher's own
+    // resolution list and console presets decide (a display size is only used for
+    // Auto + Ultrawide).
     None
 }
 
@@ -170,9 +173,196 @@ pub fn detect() -> Hardware {
     )
 }
 
+/// Linux: what the proprietary NVIDIA driver says (`nvidia-smi`, else the kernel's
+/// `/proc/driver/nvidia`), else the DRM vendor of the first card.
+#[cfg(not(windows))]
+mod linux_gpu {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    pub(super) struct Gpu {
+        pub name: String,
+        pub vendor: u32,
+        pub vram_bytes: Option<usize>,
+        pub driver: Option<(u32, u32)>,
+        pub count: usize,
+    }
+
+    /// `621.73.04` → `(621, 73)`.
+    pub(super) fn version(text: &str) -> Option<(u32, u32)> {
+        let mut parts = text.trim().split('.');
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    }
+
+    pub(super) fn nvidia() -> Option<Gpu> {
+        if let Ok(out) = Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=name,memory.total,driver_version",
+                "--format=csv,noheader,nounits",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let all: Vec<(String, usize, Option<(u32, u32)>)> = text
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split(',').map(str::trim);
+                    let name = parts.next()?.to_owned();
+                    let memory = parts.next()?.parse::<f64>().ok()? * (1u64 << 20) as f64;
+                    let driver = parts.next().and_then(version);
+                    (!name.is_empty()).then(|| (name, memory as usize, driver))
+                })
+                .collect();
+            let count = all.len();
+            // The card with the most memory is the one the game should draw with (two NVIDIA
+            // cards: the 5060 Ti over the 4070 here; Windows' HIGH_PERFORMANCE order does the same).
+            if let Some((name, vram_bytes, driver)) =
+                all.into_iter().max_by_key(|(_, vram, _)| *vram)
+            {
+                return Some(Gpu {
+                    name,
+                    vendor: 0x10de,
+                    vram_bytes: Some(vram_bytes),
+                    driver,
+                    count,
+                });
+            }
+        }
+        // The kernel module's own record (older drivers, or nvidia-smi missing).
+        let gpus = PathBuf::from("/proc/driver/nvidia/gpus");
+        let mut names: Vec<String> = std::fs::read_dir(&gpus)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| std::fs::read_to_string(entry.path().join("information")).ok())
+            .filter_map(|info| {
+                info.lines()
+                    .find_map(|l| l.trim().strip_prefix("Model:"))
+                    .map(|m| m.trim().to_owned())
+            })
+            .collect();
+        names.sort();
+        let count = names.len();
+        let name = names.pop()?;
+        let driver = std::fs::read_to_string("/proc/driver/nvidia/version")
+            .ok()
+            .and_then(|v| v.split_whitespace().find_map(version));
+        Some(Gpu {
+            name,
+            vendor: 0x10de,
+            vram_bytes: None,
+            driver,
+            count,
+        })
+    }
+
+    const AMD: u32 = 0x1002;
+    const INTEL: u32 = 0x8086;
+
+    /// The DRM cards under `/sys/class/drm` (AMD, Intel, or NVIDIA without a driver query).
+    pub(super) fn drm() -> Option<Gpu> {
+        let entries = std::fs::read_dir("/sys/class/drm").ok()?;
+        let mut count = 0usize;
+        let mut found: Option<Gpu> = None;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with("card") || name.contains('-') {
+                continue;
+            }
+            let device = entry.path().join("device");
+            let vendor_text = std::fs::read_to_string(device.join("vendor")).unwrap_or_default();
+            let vendor =
+                u32::from_str_radix(vendor_text.trim().trim_start_matches("0x"), 16).unwrap_or(0);
+            match vendor {
+                0x10de | AMD | INTEL => {}
+                _ => continue,
+            }
+            count += 1;
+            let vram = |file: &str| -> Option<usize> {
+                std::fs::read_to_string(device.join(file))
+                    .ok()?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            };
+            let vram_bytes = if vendor == AMD {
+                vram(&"mem_info_vram_total")
+            } else {
+                None
+            };
+            let name = match vendor {
+                0x10de => "NVIDIA GPU".to_owned(),
+                AMD => "AMD GPU".to_owned(),
+                _ => "Intel GPU".to_owned(),
+            };
+            if found.is_none()
+                || vram_bytes.unwrap_or(0) > found.as_ref().and_then(|g| g.vram_bytes).unwrap_or(0)
+            {
+                found = Some(Gpu {
+                    name,
+                    vendor,
+                    vram_bytes,
+                    driver: None,
+                    count: 0,
+                });
+            }
+        }
+        found.map(|mut gpu| {
+            gpu.count = count;
+            gpu
+        })
+    }
+
+    pub(super) fn probe() -> Option<Gpu> {
+        nvidia().or_else(drm)
+    }
+
+    /// `/etc/os-release`'s name and the kernel version.
+    pub(super) fn os() -> String {
+        let name = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|l| {
+                    l.strip_prefix("PRETTY_NAME=")
+                        .map(|v| v.trim_matches('"').to_owned())
+                })
+            })
+            .unwrap_or_else(|| "Linux".into());
+        match std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            Ok(release) => format!("{name} · {}", release.trim()),
+            Err(_) => name,
+        }
+    }
+}
+
+/// What the Setup tab reads on Linux: the same [`Facts`] the Windows DXGI path fills.
+#[cfg(not(windows))]
+pub(crate) fn linux_facts() -> (String, u32, f64, Option<(u32, u32)>, usize) {
+    match linux_gpu::probe() {
+        Some(gpu) => (
+            gpu.name,
+            gpu.vendor,
+            gpu.vram_bytes.unwrap_or(0) as f64 / (1u64 << 30) as f64,
+            gpu.driver,
+            gpu.count,
+        ),
+        None => (String::new(), 0, 0.0, None, 0),
+    }
+}
+
 #[cfg(not(windows))]
 pub fn detect() -> Hardware {
-    finish(None, None, None, None, std::env::consts::OS.to_owned())
+    match linux_gpu::probe() {
+        Some(gpu) => finish(
+            Some(gpu.vendor),
+            Some(gpu.name),
+            gpu.vram_bytes,
+            None,
+            linux_gpu::os(),
+        ),
+        None => finish(None, None, None, None, linux_gpu::os()),
+    }
 }
 
 #[test]

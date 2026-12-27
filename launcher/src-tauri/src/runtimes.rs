@@ -462,7 +462,7 @@ fn status(root: &Path, package: &Package) -> Status {
 }
 
 pub fn list(root: Option<&Path>) -> Vec<Status> {
-    PACKAGES
+    let mut all: Vec<Status> = PACKAGES
         .iter()
         .map(|package| {
             if let Some(root) = root {
@@ -479,9 +479,85 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
                 }
             }
         })
-        .collect()
+        .collect();
+    // Linux: vkd3d-proton and DXVK are not downloads but the ones the installed Proton has.
+    #[cfg(not(windows))]
+    all.push(linux_d3d_status(root));
+    all
 }
 
+/// Linux-only runtime: stock `vkd3d-proton` (`d3d12.dll`, `d3d12core.dll`) and DXVK's
+/// `dxgi.dll` beside `native\tequila.exe` — copied out of the installed Proton build.
+/// (The native pipeline compiler crashes in `vkCreateComputePipelines` on a patched
+/// vkd3d-proton, and Wine's builtin `dxgi.dll` crashes it at the present.)
+#[cfg(not(windows))]
+const LINUX_D3D_ID: &str = "vkd3d";
+#[cfg(not(windows))]
+const LINUX_D3D_FILES: [&str; 3] = ["d3d12.dll", "d3d12core.dll", "dxgi.dll"];
+#[cfg(not(windows))]
+fn linux_d3d_status(root: Option<&Path>) -> Status {
+    let missing: Vec<&'static str> = match root {
+        Some(root) => LINUX_D3D_FILES
+            .into_iter()
+            .filter(|name| !root.join("native").join(name).is_file())
+            .collect(),
+        None => LINUX_D3D_FILES.to_vec(),
+    };
+    Status {
+        id: LINUX_D3D_ID,
+        title: "vkd3d-proton + DXVK (Linux)",
+        detail: "Direct3D 12 and the DXGI swapchain beside native\\tequila.exe, from the installed Proton build.",
+        folder: "native",
+        status: if missing.is_empty() {
+            State::Verified
+        } else {
+            State::Missing
+        },
+        missing: missing.clone(),
+        mismatched: Vec::new(),
+    }
+}
+
+#[cfg(not(windows))]
+fn install_linux_d3d(root: &Path) -> Result<()> {
+    let runner = crate::platform::linux::runner()
+        .context("No Wine or Proton found to take vkd3d-proton and DXVK from")?;
+    let proton = runner
+        .proton
+        .context("No Proton folder known: set TEQUILA_PROTON to the GE-Proton directory")?;
+    let libs = proton.join("files/lib/wine");
+    let sources: [(&str, PathBuf); 3] = [
+        (
+            "d3d12.dll",
+            libs.join("vkd3d-proton/x86_64-windows/d3d12.dll"),
+        ),
+        (
+            "d3d12core.dll",
+            libs.join("vkd3d-proton/x86_64-windows/d3d12core.dll"),
+        ),
+        ("dxgi.dll", libs.join("dxvk/x86_64-windows/dxgi.dll")),
+    ];
+    let to = root.join("native");
+    fs::create_dir_all(&to)?;
+    for (name, source) in sources {
+        ensure!(
+            source.is_file(),
+            "{} is missing in the Proton build at {}",
+            name,
+            proton.display()
+        );
+        let target = to.join(name);
+        let same = fs::read(&source)
+            .ok()
+            .zip(fs::read(&target).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same {
+            fs::copy(&source, &target)
+                .with_context(|| format!("Copying {name} to {}", target.display()))?;
+        }
+    }
+    Ok(())
+}
 fn download(
     app: &AppHandle,
     client: &Client,
@@ -685,12 +761,24 @@ pub fn install(app: &AppHandle, root: &Path, id: Option<&str>) -> Result<()> {
         .user_agent("LARP Launcher/0.1")
         .build()?;
     if let Some(id) = id {
+        #[cfg(not(windows))]
+        if id == LINUX_D3D_ID {
+            install_linux_d3d(root)?;
+            return Ok(());
+        }
         let package = lookup(id)?;
         let current = status(root, package);
         if current.status != State::Verified {
             install_one(app, &client, root, package, &current)?;
         }
         return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let d3d = linux_d3d_status(Some(root));
+        if d3d.status != State::Verified {
+            install_linux_d3d(root)?;
+        }
     }
     let mut errors = Vec::new();
     for package in bulk_packages() {

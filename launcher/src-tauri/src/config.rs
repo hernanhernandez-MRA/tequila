@@ -191,7 +191,17 @@ pub(crate) fn host_ram() -> u64 {
 
 #[cfg(not(windows))]
 pub(crate) fn host_ram() -> u64 {
-    0
+    // Linux: `/proc/meminfo`'s `MemTotal` (kB); elsewhere 0, the caller takes "unknown".
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else { return 0 };
+    text.lines()
+        .find_map(|line| {
+            let (key, rest) = line.split_once(':')?;
+            if key.trim() != "MemTotal" {
+                return None;
+            }
+            Some(rest.split_whitespace().next().and_then(|kb| kb.parse::<u64>().ok()).map(|kb| kb << 10).unwrap_or(0))
+        })
+        .unwrap_or(0)
 }
 
 impl Default for LaunchOptions {
