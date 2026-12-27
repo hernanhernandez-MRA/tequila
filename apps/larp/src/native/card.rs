@@ -163,7 +163,10 @@ fn find() -> Result<String, String> {
             if said.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                 continue;
             }
-            let name = String::from_utf16_lossy(&said.Description).trim_end_matches('\0').trim().to_owned();
+            // (Under Wine/vkd3d the description is not NUL-terminated at the end of the 128 words: stop at the first NUL.)
+            let desc = &said.Description;
+            let len = desc.iter().position(|&c| c == 0).unwrap_or(desc.len());
+            let name = String::from_utf16_lossy(&desc[..len]).trim().to_owned();
             let mut device: Option<ID3D12Device> = None;
             let made = D3D12CreateDevice(&card, D3D_FEATURE_LEVEL_12_0, &mut device);
             let Some(device) = made.ok().and(device) else {
