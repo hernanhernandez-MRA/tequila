@@ -37,6 +37,11 @@ fn f3_shows_all_or_nothing() {
 }
 
 #[test]
+fn f9_goes_from_nothing_to_the_strip_to_all_and_back() {
+    assert_eq!([0, 1, 2].map(next_size), [1, 2, 0]);
+}
+
+#[test]
 fn only_what_is_known_has_a_line() {
     let look = Look::default();
     let all = facts().stats(&look);
@@ -92,8 +97,12 @@ fn what_says_the_same_is_not_painted_again() {
         let pane = paint(&all, picture, 2.5, true);
         assert!((0..2).all(|i| pane.at[i] + pane.size[i] <= picture[i]), "{picture:?}: {:?} at {:?}", pane.size, pane.at);
     }
-    let little = Says::Little(Said::of(Some(16.7), None, None, true));
-    assert!(paint(&little, [2560, 1440], 1.0, false).size[1] < 60);
+    let little = Says::Little(Said::of(&Few { frame: Some(16.7), ..Few::default() }, &Look::default()));
+    let first = paint(&little, [2560, 1440], 1.0, false);
+    assert!(first.size[1] < 48 && first.at == [0, 0], "thin, and flush: {:?} at {:?}", first.size, first.at);
+    assert!(Arc::ptr_eq(&first, &paint(&little, [2560, 1440], 1.0, false)));
+    let right = paint(&little, [2560, 1440], 1.0, true);
+    assert_eq!(right.at, [2560 - right.size[0], 0]);
 }
 
 /// This PC and nothing drawn: every question has an answer or none, and the panel is there.
@@ -114,7 +123,17 @@ fn pictures_of_both_sizes() {
     std::fs::create_dir_all(&folder).unwrap();
     let mut overlay = Overlay::default();
     let n = facts().numbers;
-    let little = Says::Little(Said::of(n.frame, n.slow.map(|s| s[0]), None, true));
+    let few = Few {
+        frame: n.frame,
+        slow: n.slow.map(|s| s[0]),
+        shown: Some(118),
+        card: n.card,
+        processor: n.processor.map(|p| p[1]),
+        celsius: Some(64),
+        card_memory: facts().card.map(|c| c[0]),
+        memory: facts().memory.map(|m| m.game),
+    };
+    let little = Says::Little(Said::of(&few, &Look::default()));
     for (name, says) in [("small", little), ("full", Says::All(facts().stats(&Look::default())))] {
         for picture in [[1920, 1080], [2560, 1440], [3840, 2160]] {
             let pane = overlay.painted(says.clone(), Look::default(), picture, 1.0, false).unwrap();

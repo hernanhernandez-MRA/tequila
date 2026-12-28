@@ -268,7 +268,11 @@ impl Menu {
         }
         if act & CONFIRM != 0 {
             if !mnk::enabled() && !matches!(control, Control::Pad(_)) {
-                self.note = Some("Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".into());
+                self.note = Some(if tequila_input::truekeys() {
+                    "TrueKeys has the mouse and the keyboard: change its keys in truekeys.ini.".into()
+                } else {
+                    "Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).".into()
+                });
                 return;
             }
             match control {

@@ -199,7 +199,7 @@ static ASKED: Mutex<Asked> = Mutex::new(Asked::NEW);
 static LATCH: Mutex<Latch> = Mutex::new(Latch::NEW);
 /// The window lost the focus since the last frame.
 static UNFOCUSED: AtomicBool = AtomicBool::new(false);
-/// What the frame being made is given.
+/// What the frame being made is given (filtered by `mnk::refused()`).
 static HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn asked() -> MutexGuard<'static, Asked> {
@@ -228,20 +228,22 @@ pub(crate) fn down() -> Keys {
 }
 
 /// What this frame is given, `down` being down: the presses since the frame before are in it.
-pub(crate) fn frame(down: Keys, keep: Keep) -> Keys {
+/// Returns `(raw_for_keyboard, filtered_for_mnk)`. When `mnk::refused()` is true,
+/// `filtered_for_mnk` is empty so Tequila's pad-mapper stays off, while
+/// `raw_for_keyboard` still carries raw keyboard keys for `KEY_TABLES` and the
+/// `GameInput` shim.
+pub(crate) fn frame_with_raw(down: Keys, keep: Keep) -> (Keys, Keys) {
     // SAFETY: a plain query. After `down` was read, so that no press in it is younger than this.
     let now = unsafe { GetTickCount() };
-    let mut held = latch().frame(down, now, keep);
+    let mut raw = latch().frame(down, now, keep);
     if !crate::ways::on("game_keyboard") {
-        held = held.and(MOUSE);
+        raw = raw.and(MOUSE);
     }
-    if crate::mnk::refused() {
-        held = Keys::default();
-    }
+    let held = if crate::mnk::refused() { Keys::default() } else { raw };
     for (word, bits) in HELD.iter().zip(held.0) {
         word.store(bits, Relaxed);
     }
-    held
+    (raw, held)
 }
 
 /// What the frame being made was given.
@@ -346,12 +348,16 @@ mod tests {
     }
 
     #[test]
-    fn no_key_reaches_the_game_with_keyboard_and_mouse_off() {
-        const THIS: &str = concat!(module_path!(), "::no_key_reaches_the_game_with_keyboard_and_mouse_off");
+    fn raw_keys_survive_when_keyboard_to_pad_mapping_is_off() {
+        const THIS: &str = concat!(module_path!(), "::raw_keys_survive_when_keyboard_to_pad_mapping_is_off");
         for switch in ["0", "1"] {
             if crate::alone(THIS, &[("LARP_MNK", &switch)]) {
                 let on = std::env::var("LARP_MNK").is_ok_and(|v| v == "1");
-                assert_eq!(frame(keys(&[b'W', 0x01]), ALL).is_empty(), !on);
+                let down = keys(&[b'W', 0x01]);
+                let (raw, mapped) = frame_with_raw(down, ALL);
+                assert_eq!(raw.without(MOUSE), keys(b"W"));
+                assert_eq!(mapped, if on { down } else { Keys::default() });
+                assert_eq!(held(), mapped);
                 return;
             }
         }

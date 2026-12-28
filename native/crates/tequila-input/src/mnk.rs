@@ -1286,8 +1286,8 @@ fn controller_prompts(b: &Bindings) -> PromptMode {
     }
 }
 
-/// `LARP_MNK=0`, the launcher's switch "Keyboard and mouse": the game is played with a controller only. Then not even the few keys that
-/// stand in for a pad reach it. (Our own menus hear the keys as before.)
+/// `LARP_MNK=0` disables our mouse and keyboard bindings and the fallback pad.
+/// The engine's keyboard and GameInput clients can still read the raw keys.
 pub(crate) fn refused() -> bool {
     static REFUSED: OnceLock<bool> = OnceLock::new();
     *REFUSED.get_or_init(|| std::env::var("LARP_MNK").is_ok_and(|v| flag(&v) == Some(false)))
@@ -1299,6 +1299,10 @@ fn store() -> Option<&'static LiveStore> {
         .get_or_init(|| {
             if refused() {
                 tracing::info!("mouse and keyboard: off (LARP_MNK=0)");
+                return None;
+            }
+            if crate::truekeys() {
+                tracing::info!("mouse and keyboard: off (TrueKeys has them)");
                 return None;
             }
             let (mut path, exists) = configured_path();
@@ -1959,12 +1963,46 @@ pub fn reset_defaults() -> Result<PathBuf, String> {
     change(|_, _, _| Ok(DEFAULT_BINDINGS_INI.to_owned()))
 }
 
-/// The cursor is hidden: mouse and keyboard on, no panel of ours open, not unlocked
-/// via F6, and the cursor held at the window's centre for the look.
+/// A GameInput replacement owns its own F6 and cursor. Other input mods
+/// supply the look but rely on us to keep the pointer inside the window.
+fn should_handle_f6(enabled: bool, external: bool, hooked: bool) -> bool {
+    (enabled || external) && !hooked
+}
+
+fn should_lock_external_cursor(unlocked: bool, held_out: bool, in_world: bool, foreground: bool) -> bool {
+    !unlocked && !held_out && in_world && foreground
+}
+
+/// Called on the input thread, including when bindings are disabled. The
+/// window thread only needs the capture decision, never the title's HUD tables.
+pub(crate) fn update_external_cursor_lock(window: Option<HWND>) {
+    if !crate::external_input_mod() {
+        return;
+    }
+    let hwnd = window.unwrap_or(std::ptr::null_mut());
+    let was = crate::mouselook::captured();
+    if crate::gameinput_shim::external_gameinput_hooked() {
+        if was {
+            crate::mouselook::set_captured(hwnd, false);
+        }
+        return;
+    }
+    let lock = should_lock_external_cursor(
+        user_unlocked() || !crate::ways::on("mouse_capture"),
+        crate::held_out(),
+        window.is_some() && crate::mouselook::menu_or_paused().is_none(),
+        window.is_some(),
+    );
+    crate::mouselook::set_captured(hwnd, lock);
+    if was != lock && window.is_some() {
+        // SAFETY: ask the foreground window to refresh a stationary cursor too.
+        unsafe { wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) };
+    }
+}
+
+/// The cursor is hidden while our look holds it in the game window.
 fn hides_cursor() -> bool {
-    enabled()
-        && !crate::held_out()
-        && !USER_UNLOCKED.load(Relaxed)
+    !crate::held_out() && !user_unlocked() && !crate::gameinput_shim::external_gameinput_hooked()
         && (crate::mouselook::captured() || mouse().centered)
 }
 
@@ -2642,8 +2680,11 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
     // (hotwiring / lockpicking / fishing), the mouse drives a positional 360°
     // virtual right stick that holds its exact angle steady when you stop moving.
     let in_world = ui == UiMode::None && crate::mouselook::menu_or_paused().is_none();
-    let native_eligible = crate::mouselook::installed() && in_world && !unlocked;
-    crate::mouselook::set_captured(hwnd, native_eligible);
+    let external_look = crate::external_input_mod() || crate::gameinput_shim::external_gameinput_hooked();
+    let native_eligible = !external_look && crate::mouselook::installed() && in_world && !unlocked;
+    if !crate::external_input_mod() {
+        crate::mouselook::set_captured(hwnd, native_eligible);
+    }
     let radial_wheel = crate::mouselook::radial_wheel_active();
     let rs_mouse = native_eligible && rs_mouse_held;
     crate::mouselook::set_right_stick_override(rs_mouse);
@@ -2669,11 +2710,12 @@ pub(super) fn sample(window: Option<HWND>, lost: bool, mut keys: Keys, physical:
         camera_locked,
         context == StickContext::Radio,
     );
-    let positional_stick = pos_mode != 0;
+    let positional_stick = !external_look && pos_mode != 0;
     crate::mouselook::set_stick_routed(native_eligible && positional_stick);
     let native = native_eligible && !positional_stick;
     let elapsed = m.last.map_or(Duration::from_millis(8), |last| now.duration_since(last));
-    if native {
+    // No fallback recentering or simulated stick while a mod controls the look.
+    if native || external_look {
         m.velocity = [0.0; 2];
         m.stick = [0.0; 2];
         m.pos_stick = [0.0; 2];
@@ -2970,8 +3012,30 @@ fn pad_cursor_hidden(was_hidden: bool, pad: bool, keyboard: bool, free: bool) ->
     !free && !keyboard && (pad || was_hidden)
 }
 
+/// With `LARP_MNK=0` the mouse does nothing in the game: no arrow over it, except for a panel of ours (`free`) and while another program
+/// is in front.
+fn refused_cursor_hidden(refused: bool, free: bool, in_front: bool) -> bool {
+    refused && !free && in_front
+}
+
+/// The window in front is one of this program's.
+fn in_front() -> bool {
+    let mut pid = 0;
+    // SAFETY: plain Win32 queries.
+    unsafe { wm::GetWindowThreadProcessId(wm::GetForegroundWindow(), &mut pid) };
+    pid == std::process::id()
+}
+
 /// Refresh a stationary cursor on its owning window thread when the device changes.
 pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
+    if refused() {
+        static HIDDEN: AtomicBool = AtomicBool::new(false);
+        let hide = refused_cursor_hidden(true, crate::held_out() || user_unlocked(), in_front());
+        if HIDDEN.swap(hide, Relaxed) != hide {
+            refresh_cursor();
+        }
+        return;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     if !*ENABLED.get_or_init(|| std::env::var("LARP_HIDE_PAD_CURSOR").is_ok_and(|s| flag(&s) == Some(true))) {
         return;
@@ -2984,6 +3048,14 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
     if hide == was {
         return;
     }
+    PAD_CURSOR_HIDDEN.store(hide, Relaxed);
+    if !refresh_cursor() {
+        PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    }
+}
+
+/// Has the window's thread choose the cursor again without a movement of the mouse; false when the mouse is not over our window in front.
+fn refresh_cursor() -> bool {
     // SAFETY: only post a cursor refresh to our own foreground client area.
     unsafe {
         let hwnd = wm::GetForegroundWindow();
@@ -2991,23 +3063,16 @@ pub(super) fn update_pad_cursor(pad: bool, keyboard: bool) {
         wm::GetWindowThreadProcessId(hwnd, &mut pid);
         let mut point = POINT::default();
         let mut rect = RECT::default();
-        if pid != std::process::id()
-            || wm::GetCursorPos(&mut point) == 0
-            || wm::WindowFromPoint(point) != hwnd
-            || windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) == 0
-            || wm::GetClientRect(hwnd, &mut rect) == 0
-            || point.x < 0
-            || point.y < 0
-            || point.x >= rect.right
-            || point.y >= rect.bottom
-        {
-            PAD_CURSOR_HIDDEN.store(false, Relaxed);
-            return;
-        }
-        PAD_CURSOR_HIDDEN.store(hide, Relaxed);
-        if wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) == 0 {
-            PAD_CURSOR_HIDDEN.store(false, Relaxed);
-        }
+        pid == std::process::id()
+            && wm::GetCursorPos(&mut point) != 0
+            && wm::WindowFromPoint(point) == hwnd
+            && windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) != 0
+            && wm::GetClientRect(hwnd, &mut rect) != 0
+            && point.x >= 0
+            && point.y >= 0
+            && point.x < rect.right
+            && point.y < rect.bottom
+            && wm::PostMessageW(hwnd, wm::WM_SETCURSOR, hwnd as usize, wm::HTCLIENT as isize) != 0
     }
 }
 
@@ -3053,6 +3118,9 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
     if message == wm::WM_KILLFOCUS {
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
         crate::menumouse::cancel();
+        if crate::external_input_mod() && crate::mouselook::captured() {
+            crate::mouselook::set_captured(hwnd, false);
+        }
     } else if message == wm::WM_SETCURSOR && PAD_CURSOR_HIDDEN.load(Relaxed) {
         // Mouse-generated WM_SETCURSOR has a mouse message in the high word.
         if lparam == wm::HTCLIENT as isize
@@ -3066,6 +3134,45 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
             return Some(1);
         }
         PAD_CURSOR_HIDDEN.store(false, Relaxed);
+    }
+    if message == wm::WM_KEYDOWN
+        && wparam == 0x75 /* VK_F6 */
+        && (lparam & (1 << 30)) == 0
+        && !crate::held_out()
+        && should_handle_f6(enabled(), crate::external_input_mod(), crate::gameinput_shim::external_gameinput_hooked())
+        && crate::mouselook::ui_mode() == UiMode::None
+    {
+        let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
+        if unlocked {
+            crate::mouselook::set_captured(hwnd, false);
+            // SAFETY: show the arrow immediately on the window thread. The
+            // frame thread decides when it is safe to capture again.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+        }
+        tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
+        crate::tell(if unlocked { "Mouse released" } else { "Mouse captured" });
+    }
+    if message == wm::WM_SETCURSOR && (lparam & 0xFFFF) as u32 == wm::HTCLIENT && crate::external_input_mod() {
+        if crate::gameinput_shim::external_gameinput_hooked() {
+            return None;
+        }
+        // SAFETY: only change our own window's client cursor on its thread.
+        unsafe {
+            let hide = crate::mouselook::captured() && !user_unlocked() && !crate::held_out() && wm::GetForegroundWindow() == hwnd;
+            wm::SetCursor(if hide { std::ptr::null_mut() } else { wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW) });
+        }
+        return Some(1);
+    }
+    if message == wm::WM_SETCURSOR
+        && (lparam & 0xFFFF) as u32 == wm::HTCLIENT
+        && refused_cursor_hidden(refused(), crate::held_out() || user_unlocked(), in_front())
+    {
+        // SAFETY: a plain Win32 call on the window's thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        return Some(1);
+    }
+    if crate::truekeys() {
+        crate::mouselook::window_message(hwnd, message, lparam);
     }
     if !enabled() {
         return None;
@@ -3114,17 +3221,6 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
                         tracing::info!(active = next, "mouse and keyboard: force on-foot mode toggled (F5)");
                         crate::tell(if next { "Keyboard driving off: keys act as on foot" } else { "Keyboard driving on" });
-                    }
-                    0x75 /* VK_F6 */ => {
-                        let unlocked = !USER_UNLOCKED.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
-                        if unlocked {
-                            crate::mouselook::set_captured(hwnd, false);
-                            // Show the arrow immediately without waiting for the next WM_SETCURSOR.
-                            // SAFETY: plain Win32 call on the window's thread; a system cursor.
-                            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
-                        }
-                        tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
-                        crate::tell(if unlocked { "Mouse released" } else { "Mouse captured" });
                     }
                     0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
@@ -3193,6 +3289,21 @@ mod tests {
     #[test]
     fn keys_push_the_sticks_half_in_menus() {
         assert_eq!([None, Some(""), Some("1"), Some("9"), Some("0")].map(menu_push), [1.0, 1.0, 1.0, 1.0, 0.1]);
+    }
+
+    #[test]
+    fn external_cursor_lock_and_f6_decisions() {
+        assert!(should_handle_f6(true, false, false));
+        assert!(should_handle_f6(false, true, false));
+        assert!(!should_handle_f6(false, false, false));
+        assert!(!should_handle_f6(true, true, true));
+        assert!(!should_handle_f6(false, true, true));
+
+        assert!(should_lock_external_cursor(false, false, true, true));
+        assert!(!should_lock_external_cursor(true, false, true, true));
+        assert!(!should_lock_external_cursor(false, true, true, true));
+        assert!(!should_lock_external_cursor(false, false, false, true));
+        assert!(!should_lock_external_cursor(false, false, true, false));
     }
 
     #[test]
@@ -5400,6 +5511,14 @@ mod tests {
         assert!(!pad_cursor_hidden(true, false, true, false));
         assert!(!pad_cursor_hidden(true, true, false, true));
         assert!(!pad_cursor_hidden(false, false, false, false));
+    }
+
+    #[test]
+    fn a_refused_mouse_has_no_arrow_over_the_game() {
+        assert!(refused_cursor_hidden(true, false, true));
+        assert!(!refused_cursor_hidden(false, false, true), "mouse and keyboard on: the look decides");
+        assert!(!refused_cursor_hidden(true, true, true), "a panel of ours needs the arrow");
+        assert!(!refused_cursor_hidden(true, false, false), "another program is in front");
     }
 
     #[test]

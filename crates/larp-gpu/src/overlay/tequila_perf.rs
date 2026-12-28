@@ -74,6 +74,8 @@ const NO_POOL_WARN_SHARE: f64 = 0.40;
 /// F9 display mode mirrored from [`super::perf::Size`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HudMode {
+    /// The thin strip ([`super::minibar`]), which this file does not lay out.
+    Mini,
     Simple,
     Full,
 }
@@ -725,7 +727,7 @@ impl Pen<'_> {
 
 fn pad_x(mode: HudMode) -> f32 {
     match mode {
-        HudMode::Simple => 12.0,
+        HudMode::Mini | HudMode::Simple => 12.0,
         HudMode::Full => 14.0,
     }
 }
@@ -842,7 +844,7 @@ fn vram_block_h(vram: &VramInfo) -> f32 {
 
 fn logical_height(snap: &PerfSnapshot, theme: &GlassTheme) -> f32 {
     let w = match snap.mode {
-        HudMode::Simple => SIMPLE_W,
+        HudMode::Mini | HudMode::Simple => SIMPLE_W,
         HudMode::Full => FULL_W,
     };
     let mut pen = Pen {
@@ -868,7 +870,7 @@ impl HudLayout {
         theme: &GlassTheme,
     ) -> Option<Self> {
         let logical_w = match snap.mode {
-            HudMode::Simple => SIMPLE_W,
+            HudMode::Mini | HudMode::Simple => SIMPLE_W,
             HudMode::Full => FULL_W,
         };
         let logical_h = logical_height(snap, theme);
@@ -1050,6 +1052,9 @@ pub(crate) fn render_perf_hud_for_output(
     panel_percent: u32,
     theme: &GlassTheme,
 ) -> Option<(Canvas, u32)> {
+    if snap.mode == HudMode::Mini {
+        return super::minibar::render(snap, (out_w, out_h), dpi, client_height, panel_percent, theme);
+    }
     let layout = HudLayout::compute(snap, out_w, out_h, dpi, client_height, panel_percent, theme)?;
     let canvas = paint_hud(snap, &layout, theme);
     Some((canvas, layout.inset))
@@ -1425,6 +1430,10 @@ fn paint_simple_alert(c: &mut Canvas, r: Rect, s: f32, lim: &LimiterInfo, theme:
     );
 }
 
+fn cpu_display_pct(snap: &PerfSnapshot) -> Option<f32> {
+    snap.cpu_pc_pct.or(snap.cpu_game_pct)
+}
+
 fn paint_meters(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &GlassTheme) {
     let p = &theme.palette;
     let pct = |v: Option<f32>| match v.filter(|v| v.is_finite()) {
@@ -1440,7 +1449,7 @@ fn paint_meters(c: &mut Canvas, r: Rect, s: f32, snap: &PerfSnapshot, theme: &Gl
     };
     let rows: [(&str, (Option<f32>, DrawText)); 4] = [
         ("GPU", pct(snap.gpu_busy_pct)),
-        ("CPU", pct(snap.cpu_game_pct)),
+        ("CPU", pct(cpu_display_pct(snap))),
         ("Busiest thread", pct(snap.cpu_busiest_pct)),
         ("RAM", ram),
     ];
@@ -2091,7 +2100,7 @@ pub(crate) fn render_alert_for_output(
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::overlay::advisor::{GpuFix, Usage, VramFix};
     use crate::overlay::theme::OverlayPalette;
@@ -2457,7 +2466,7 @@ mod tests {
         }
     }
 
-    fn encode_png_rgb(width: u32, height: u32, rgb: &[[u8; 3]]) -> Vec<u8> {
+    pub(crate) fn encode_png_rgb(width: u32, height: u32, rgb: &[[u8; 3]]) -> Vec<u8> {
         let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
         for y in 0..height as usize {
             raw.push(0);
@@ -2729,5 +2738,19 @@ mod tests {
         assert_eq!(pace.sample(10, 1000, t0 + std::time::Duration::from_millis(6000)), None);
         // Completed hides ETA.
         assert_eq!(pace.sample(1000, 1000, t0 + std::time::Duration::from_millis(7000)), None);
+    }
+
+    #[test]
+    fn cpu_row_prefers_whole_pc_pct_and_falls_back_to_game_pct() {
+        let mut snap = sample_snapshot(HudMode::Full);
+        assert_eq!(snap.cpu_pc_pct, Some(46.0));
+        assert_eq!(snap.cpu_game_pct, Some(34.0));
+        assert_eq!(cpu_display_pct(&snap), Some(46.0));
+
+        snap.cpu_pc_pct = None;
+        assert_eq!(cpu_display_pct(&snap), Some(34.0));
+
+        snap.cpu_game_pct = None;
+        assert_eq!(cpu_display_pct(&snap), None);
     }
 }

@@ -1,4 +1,4 @@
-// Adapted from VODKA 94ca6b8 (GPL-3.0-or-later).
+// Adapted from VK 94ca6b8 (GPL-3.0-or-later).
 use super::*;
 use std::ffi::OsStr;
 

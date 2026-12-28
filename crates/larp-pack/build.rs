@@ -75,7 +75,16 @@ fn main() {
             merged.insert(name, path);
         }
     }
-    let (mut usual, mut raw, native) = (merged.into_iter().collect::<Vec<_>>(), sources(&root.join("raw")), sources(&native));
+    let (mut usual, mut raw, mut native) = (merged.into_iter().collect::<Vec<_>>(), sources(&root.join("raw")), sources(&native));
+    // Only mesh programs with a declared pack interface provide forms 83/84.
+    // Sources that already ship as verified form-0 native_overrides in tequila-pc are excluded here.
+    let native_overrides = shaders.join("../native/crates/tequila-pc/shaders/native_overrides");
+    println!("cargo:rerun-if-changed={}", native_overrides.display());
+    native.retain(|(name, path)| {
+        name.ends_with(".mesh")
+            && !native_overrides.join(format!("{name}.dxil")).is_file()
+            && std::fs::read_to_string(path).expect("a native source").lines().any(|l| l.starts_with("// BINDS: "))
+    });
     // (The list is of `shaders/replace`: a program of the other folder may stand for the same one of the game's.)
     [&mut usual, &mut raw].into_iter().for_each(|all| all.retain(|(name, _)| !RETIRED.contains(&&**name) && !NATIVE_RETIRED.contains(&&**name)));
     // (Those with a version for values two to a dword: `shaders/replace/packed_halves.hlsli`.)
@@ -145,7 +154,10 @@ fn main() {
             list += ", no_rays: None";
         }
         for kind in BESIDE {
-            let at = root.join(format!("{name}.{kind}"));
+            // Overlay each binding file independently, just like the source.
+            let file = format!("{name}.{kind}");
+            let at = native_replace.join(&file);
+            let at = if at.is_file() { at } else { root.join(file) };
             let text = if at.is_file() { format!("Some(include_str!({at:?}))") } else { "None".to_owned() };
             list += &format!(", {kind}: {text}");
         }

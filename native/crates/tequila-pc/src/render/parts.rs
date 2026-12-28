@@ -77,7 +77,10 @@ fn fits() -> bool {
 /// Programs of ours of which a group of the card can do two of the engine's, 2g and 2g + 1, each in a wave of its own, where the number of the first
 /// group has the bit [`PAIRED`]. Without it such a group does one, and its second wave leaves at once. (NVIDIA's cards keep 24 groups in a part of
 /// theirs with 48 places for waves: with one wave each, half of it is empty.)
-const PAIRS: &[u64] = &[0x2dc3_64df_5d32_78b8];
+///
+/// Both FinalGather lists have four (checkerboard) or eight groups per 16x16 tile. The cutter rounds up,
+/// so a list that appends individual groups (e.g. Gather_Classified_2) cannot opt in without a tail check.
+const PAIRS: &[u64] = &[0x2dc3_64df_5d32_78b8, 0x940c_2635_dc13_12f4];
 pub(super) const PAIRED: u32 = 1 << 31;
 
 /// Whether compute program `hash` runs so: as `code` in use has groups of two of the engine's (the engine's own code does not).
@@ -204,6 +207,54 @@ impl Parts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_gather_tiles_can_pair() {
+        // Use the embedded gather as an 8x8 fixture. Change only NumThreadsY
+        // in a copy to model the original 8x4 program in the pack.
+        let native = include_bytes!("../../shaders/native_overrides/2dc364df5d3278b8.compute.dxil");
+        let mut original = native.to_vec();
+        let psv = original.windows(4).position(|s| s == b"PSV0").unwrap();
+        original[psv + 52..psv + 56].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(group(native), Some([8, 8, 1]));
+        assert_eq!(group(&original), Some([8, 4, 1]));
+
+        for hash in [0x2dc3_64df_5d32_78b8, 0x940c_2635_dc13_12f4] {
+            assert!(may_pair(Some(hash)));
+            assert!(BY_32.binary_search(&hash).is_ok());
+            assert_eq!(needed(hash, Some([3840, 2160])), 4);
+            assert_eq!(needed(hash, None), MOST);
+            assert!(!paired(Some(hash), &original));
+        }
+        assert_eq!(paired(Some(0x940c_2635_dc13_12f4), native), paired(Some(0x2dc3_64df_5d32_78b8), native));
+        let classified = 0x8bbc_bda6_008e_aa37;
+        assert!(!may_pair(Some(classified)));
+        assert!(!paired(Some(classified), native));
+        assert_eq!(needed(classified, None), 1);
+    }
+
+    #[test]
+    fn paired_parts_cover_both_gather_layouts_once() {
+        for per_tile in [4u32, 8] {
+            for tiles in [0, 1, 2 * PART / per_tile, 2 * PART / per_tile + 1, 240 * 135, 320 * 135] {
+                let groups = tiles * per_tile;
+                let hosts = groups.div_ceil(2);
+                let mut next = 0;
+                for part in 0..groups.div_ceil(PART).div_ceil(2) {
+                    let base = (part * PART) | PAIRED;
+                    for x in 0..(hosts - part * PART).min(PART) {
+                        for wave in 0..2 {
+                            let group = ((x + (base & !PAIRED)) << (base >> 31)) + wave;
+                            assert_eq!(group, next);
+                            assert!(group / per_tile < tiles);
+                            next += 1;
+                        }
+                    }
+                }
+                assert_eq!(next, groups);
+            }
+        }
+    }
 
     #[test]
     fn a_list_gets_the_parts_its_picture_fills() {

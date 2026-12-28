@@ -32,15 +32,17 @@ unsafe fn hold(mode: *mut u32) {
     // SAFETY: by contract.
     let now = unsafe { mode.read_unaligned() };
     let then = if on() {
+        if !HELD.swap(true, Relaxed) {
+            // The engine may already be looking through the eyes when we take over.
+            ENGINES.store(if now == THROUGH_THE_EYES { 0 } else { now }, Relaxed);
+        }
         if now == THROUGH_THE_EYES {
             return;
         }
-        if !HELD.swap(true, Relaxed) {
-            ENGINES.store(now, Relaxed);
-        }
         THROUGH_THE_EYES
     } else if HELD.swap(false, Relaxed) {
-        ENGINES.load(Relaxed)
+        let back = ENGINES.load(Relaxed);
+        if back == THROUGH_THE_EYES { 0 } else { back }
     } else {
         return;
     };
@@ -116,17 +118,28 @@ mod tests {
 
     #[test]
     fn the_view_is_held_and_given_back() {
-        let mut mode = 1u32;
-        // SAFETY: a number of the test's.
-        let mut choose = || unsafe {
-            hold(&mut mode);
-            mode
-        };
-        assert_eq!(choose(), 1);
-        set(true);
-        // (A second look does not take the 2 for the engine's.)
-        assert_eq!([choose(), choose()], [2, 2]);
-        set(false);
-        assert_eq!([choose(), choose()], [1, 1]);
+        for (start, back) in [(1, 1), (THROUGH_THE_EYES, 0)] {
+            let mut mode = start;
+            // SAFETY: a number of the test's.
+            let mut choose = || unsafe {
+                hold(&mut mode);
+                mode
+            };
+            assert_eq!(choose(), start);
+            set(true);
+            assert_eq!([choose(), choose()], [2, 2]);
+            assert!(HELD.load(Relaxed));
+            assert_eq!(ENGINES.load(Relaxed), back);
+            set(false);
+            assert_eq!([choose(), choose()], [back, back]);
+            assert!(!HELD.load(Relaxed));
+        }
+        // Even a stale saved mode must not put us back into first person on release.
+        let mut mode = THROUGH_THE_EYES;
+        ENGINES.store(THROUGH_THE_EYES, Relaxed);
+        HELD.store(true, Relaxed);
+        // SAFETY: the test owns mode.
+        unsafe { hold(&mut mode) };
+        assert_eq!(mode, 0);
     }
 }

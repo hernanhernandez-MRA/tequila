@@ -5,6 +5,11 @@
 //! are woken as there is work for (`LARP_SYSDEP_EXACT_WAKE`), and before one sleeps it looks into the pool beside its own (`LARP_SYSDEP_LINKED_RECHECK`):
 //! a job there that nobody was woken for would wait for the next one.
 //!
+//! `LARP_PC_FUTEX_OPT` (on; `0`: as before) leaves out what a wake need not do. The system is called only for a worker that is at the system's or about
+//! to be ([`parked_at`]), and nobody looks at more workers than it takes to see that enough are awake. A worker glances at its word a moment before it
+//! sleeps, and one that got up by itself after [`SYSDEP_WAIT_TIMEOUT_MS`] says that it is awake: else a waker
+//! that counts would take it for a sleeper while it works.
+//!
 //! From Tequila (`apps/larp/src/hooks.rs`, `sysdep_futex`, and `thread_policy.rs`), after larp-more-better v0.6.3 (GPL-3.0-or-later). Its
 //! `LARP_PHASE_AWARE_SPIN` and `LARP_SYSDEP_RENDER_PARK` say how long a worker spins before it sleeps; that is `LARP_PC_JOB_LOOK` here (`jobs.rs`).
 use std::sync::OnceLock;
@@ -82,31 +87,60 @@ unsafe fn linked_job_waiting(slot: usize) -> bool {
     unsafe { pool_has_published_job(linked) }
 }
 
+/// `LARP_PC_FUTEX_OPT` (default on; `0`: the wake and the sleep as they were).
+fn futex_opt_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_default_on(std::env::var("LARP_PC_FUTEX_OPT").ok().as_deref()))
+}
+
+/// On lines of its own (two: the processor fetches them in pairs).
+#[repr(align(128))]
+struct Alone<T>(T);
+
+/// How often a worker looks at its word again before it goes to the system: half a microsecond to one. (It has looked for work already, `jobs.rs`.)
+const GLANCES: u32 = 32;
+
+/// How many workers are at the system's, or about to be, by the address of their word. (Two at one place: a call too many, never one too few.)
+static PARKED: [Alone<AtomicU32>; 128] = [const { Alone(AtomicU32::new(0)) }; 128];
+
+fn parked_at(awake: &AtomicU32) -> &'static AtomicU32 {
+    &PARKED[(awake.as_ptr() as usize / SYSDEP_SLOT_STRIDE) % PARKED.len()].0
+}
+
 fn note_linked_recheck_hit() -> u64 {
-    static HITS: AtomicU64 = AtomicU64::new(0);
-    let hits = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    // (Workers write it: not beside what every wake reads.)
+    static HITS: Alone<AtomicU64> = Alone(AtomicU64::new(0));
+    let hits = HITS.0.fetch_add(1, Ordering::Relaxed) + 1;
     if hits.is_power_of_two() {
         tracing::info!(hits, "SysDependency linked-pool recheck kept a worker awake for a queued linked-pool job");
     }
     hits
 }
 
+/// `opt`: stops looking once enough are awake.
 fn wake_exact<'a>(
     n: usize,
     ask: i32,
+    opt: bool,
     slot: impl Fn(usize) -> &'a AtomicU32,
     mut wake: impl FnMut(usize),
 ) -> Option<u32> {
     if n > MAX_EXACT_SLOTS {
         return None;
     }
-    fence(Ordering::SeqCst);
     let mut need = i64::from(ask).min(n as i64);
+    if opt && need <= 0 {
+        return Some(0);
+    }
+    fence(Ordering::SeqCst);
     let mut asleep = [0u8; MAX_EXACT_SLOTS];
     let mut sleepers = 0;
     for i in 0..n {
         if slot(i).load(Ordering::SeqCst) != 0 {
             need -= 1;
+            if opt && need <= 0 {
+                return Some(0);
+            }
         } else {
             asleep[sleepers] = i as u8;
             sleepers += 1;
@@ -160,8 +194,14 @@ unsafe fn sysdep_awake<'a>(slots: usize, i: usize) -> &'a AtomicU32 {
     unsafe { &*((slots + i * SYSDEP_SLOT_STRIDE + SYSDEP_SLOT_AWAKE) as *const AtomicU32) }
 }
 
-/// The sleeper at this word gets up.
-fn wake_one(awake: &AtomicU32) {
+/// The sleeper at this word, which the caller has just claimed, gets up.
+///
+/// With `opt` the system is not called for one that is not there yet. The worker says that it goes ([`parked_at`]) and then looks at its word; the
+/// caller has changed the word and then looks whether it went. In the one order of all four (`SeqCst`) at least one of them sees the other.
+fn wake_one(awake: &AtomicU32, opt: bool) {
+    if opt && parked_at(awake).load(Ordering::SeqCst) == 0 {
+        return;
+    }
     super::jobs::woke((awake as *const AtomicU32) as usize, || {
         // SAFETY: only an address, by which the system finds who waits.
         unsafe { WakeByAddressSingle((awake as *const AtomicU32).cast()) }
@@ -172,7 +212,7 @@ fn wake_one(awake: &AtomicU32) {
 /// the awake word of each sleeper claimed (0 -> 1) instead of `SetEvent` on
 /// its kernel event. With `LARP_SYSDEP_EXACT_WAKE` exactly `count` minus
 /// those awake are claimed (`wake_exact`).
-extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+extern "system" fn sysdep_wake_workers(pool: usize, count: i32) {
     if !SYSDEP_FUTEX_READY.load(Ordering::Acquire) || pool == 0 {
         // SAFETY: the function as it was, stored by the detour.
         let original: extern "system" fn(usize, i32) =
@@ -180,8 +220,15 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         original(pool, count);
         return;
     }
-    // SAFETY: `pool` is the title's SysDependency pool: its worker array at
-    // +0, its worker count at +0x14 (what the original reads).
+    // SAFETY: the title's own pool.
+    unsafe { wake_workers(pool, count, futex_opt_enabled()) }
+}
+
+/// # Safety
+/// `pool` is a SysDependency pool: its worker array at +0, its worker count at
+/// +0x14 (what the original reads).
+unsafe fn wake_workers(pool: usize, mut count: i32, opt: bool) {
+    // SAFETY: by contract.
     unsafe {
         let n = ((pool + 0x14) as *const u32).read() as usize;
         if n == 0 {
@@ -192,7 +239,7 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
             return;
         }
         if exact_wake_enabled() {
-            if count == 1 {
+            if !opt && count == 1 {
                 // Same publication fence and first-sleeper order as wake_exact.
                 // One awake worker satisfies the request. If none is awake,
                 // a lost CAS on slot zero also means demand was covered.
@@ -204,15 +251,16 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
                 }
                 let first = sysdep_awake(slots, 0);
                 if first.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
-                    wake_one(first);
+                    wake_one(first, opt);
                 }
                 return;
             }
             if wake_exact(
                 n,
                 count,
+                opt,
                 |i| sysdep_awake(slots, i),
-                |i| wake_one(sysdep_awake(slots, i)),
+                |i| wake_one(sysdep_awake(slots, i), opt),
             )
             .is_some()
             {
@@ -233,7 +281,7 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
         for i in 0..n {
             let awake = sysdep_awake(slots, i);
             if awake.load(Ordering::Relaxed) == 0 && awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
-                wake_one(awake);
+                wake_one(awake, opt);
                 count -= 1;
                 if count <= 0 {
                     break;
@@ -251,34 +299,73 @@ extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
 extern "system" fn sysdep_worker_wait(slot: usize) {
     // The wait stub is installed only when the immutable futex switch is on.
     // SAFETY: `slot` is the waiting worker's own slot.
-    unsafe {
-        let awake = &*((slot + SYSDEP_SLOT_AWAKE) as *const AtomicU32);
-        // A producer may already have claimed us before we reach the stub.
-        if awake.load(Ordering::Acquire) != 0 {
-            return;
-        }
-        if linked_recheck_enabled() {
-            if linked_job_waiting(slot) {
-                awake.store(1, Ordering::SeqCst);
-                note_linked_recheck_hit();
-                return;
-            }
-            // The fence and linked queue walk can overlap a wake. Avoid
-            // entering WaitOnAddress if the waker has already claimed us.
-            if awake.load(Ordering::Acquire) != 0 {
-                return;
-            }
-        }
+    unsafe { worker_wait(slot, futex_opt_enabled(), linked_recheck_enabled(), SYSDEP_WAIT_TIMEOUT_MS) };
+}
+
+/// Why a worker goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Up {
+    /// It was claimed before it slept.
+    Claimed,
+    /// There is a job in the linked pool.
+    Linked,
+    /// It was at the system's, and somebody claimed it.
+    Woken,
+    /// Nobody did: the time was over (or the system let it go for nothing).
+    ByItself,
+}
+
+/// # Safety
+/// `slot` is the calling worker's own slot.
+unsafe fn worker_wait(slot: usize, opt: bool, recheck: bool, timeout_ms: u32) -> Up {
+    // SAFETY: by contract.
+    let awake = unsafe { &*((slot + SYSDEP_SLOT_AWAKE) as *const AtomicU32) };
+    let sleep = || {
         let zero: u32 = 0;
-        super::jobs::slept(slot + SYSDEP_SLOT_AWAKE, || {
-            let _ = WaitOnAddress(
-                (awake as *const AtomicU32).cast(),
-                (&zero as *const u32).cast(),
-                4,
-                SYSDEP_WAIT_TIMEOUT_MS,
-            );
-        });
+        // SAFETY: both words outlive the call.
+        let _ = unsafe { WaitOnAddress(awake.as_ptr().cast(), (&raw const zero).cast(), 4, timeout_ms) };
+    };
+    // A producer may already have claimed us before we reach the stub.
+    if awake.load(Ordering::Acquire) != 0 {
+        return Up::Claimed;
     }
+    if recheck {
+        // SAFETY: by contract.
+        if unsafe { linked_job_waiting(slot) } {
+            awake.store(1, Ordering::SeqCst);
+            note_linked_recheck_hit();
+            return Up::Linked;
+        }
+        // The fence and linked queue walk can overlap a wake. Avoid
+        // entering WaitOnAddress if the waker has already claimed us.
+        if awake.load(Ordering::Acquire) != 0 {
+            return Up::Claimed;
+        }
+    }
+    if !opt {
+        super::jobs::slept(slot + SYSDEP_SLOT_AWAKE, sleep);
+        return if awake.load(Ordering::Acquire) != 0 { Up::Woken } else { Up::ByItself };
+    }
+    for _ in 0..GLANCES {
+        std::hint::spin_loop();
+        if awake.load(Ordering::Acquire) != 0 {
+            return Up::Claimed;
+        }
+    }
+    let parked = parked_at(awake);
+    parked.fetch_add(1, Ordering::SeqCst);
+    // (See `wake_one`: from here on a claim comes with a call.)
+    if awake.load(Ordering::SeqCst) == 0 {
+        sleep();
+    }
+    parked.fetch_sub(1, Ordering::SeqCst);
+    // As after a wake, or a waker takes a worker with a job for a sleeper.
+    if awake.compare_exchange(0, 1, Ordering::SeqCst, Ordering::Acquire).is_ok() {
+        // (Not counted: nobody called, and when somebody last did says nothing.)
+        return Up::ByItself;
+    }
+    super::jobs::slept(slot + SYSDEP_SLOT_AWAKE, || ());
+    Up::Woken
 }
 
 /// `mov rcx, rsi; jmp [rip+0]` and the wait's address: what the call at
@@ -327,6 +414,7 @@ pub(super) fn install(blake3_hex: &str, base: usize) -> bool {
     tracing::info!(
         exact_wake = exact_wake_enabled(),
         linked_recheck = linked_recheck_enabled(),
+        opt = futex_opt_enabled(),
         "SysDependency futex: installed (LARP_JOB_FUTEX=1)"
     );
     true
@@ -579,7 +667,7 @@ mod tests {
     fn woken_by(awake: &[u32], ask: i32) -> (Option<u32>, Vec<usize>, Vec<u32>) {
         let s = slots(awake);
         let mut hit = Vec::new();
-        let r = wake_exact(s.len(), ask, |i| &s[i], |i| hit.push(i));
+        let r = wake_exact(s.len(), ask, false, |i| &s[i], |i| hit.push(i));
         (r, hit, s.iter().map(|a| a.load(Ordering::SeqCst)).collect())
     }
 
@@ -601,6 +689,7 @@ mod tests {
         let woken = wake_exact(
             s.len(),
             1,
+            false,
             |i| {
                 if calls.replace(calls.get() + 1) == s.len() {
                     s[i].store(1, Ordering::SeqCst);
@@ -618,7 +707,7 @@ mod tests {
     fn exact_wake_declines_pools_larger_than_its_table() {
         let s = slots(&[0; MAX_EXACT_SLOTS + 1]);
         let mut calls = 0;
-        assert_eq!(wake_exact(s.len(), 1, |i| &s[i], |_| calls += 1), None);
+        assert_eq!(wake_exact(s.len(), 1, true, |i| &s[i], |_| calls += 1), None);
         assert_eq!(calls, 0);
         assert!(s.iter().all(|a| a.load(Ordering::SeqCst) == 0));
     }
@@ -697,7 +786,7 @@ mod tests {
             let k = 1 + batch % 5;
             let p = pushed.load(Ordering::Relaxed);
             pushed.store(p + k, Ordering::Relaxed);
-            let woken = wake_exact(WORKERS, k as i32, |i| &awake[i], |i| {
+            let woken = wake_exact(WORKERS, k as i32, true, |i| &awake[i], |i| {
                 signaled[i].store(true, Ordering::SeqCst);
                 threads[i].unpark();
             })
@@ -788,47 +877,279 @@ mod tests {
 
     mod linked_recheck {
         use super::super::sysdep_fake::{Pool, Worker};
-        use super::super::{job_futex_enabled, linked_recheck_enabled, sysdep_worker_wait};
+        use super::super::{Up, worker_wait};
 
-        fn sleeper(linked: &Pool) -> Option<(Pool, Worker)> {
-            if !(job_futex_enabled() && linked_recheck_enabled()) {
-                return None;
-            }
+        fn sleeper(linked: &Pool) -> (Pool, Worker) {
             let local = Pool::new(1);
             local.link_to(Some(linked));
             let worker = Worker::of(Some(&local));
             worker.set_awake(0);
-            Some((local, worker))
+            (local, worker)
         }
 
         #[test]
         fn a_worker_about_to_sleep_stays_awake_for_a_published_linked_job() {
-            let linked = Pool::new(1);
-            let Some((_local, worker)) = sleeper(&linked) else { return };
-            linked.push(1, 0xABC);
-            sysdep_worker_wait(worker.at());
-            assert_eq!(worker.awake(), 1);
-            assert_eq!(linked.pop(1), Some(0xABC));
+            for opt in [false, true] {
+                let linked = Pool::new(1);
+                let (_local, worker) = sleeper(&linked);
+                linked.push(1, 0xABC);
+                assert_eq!(unsafe { worker_wait(worker.at(), opt, true, 50) }, Up::Linked);
+                assert_eq!(worker.awake(), 1);
+                assert_eq!(linked.pop(1), Some(0xABC));
+            }
         }
 
         #[test]
         fn a_worker_with_only_an_unpublished_linked_slot_goes_to_sleep() {
-            let linked = Pool::new(1);
-            let Some((_local, worker)) = sleeper(&linked) else { return };
-            let _pos = linked.reserve(0);
-            // Sleeps until the backstop timeout: nobody wakes it.
-            sysdep_worker_wait(worker.at());
-            assert_eq!(worker.awake(), 0);
+            for opt in [false, true] {
+                let linked = Pool::new(1);
+                let (_local, worker) = sleeper(&linked);
+                let _pos = linked.reserve(0);
+                // Sleeps until the backstop timeout: nobody wakes it.
+                assert_eq!(unsafe { worker_wait(worker.at(), opt, true, 50) }, Up::ByItself);
+                assert_eq!(worker.awake(), u32::from(opt), "it says that it is awake, except as it was before");
+            }
         }
 
         #[test]
         fn a_worker_whose_pool_is_unlinked_goes_to_sleep() {
-            let linked = Pool::new(1);
-            let Some((local, worker)) = sleeper(&linked) else { return };
-            linked.push(0, 1);
-            local.link_to(None);
-            sysdep_worker_wait(worker.at());
-            assert_eq!(worker.awake(), 0);
+            for opt in [false, true] {
+                let linked = Pool::new(1);
+                let (local, worker) = sleeper(&linked);
+                linked.push(0, 1);
+                local.link_to(None);
+                assert_eq!(unsafe { worker_wait(worker.at(), opt, true, 50) }, Up::ByItself);
+            }
+        }
+    }
+
+    #[test]
+    fn enough_awake_ends_the_look() {
+        let by = |awake: &[u32], ask| {
+            let s = slots(awake);
+            let (looked, mut hit) = (std::cell::Cell::new(0), Vec::new());
+            let woken = wake_exact(s.len(), ask, true, |i| (&s[i], looked.set(looked.get() + 1)).0, |i| hit.push(i));
+            (woken, hit, looked.get())
+        };
+        assert_eq!(by(&[1, 0, 0, 0], 1), (Some(0), vec![], 1));
+        assert_eq!(by(&[0, 1, 1, 0], 2), (Some(0), vec![], 3));
+        assert_eq!(by(&[0, 0], 0), (Some(0), vec![], 0));
+        assert_eq!(by(&[0, 0, 0], 2).1, [0, 1]);
+    }
+
+    /// Whatever the workers' words are, the same ones are woken as before.
+    #[test]
+    fn the_same_are_woken_with_and_without_it() {
+        for bits in 0u32..64 {
+            let awake: Vec<u32> = (0..6).map(|i| bits >> i & 1).collect();
+            for ask in -1..=8 {
+                let s = slots(&awake);
+                let mut hit = Vec::new();
+                let woken = wake_exact(6, ask, true, |i| &s[i], |i| hit.push(i));
+                let after = s.iter().map(|a| a.load(Ordering::SeqCst)).collect();
+                assert_eq!((woken, hit, after), woken_by(&awake, ask), "{awake:?} {ask}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_counts_of_the_parked_have_lines_of_their_own() {
+        assert_eq!((size_of_val(&PARKED[0]), align_of_val(&PARKED[0])), (128, 128));
+        // Neighbours in the engine's array do not share one.
+        let crew = Crew::new(13);
+        let mut each: Vec<_> = (0..13).map(|i| parked_at(crew.awake(i)).as_ptr() as usize).collect();
+        each.sort_unstable();
+        assert!(each.windows(2).all(|w| w[1] - w[0] >= 128));
+    }
+
+    /// A pool with workers that do as the engine's: take, say that they sleep, look again, sleep.
+    struct Crew {
+        /// Slots of 0x40 bytes, on lines of their own.
+        slots: Vec<[AtomicU64; 8]>,
+        pool: Box<[AtomicU64; 8]>,
+        pushed: AtomicUsize,
+        taken: AtomicUsize,
+        done: AtomicBool,
+    }
+
+    impl Crew {
+        fn new(n: usize) -> Arc<Crew> {
+            let crew = Crew {
+                slots: (0..n).map(|_| Default::default()).collect(),
+                pool: Default::default(),
+                pushed: AtomicUsize::new(0),
+                taken: AtomicUsize::new(0),
+                done: AtomicBool::new(false),
+            };
+            crew.pool[0].store(crew.slots.as_ptr() as u64, Ordering::Relaxed);
+            // The number of workers at +0x14.
+            crew.pool[2].store((n as u64) << 32, Ordering::Relaxed);
+            for i in 0..n {
+                crew.slots[i][SLOT_POOL / 8].store(crew.pool.as_ptr() as u64, Ordering::Relaxed);
+                crew.awake(i).store(1, Ordering::SeqCst);
+            }
+            Arc::new(crew)
+        }
+
+        fn awake(&self, i: usize) -> &AtomicU32 {
+            unsafe { sysdep_awake(self.slots.as_ptr() as usize, i) }
+        }
+
+        fn wake(&self, count: i32, opt: bool) {
+            unsafe { wake_workers(self.pool.as_ptr() as usize, count, opt) }
+        }
+
+        fn take(&self) -> bool {
+            let more = |t| (t < self.pushed.load(Ordering::SeqCst)).then_some(t + 1);
+            self.taken.try_update(Ordering::SeqCst, Ordering::SeqCst, more).is_ok()
+        }
+
+        fn works(self: &Arc<Self>, i: usize, opt: bool, timeout_ms: u32) -> std::thread::JoinHandle<()> {
+            let crew = Arc::clone(self);
+            std::thread::spawn(move || {
+                while !crew.done.load(Ordering::SeqCst) {
+                    if crew.take() {
+                        continue;
+                    }
+                    crew.awake(i).swap(0, Ordering::SeqCst);
+                    if crew.take() || crew.done.load(Ordering::SeqCst) {
+                        crew.awake(i).store(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    unsafe { worker_wait(crew.slots[i].as_ptr() as usize, opt, true, timeout_ms) };
+                }
+            })
+        }
+
+        fn all_taken(&self) -> bool {
+            let since = std::time::Instant::now();
+            while self.taken.load(Ordering::SeqCst) < self.pushed.load(Ordering::SeqCst) {
+                if since.elapsed() > Duration::from_secs(10) {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            true
+        }
+
+        /// Nobody is claimed and still asleep: each that was woken came, found nothing more, and sleeps again.
+        fn all_came(&self) -> bool {
+            let since = std::time::Instant::now();
+            while (0..self.slots.len()).any(|i| self.awake(i).load(Ordering::SeqCst) != 0) {
+                if since.elapsed() > Duration::from_secs(10) {
+                    return false;
+                }
+                std::thread::yield_now();
+            }
+            true
+        }
+
+        fn ends(&self, handles: Vec<std::thread::JoinHandle<()>>) {
+            self.done.store(true, Ordering::SeqCst);
+            while handles.iter().any(|h| !h.is_finished()) {
+                for i in 0..self.slots.len() {
+                    self.awake(i).store(1, Ordering::SeqCst);
+                    wake_one(self.awake(i), false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            handles.into_iter().for_each(|h| h.join().unwrap());
+        }
+    }
+
+    /// The backstop is a minute here, so one lost wake is seen: its job is never taken, or the
+    /// worker it was for stays claimed. (That a wait ends early is no fault. The call of a waker that was held up may meet the worker's next sleep.)
+    #[test]
+    fn no_wake_is_lost_between_workers_and_wakers() {
+        const MINUTE: u32 = 60_000;
+        // (The last: workers with it and wakers that always call, as before it.)
+        for (opt, calls, workers, wakers) in
+            [(false, false, 6, 1), (true, true, 1, 1), (true, true, 6, 1), (true, true, 6, 3), (false, false, 6, 3), (true, false, 6, 1)]
+        {
+            let crew = Crew::new(workers);
+            let handles: Vec<_> = (0..workers).map(|i| crew.works(i, opt, MINUTE)).collect();
+            let all: Vec<_> = (0..wakers)
+                .map(|w| {
+                    let crew = Arc::clone(&crew);
+                    std::thread::spawn(move || {
+                        for batch in 0..6_000usize {
+                            let k = 1 + (batch + w) % 4;
+                            crew.pushed.fetch_add(k, Ordering::SeqCst);
+                            crew.wake(k as i32, calls);
+                            // Every length of pause, so that the wake meets a worker at each step on its way to sleep.
+                            for _ in 0..(batch * 37) % 400 {
+                                std::hint::spin_loop();
+                            }
+                            if batch % 8 == 0 && !crew.all_taken() {
+                                return false;
+                            }
+                        }
+                        crew.all_taken()
+                    })
+                })
+                .collect();
+            let fine = all.into_iter().all(|h| h.join().unwrap());
+            let came = crew.all_came();
+            crew.ends(handles);
+            assert!(fine && came, "a wake was lost: opt {opt} {calls}, {workers} workers, {wakers} wakers, jobs taken {fine}, workers up {came}");
+        }
+    }
+
+    #[test]
+    fn one_that_got_up_by_itself_is_not_taken_for_a_sleeper() {
+        for opt in [false, true] {
+            let crew = Crew::new(2);
+            crew.awake(0).store(0, Ordering::SeqCst);
+            crew.awake(1).store(0, Ordering::SeqCst);
+            assert_eq!(unsafe { worker_wait(crew.slots[1].as_ptr() as usize, opt, true, 1) }, Up::ByItself);
+            // The second works now, and one is enough: before, the first was woken as well.
+            crew.wake(1, opt);
+            let awake = [0, 1].map(|i| crew.awake(i).load(Ordering::SeqCst));
+            assert_eq!(awake, if opt { [0, 1] } else { [1, 0] });
+        }
+    }
+
+    #[test]
+    fn a_claimed_worker_does_not_go_to_the_system() {
+        for opt in [false, true] {
+            let crew = Crew::new(1);
+            crew.awake(0).store(0, Ordering::SeqCst);
+            crew.wake(1, opt);
+            assert_eq!(unsafe { worker_wait(crew.slots[0].as_ptr() as usize, opt, true, 60_000) }, Up::Claimed);
+        }
+    }
+
+    /// `cargo test ... -- --ignored --nocapture how_long_a_wake_takes`
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_wake_takes() {
+        for gap in [0u32, 200, 1_000, 4_000] {
+            for round in 0..3 {
+                for opt in [false, true] {
+                    let crew = Crew::new(6);
+                    let handles: Vec<_> = (0..6).map(|i| crew.works(i, opt, 50)).collect();
+                    let (mut to_job, mut to_caller) = (Vec::new(), Vec::new());
+                    for _ in 0..5_000 {
+                        for _ in 0..gap {
+                            std::hint::spin_loop();
+                        }
+                        let at = std::time::Instant::now();
+                        crew.pushed.fetch_add(1, Ordering::SeqCst);
+                        crew.wake(1, opt);
+                        to_caller.push(at.elapsed().as_nanos());
+                        while crew.taken.load(Ordering::SeqCst) < crew.pushed.load(Ordering::SeqCst) {
+                            std::hint::spin_loop();
+                        }
+                        to_job.push(at.elapsed().as_nanos());
+                    }
+                    crew.ends(handles);
+                    let of = |all: &mut Vec<u128>| {
+                        all.sort_unstable();
+                        (all.iter().sum::<u128>() / all.len() as u128, all[all.len() / 2], all[all.len() * 99 / 100])
+                    };
+                    println!("gap {gap} round {round} opt {opt}: caller {:?} ns, job taken {:?} ns (mean, half, 99 of 100)", of(&mut to_caller), of(&mut to_job));
+                }
+            }
         }
     }
 }

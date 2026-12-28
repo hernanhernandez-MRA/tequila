@@ -16,6 +16,11 @@ pub(super) mod place {
     /// Where the engine copies the bytes of a file's structure into memory of its own, to bring them up to date from then on.
     pub(crate) const BYTES_COPIED: usize = 0x4EE_17BD;
     pub(crate) const BYTES_COPIED_CALL: [u8; 5] = [0xE8, 0x9E, 0xED, 0x05, 0x01];
+    /// The engine's one call that sizes the pool of structures. Both `engine::bvh_pool` and `rays::room` change it.
+    pub(crate) const POOL_SIZED: usize = 0xBF_B0D8;
+    pub(crate) const POOL_SIZED_CALL: [u8; 5] = [0xE8, 0x63, 0x36, 0x66, 0x02];
+    /// From how much memory of the card on `engine::bvh_pool` puts its own function there.
+    pub(crate) const POOL_CARD: u64 = 10 << 30;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -133,7 +138,12 @@ impl State {
         let rays = &self.r.rays;
         // SAFETY: the caller's.
         unsafe {
-            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 || rays.holds(get(entry + 0x20)) {
+            if entry == 0 || get::<u32>(entry) >> 9 & 1 == 0 {
+                return;
+            }
+            // Fidelity-Hustler via Nerr 5bf70b4 (GPL-3.0-or-later). A gap can still be a streamed address.
+            let address = get(entry + 0x20);
+            if rays.known(address) {
                 return;
             }
             let record = get::<usize>(entry + 0x28);
@@ -192,6 +202,7 @@ unsafe fn builds(r: &mut Recorder, records: *const usize, to: *const u64, again:
             let half = !get::<u32>(s.base + place::TRANSIENT_HALF) & 1;
             put(s.base + place::TRANSIENT_HALF, half);
             put(s.base + place::TRANSIENT + 8 * half as usize, 0u64);
+            s.r.rays.counts.corners.look(s.base);
         }
         r.build(row(records, count), row(to, count), if bottoms == 0 { &[] } else { row(again, count) });
     }
@@ -225,6 +236,13 @@ pub(super) fn hooks() -> Vec<Hook> {
     }
 }
 
+/// Whether `engine::bvh_pool`, which goes in first, has the call that sizes the pool. It must want it (`enabled`, on a card of `card` bytes)
+/// and the call must go somewhere else by now: where that one left the engine's, [`super::super::rays::room`] may still have it, and bytes
+/// nobody here has written are still reported.
+fn pool_is_sized(call: [u8; 5], card: u64, enabled: bool) -> bool {
+    enabled && card >= place::POOL_CARD && call[0] == place::POOL_SIZED_CALL[0] && call != place::POOL_SIZED_CALL
+}
+
 /// What is changed besides whole functions: the import, and the one copy.
 ///
 /// # Safety
@@ -232,6 +250,15 @@ pub(super) fn hooks() -> Vec<Hook> {
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
     // SAFETY: the caller's: the image's table of imports, and a call in its code.
     unsafe {
+        // (As `engine::enabled` reads it.)
+        let large = std::env::var_os("LARP_BVH_LARGE_POOL").is_none() || larp_core::switch::on("LARP_BVH_LARGE_POOL");
+        if pool_is_sized(get(base + place::POOL_SIZED), crate::render::card_memory(), large) {
+            tracing::debug!("PC renderer: the engine's BVH pool is large already");
+        } else if super::super::dlss_inputs::says("LARP_RT_ROOM")
+            && let Err(why) = super::super::rays::room::install(base)
+        {
+            tracing::warn!("PC renderer: retaining the engine's BVH budget: {why}");
+        }
         let was: [u8; 8] = get(base + place::SIZES);
         larp_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
         larp_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
@@ -241,3 +268,24 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
 
 /// (An engine's description of a structure is the API's.)
 const _: () = assert!(size_of::<Inputs>() == 24);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_is_sized_by_one_hook_only() {
+        const ENGINE: [u8; 5] = place::POOL_SIZED_CALL;
+        // (As a start on a card of 16 GiB had it.)
+        const CHANGED: [u8; 5] = [0xE8, 0x53, 0x52, 0x3B, 0xFF];
+        const CARD: u64 = 16 << 30;
+        assert!(pool_is_sized(CHANGED, CARD, true));
+        assert!(pool_is_sized(CHANGED, place::POOL_CARD, true));
+        // The other one is off, did not go in or is not for this card: ours is tried, and says so if it cannot.
+        assert!(!pool_is_sized(ENGINE, CARD, true));
+        assert!(!pool_is_sized(CHANGED, CARD, false));
+        assert!(!pool_is_sized(CHANGED, place::POOL_CARD - 1, true));
+        // Not a call at all.
+        assert!(!pool_is_sized([0xCC; 5], CARD, true));
+    }
+}

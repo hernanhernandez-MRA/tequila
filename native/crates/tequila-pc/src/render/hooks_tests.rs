@@ -239,6 +239,31 @@ fn only_the_byte_of_a_yes_or_no_counts() {
     assert!(yes(1) && yes(0xffff_ff01) && !yes(0) && !yes(0x1234_5600));
 }
 
+#[test]
+fn the_logs_lines_are_spread_over_frames_and_none_is_left_out() {
+    const ALL: usize = hooks::Report::PARTS;
+    let run = |every: usize, frames: usize, spread: bool| {
+        let report = hooks::Report::default();
+        (1..=frames).map(|frame| report.parts(frame % every == 0, spread).collect::<Vec<_>>()).collect::<Vec<_>>()
+    };
+    let whole: Vec<_> = (0..ALL).collect();
+    // One part a frame, in their order, and then nothing until the next time.
+    let new = run(300, 900, true);
+    assert!(new.iter().all(|parts| parts.len() <= 1));
+    for began in [299, 599] {
+        assert_eq!(new[began..began + 300].concat(), whole);
+        assert!(new[began + ALL..began + 300].iter().all(Vec::is_empty));
+    }
+    // `LARP_PC_PACE_OPT2=0`: all of them in one frame.
+    let old = run(300, 900, false);
+    assert!(old.iter().enumerate().all(|(i, parts)| *parts == if i % 300 == 299 { whole.clone() } else { vec![] }));
+    // Due again before all of them were said (`LARP_PC_RENDER_EVERY`): the rest comes first.
+    for every in [1, 2, ALL - 1, ALL] {
+        let all = run(every, every * 5, true).concat();
+        assert_eq!(all, [whole.repeat(4), vec![0]].concat(), "{every}");
+    }
+}
+
 /// (One test: what the hooks lead to is there once in a process.)
 #[test]
 fn the_engines_calls_reach_the_recorder_and_its_own_functions_as_they_should() {

@@ -109,6 +109,12 @@ impl Opt {
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
+            // The words of the launcher; the file has `off`, `on` and `renodx`.
+            Some(i) if self.def.target == Target::Hdr => match self.def.choices[i].text {
+                "on" => "HDR10".to_owned(),
+                "renodx" => "RenoDX HDR".to_owned(),
+                _ => "Off".to_owned(),
+            },
             Some(i) => self.def.choices[i].text.to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
@@ -255,6 +261,7 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if s.is_default_value(value) {
         return Some(None);
     }
+    let value = s.choice_word(value);
     if let Some(i) = s
         .choices
         .iter()
@@ -365,7 +372,10 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        // Off, HDR10 or RenoDX HDR, by the words `larp_gpu::hdr` reads too.
+        Target::Hdr => larp_gpu::hdr::parse_mode(text).map(|mode| f64::from(mode as u8)),
+        Target::RayReconstruction if matches!(text.trim().to_ascii_lowercase().as_str(), "2" | "force" | "force on") => Some(2.0),
+        Target::RayReconstruction | Target::ScreenEffect(_) => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -390,11 +400,13 @@ fn env_value(s: &Setting, text: &str) -> Option<f64> {
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
+        | Target::NrLevel(_)
         | Target::RainFix
         | Target::PerfAlerts => None,
         Target::DrawScale => parse_scale_env(text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(text, 0.0, 1.50),
         Target::PanelScale => parse_panel_scale_env(text),
+        Target::ColorFilter => parse_scale_env(text, 0.0, 1.0),
         Target::PanelOpacity => parse_scale_env(text, 0.20, 1.0),
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(text).map(f64::from),
     }
@@ -431,11 +443,25 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => larp_gpu::sharpen::ask_mode(value.unwrap_or(0.0) as u32),
-        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        Target::RayReconstruction => {
+            larp_gpu::rr::ask_force(value == Some(2.0));
+            larp_gpu::rr::ask(value.map(|v| v != 0.0));
+        }
         // Read once, before the replacement shaders open ([`prepare_beer`]).
         Target::BeerRr => larp_gpu::rrraw::ask_beer(value == Some(1.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NrLevel(of) => {
+            use larp_game::settings::NrLevel;
+            use larp_gpu::dlss::nr::{self, Level};
+            let of = match of {
+                NrLevel::Intensity => Level::Intensity,
+                NrLevel::Structure => Level::Structure,
+                NrLevel::Tone => Level::Tone,
+                NrLevel::Skin => Level::Skin,
+            };
+            nr::ask_level(of, value);
+        }
         Target::FrameGenerator => {
             RUNNING_XESS.store(value == Some(XESS), Ordering::Relaxed);
             larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32));
@@ -457,10 +483,15 @@ fn ours(target: Target, value: Option<f64>) {
         }
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
-        Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::Hdr => larp_gpu::hdr::ask(match value {
+            Some(2.0) => larp_gpu::hdr::Mode::RenoDx,
+            Some(1.0) => larp_gpu::hdr::Mode::Hdr10,
+            _ => larp_gpu::hdr::Mode::Off,
+        }),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::ColorFilter => crate::color_filter::set(value.map(|v| v as f32)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::PanelOpacity => larp_gpu::overlay::ask_panel_opacity((value.unwrap_or(0.80) * 100.0).round() as u32),
@@ -497,12 +528,13 @@ fn ours_status(def: &Setting) -> String {
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::BeerRr => larp_gpu::rrraw::status(),
-        Target::NeuralRendering | Target::NeuralRenderingScale => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NrLevel(_) => larp_gpu::dlss::nr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
         Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
+        Target::ColorFilter => crate::color_filter::status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
         Target::FirstPerson
         | Target::FirstPersonFov
@@ -982,6 +1014,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NrLevel(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -994,6 +1027,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
             | Target::RainFix
@@ -1028,6 +1062,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NrLevel(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1040,6 +1075,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
             | Target::RainFix
@@ -2818,11 +2854,21 @@ mod tests {
         press(CONFIRM);
         assert!(larp_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, on);
+        assert!(!larp_gpu::rr::force_asked());
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = on"));
 
         press(CONFIRM);
+        press(RIGHT);
+        press(CONFIRM);
+        assert!(larp_gpu::rr::asked() && larp_gpu::rr::force_asked());
+        assert_eq!(state().as_ref().unwrap().opts[0].running, parse(def, "force on").unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = force on"));
+
+        press(CONFIRM);
+        press(LEFT);
         press(LEFT);
         press(CONFIRM);
+        assert!(!larp_gpu::rr::force_asked());
         assert!(!larp_gpu::rr::asked());
         assert_eq!(state().as_ref().unwrap().opts[0].running, off);
         assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = off"));
@@ -2831,6 +2877,14 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_variable_of_ray_reconstruction_can_force_it() {
+        let def = SETTINGS.iter().find(|s| s.target == Target::RayReconstruction).unwrap();
+        for (text, value) in [("0", Some(0.0)), ("1", Some(1.0)), ("on", Some(1.0)), ("force", Some(2.0)), (" Force on ", Some(2.0)), ("maybe", None)] {
+            assert_eq!(env_value(def, text), value, "{text}");
+        }
     }
 
     #[test]

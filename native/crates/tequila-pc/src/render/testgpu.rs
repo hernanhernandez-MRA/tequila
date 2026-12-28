@@ -50,6 +50,10 @@ impl Gpu {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
             let device = device?;
             super::cvv::tried(&device);
+            // (So that all that the tests record has it: `TEQUILA_TRAIL=1`.)
+            if std::env::var("TEQUILA_TRAIL").is_ok_and(|v| v == "1") {
+                super::trail::start(&device);
+            }
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
             Some(Gpu { device, queue })
         }

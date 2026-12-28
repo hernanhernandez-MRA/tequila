@@ -5,7 +5,7 @@
 //! and is closed, waits for a word and writes one; a queue is given lists, signals a fence and shows a picture; a fence says where its word
 //! is. Those are here. A call of any other is said once in the log, with its place in the table and who made it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 use std::sync::{Arc, Mutex};
 
 use super::engine;
@@ -72,7 +72,9 @@ pub(super) const DISPLAY: usize = 9;
 /// A method nobody was seen to call.
 pub(super) extern "system" fn missing<const KIND: usize, const PLACE: usize>(_: usize) -> i32 {
     static SAID: [[AtomicBool; 160]; KINDS.len()] = [const { [const { AtomicBool::new(false) }; 160] }; KINDS.len()];
-    if !SAID[KIND][PLACE].swap(true, Relaxed) {
+    // (Some are called every frame: they only look.)
+    let said = &SAID[KIND][PLACE];
+    if !said.load(Relaxed) && !said.swap(true, Relaxed) {
         let from = engine::called_from(BASE.load(Relaxed));
         tracing::warn!("PC renderer: the engine calls method {:#x} of a {}, which ours does not have (from +{from:#x})", PLACE * 8, KINDS[KIND]);
     }
@@ -118,12 +120,26 @@ pub(super) extern "system" fn kept(this: &Head) -> u32 {
     this.references.fetch_add(1, Relaxed) + 1
 }
 
+/// Alone in its line: the recording threads read it for each draw.
+#[repr(align(64))]
+struct Alone(AtomicU64);
+
+static FREED: Alone = Alone(AtomicU64::new(0));
+
+/// How many of the engine's objects were freed so far. While that stays the same, whatever was found at the address of one that is alive is
+/// still so: the count goes up before the memory can be anything else.
+#[inline]
+pub(super) fn freed() -> u64 {
+    FREED.0.load(Acquire)
+}
+
 /// (`T` is what begins with this head: the last one to let go of it frees it.)
 extern "system" fn let_go<T>(this: *const Head) -> u32 {
     // SAFETY: one of ours, made by [`given`] as a `T`.
     unsafe {
         let left = (*this).references.fetch_sub(1, AcqRel) - 1;
         if left == 0 {
+            FREED.0.fetch_add(1, Release);
             drop(Box::from_raw(this.cast_mut().cast::<T>()));
         }
         left
@@ -176,8 +192,13 @@ pub(super) struct List {
     /// packets there only as long as there is room: with all of it zero there is none, and it calls the method.
     console: [u64; 300],
     orders: Mutex<Vec<Order>>,
+    /// So many were in it last: the queue takes them with their memory, and the next ones get as much at once.
+    usual: AtomicUsize,
     submission: Arc<Submission>,
 }
+
+/// No more memory than for so many orders is made ahead.
+const MOST: usize = 64;
 
 static LISTS: Table<160> = Table({
     let mut f = object::<List, 160>(none!(LIST: 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15));
@@ -201,7 +222,7 @@ static LISTS: Table<160> = Table({
 
 impl List {
     fn new(kind: u32, submission: Arc<Submission>) -> List {
-        List { head: Head::new(&LISTS), kind, console: [0; 300], orders: Mutex::default(), submission }
+        List { head: Head::new(&LISTS), kind, console: [0; 300], orders: Mutex::default(), usual: AtomicUsize::new(0), submission }
     }
 
     /// The list at an address the engine has for one, if it is ours.
@@ -214,11 +235,19 @@ impl List {
     }
 
     pub(super) fn put(&self, order: Order) {
-        lock(&self.orders).push(order);
+        let mut orders = lock(&self.orders);
+        if orders.capacity() == 0 {
+            orders.reserve(self.usual.load(Relaxed));
+        }
+        orders.push(order);
     }
 
     fn take(&self) -> Vec<Order> {
-        std::mem::take(&mut *lock(&self.orders))
+        let orders = std::mem::take(&mut *lock(&self.orders));
+        if !orders.is_empty() {
+            self.usual.store(orders.len().min(MOST), Relaxed);
+        }
+        orders
     }
 }
 

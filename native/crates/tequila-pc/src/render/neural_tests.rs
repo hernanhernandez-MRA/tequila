@@ -312,6 +312,84 @@ fn several_passes_work_on_one_picture() {
     unsafe { gpu.device.GetDeviceRemovedReason() }.expect("the device");
 }
 
+/// Each value of the menus' rows for the model is taken, and what it does to a picture; for F1's styles and presets it is only said.
+/// `TEQUILA_NR_DIRECT`: Darner's file.
+#[test]
+#[ignore = "needs a card and a driver that have it, and the file"]
+fn every_level_of_the_menu_is_taken() {
+    let gpu = Gpu::get().expect("a card");
+    println!("NGX: {:?}", super::super::dlss::prepare(&gpu.device, &folders()));
+    let &(ngx, able) = CORE.get().expect("the driver's part");
+    let direct = std::env::var_os("TEQUILA_NR_DIRECT").map(|file| neural_direct::get(&gpu.device, Some(file.into())).expect("the library itself"));
+    let size = [1280, 720];
+    // Soft shapes in the color of skin, with a grain, light on one side.
+    let picture = filled(&gpu, size, PROXY, |x, y| {
+        let grain = (x.wrapping_mul(73) ^ y.wrapping_mul(151)).wrapping_mul(2_654_435_761) >> 28;
+        let light = 40 + x * 150 / 1280 + if (x / 160 + y / 120) % 2 == 0 { 40 } else { 0 } + grain;
+        light | (light * 3 / 4) << 8 | (light * 3 / 5) << 16 | 0xff00_0000
+    });
+    let out = written(&gpu.device, size, PROXY).unwrap();
+    let depth = written(&gpu.device, size, DXGI_FORMAT_R32_FLOAT).unwrap();
+    let vectors = written(&gpu.device, size, DXGI_FORMAT_R16G16_FLOAT).unwrap();
+    let said = Said { render: size, vectors_size: size, vectors_scale: [1.0; 2], jitter: [0.0; 2], reset: true, planes: [0.1, 1000.0], fov: 1.0, inverted: true, vectors_jittered: false };
+    let inputs = Inputs { copies: Arc::new(Copies { depth, vectors, of: Default::default() }), said };
+    let make = || {
+        let mut feature = Err(String::new());
+        gpu.run(|l| feature = Feature::new(ngx, direct, l, size));
+        feature.map_err(|said| why_not(able, ngx, &said))
+    };
+    let works = |feature: &Feature| {
+        for _ in 0..3 {
+            let mut done = Err(String::new());
+            // SAFETY: an open list; all live until it has run.
+            gpu.run(|l| unsafe {
+                turn(l, &[&out], Lie::Home, Lie::Written);
+                done = feature.evaluate(l, &picture, &out, size, &inputs, true);
+                turn(l, &[&out], Lie::Written, Lie::Home);
+            });
+            done?;
+        }
+        Ok::<_, String>(read(&gpu, &out, size))
+    };
+    // The mean difference of a color, of 255.
+    let far = |a: &[u32], b: &[u32]| {
+        let of = |a: u32, b: u32| [0, 8, 16].map(|at| (a >> at & 255).abs_diff(b >> at & 255)).iter().sum::<u32>();
+        a.iter().zip(b).map(|(&a, &b)| u64::from(of(a, b))).sum::<u64>() as f64 / (a.len() * 3) as f64
+    };
+    configure(DEFAULTS);
+    let of_levels = [NrLevel::Intensity, NrLevel::Structure, NrLevel::Tone, NrLevel::Skin];
+    of_levels.iter().for_each(|&of| ask_level(of, None));
+    let feature = make().expect("the model");
+    let (plain, usual) = (read(&gpu, &picture, size), works(&feature).expect("a picture"));
+    println!("as it was: {:.2} from the picture; the same again: {:.2}", far(&plain, &usual), far(&usual, &works(&feature).unwrap()));
+    for of in of_levels {
+        let row = larp_game::settings::SETTINGS.iter().find(|s| s.target == larp_game::settings::Target::NrLevel(of)).unwrap();
+        let mut told = Vec::new();
+        for choice in row.choices {
+            ask_level(of, Some(choice.value as f32));
+            let now = works(&feature).unwrap_or_else(|e| panic!("{} = {}: {e}", row.key, choice.text));
+            assert!(now.iter().any(|&t| t & 0xff_ffff != 0), "{} = {}: black", row.key, choice.text);
+            told.push(format!("{} {:.2}/{:.2}", choice.text, far(&plain, &now), far(&usual, &now)));
+        }
+        ask_level(of, None);
+        println!("{} (from the picture / from as it was): {}", row.key, told.join(", "));
+    }
+    assert!(far(&usual, &works(&feature).unwrap()) < 0.5, "back to as it was");
+    drop(feature);
+    for n in 0..4 {
+        for (what, options) in [("style", Options { style: n, ..DEFAULTS }), ("preset", Options { preset: n, ..DEFAULTS })] {
+            configure(options);
+            match make().and_then(|feature| works(&feature)) {
+                Ok(now) => println!("{what} {n}: {:.2} from as it was", far(&usual, &now)),
+                Err(said) => println!("{what} {n}: refused, {said}"),
+            }
+        }
+    }
+    configure(DEFAULTS);
+    // SAFETY: a plain question.
+    unsafe { gpu.device.GetDeviceRemovedReason() }.expect("the device");
+}
+
 /// Darner's file called past NGX, picture after picture for `TEQUILA_NR_SECONDS` (120): without Streamline Darner's own renderer lost the card's device
 /// with it within half a minute. `TEQUILA_NR_DIRECT`: the file.
 #[test]

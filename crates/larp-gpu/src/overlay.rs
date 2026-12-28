@@ -20,6 +20,7 @@
 pub mod advisor;
 mod canvas;
 mod font;
+mod minibar;
 mod pagefile;
 pub mod perf;
 mod tequila_perf;
@@ -1654,6 +1655,8 @@ mod copy {
                 continue;
             };
             match place {
+                // (In another corner it is in no alert's way.)
+                Place::Corner if super::minibar::corner() != [false; 2] => {}
                 Place::Corner => (room.corner_right, room.corner_bottom) = (x + w, y + h),
                 Place::Top => room.top_bottom = y + h,
                 Place::Alert | Place::Middle => {}
@@ -1900,7 +1903,10 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert)),
+            Place::Corner => {
+                let top = corner_y(width, height, f.Width, f.Height, inset, room.reserve_alert);
+                super::minibar::place(super::minibar::corner(), [width, height], [f.Width, f.Height], inset, top)
+            }
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Alert => alert_at(width, height, room, f.Width, f.Height, inset).map(|(_, x, y)| (x, y))?,
         };

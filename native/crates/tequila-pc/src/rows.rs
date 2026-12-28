@@ -1,4 +1,4 @@
-//! The rows "Memory" and "Advanced" of the imported menu, by their keys there: what the native program does with each (`docs/F1_MENU.md`).
+//! Live settings and fixed rows of the imported menu, indexed by their keys in `docs/F1_MENU.md`.
 //!
 //! The menu asks [`about`] whether a row can be changed, and calls [`set`] with Darner's key and value. Only rows that change something here take one: the
 //! others say why not, so that none pretends to work. At the start the same come from the environment ([`begins`]), under the names in [`ROWS`].
@@ -47,6 +47,7 @@ pub static ROWS: &[Row] = &[
     now("what_limits_fps", "LARP_WHAT_LIMITS_FPS", &["0", "1"]),
     now("advisor", "LARP_ADVISOR", &["1", "0"]),
     now("fps_line", "LARP_FPS_LINE", &["0", "1"]),
+    now("fog_filter", "LARP_FOG_FILTER", &["0", "1"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -134,6 +135,7 @@ pub fn set(key: &str, value: &str) -> bool {
             crate::panels::changed();
         }
         "advisor" => ADVICE.store(on, Relaxed),
+        "fog_filter" => render::smooth::ask_fog(on),
         "fps_line" => {
             FPS_LINE.store(on, Relaxed);
             crate::panels::changed();
@@ -166,13 +168,35 @@ pub(crate) fn turn_limits() {
     set("what_limits_fps", if limits() { "0" } else { "1" });
 }
 
-/// Before the card, the sound and the system: the rows as the environment has them, else as they are by themselves. The title's program is at `base`.
-pub(crate) fn begins(base: usize, bytes: usize) {
+/// What the menu's file, `text`, keeps for the fog filter: the last line for it that says something. Nothing: neither on nor off.
+fn fog_kept(text: &str) -> Option<&'static str> {
+    let lines = text.trim_start_matches('\u{feff}').lines().filter_map(|line| line.split_once('='));
+    let (_, value) = lines.map(|(key, value)| (key.trim(), value.trim())).filter(|(key, value)| *key == "fog_filter" && !value.is_empty()).last()?;
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "on" | "true" | "yes" => Some("1"),
+        "0" | "off" | "false" | "no" => Some("0"),
+        _ => {
+            tracing::warn!("menu: fog_filter = {value} is neither on nor off");
+            None
+        }
+    }
+}
+
+/// The fog filter at the start: as `asked` by the environment, else as the menu's file `kept` it. Nothing: off, as it is by itself.
+fn fog_at_start(asked: Option<String>, kept: impl FnOnce() -> String) -> Option<String> {
+    asked.filter(|text| !text.trim().is_empty()).or_else(|| fog_kept(&kept()).map(str::to_owned))
+}
+
+/// Before the card, the sound and the system: the rows as the environment has them, else as they are by themselves. The title's program is at `base`;
+/// `menu` is the file of the menu's own choices.
+pub(crate) fn begins(base: usize, bytes: usize, menu: &std::path::Path) {
     let _ = TITLE.set((base, bytes));
     for row in ROWS {
         let (Some(var), Does::Now(values)) = (row.var, row.does) else { continue };
+        let var = crate::settings::variable(var);
         // (Tequila's own name for this one is another than the menu's.)
         let asked = std::env::var(var).ok().or_else(|| (row.key == "audio_heap_lock").then(|| std::env::var("LARP_AUDIO_LOCK").ok()).flatten());
+        let asked = if row.key == "fog_filter" { fog_at_start(asked, || larp_core::text::read(menu).unwrap_or_default()) } else { asked };
         if let Some(asked) = asked.as_deref().filter(|text| !set(row.key, text)) {
             tracing::warn!("{var}={asked}: it has to be one of {}", values.join(", "));
         } else if asked.is_some() {
@@ -198,6 +222,29 @@ mod tests {
         assert!(!limits() && is("what_limits_fps") == Some("0"));
         assert!(set("card_budget", " 7168 ") && set("card_budget", "0") && !set("card_budget", "much") && set("card_budget", ""));
         assert!(!set("relay", "2") && is("relay").is_none() && !set("what", "1"));
+    }
+
+    #[test]
+    fn the_fog_filter_kept_in_the_menu_counts_at_the_start() {
+        for on in ["1", "on", "TRUE", " yes "] {
+            assert_eq!(fog_kept(&format!("language = de\r\nfog_filter = {on}\r\n")), Some("1"), "{on}");
+        }
+        for off in ["0", "Off", "false", "no"] {
+            assert_eq!(fog_kept(&format!("\u{feff}fog_filter={off}")), Some("0"), "{off}");
+        }
+        assert_eq!(["", "fog_filter =", "fog_filter = 2", "+fog_filter = 1", "fog_filter_2 = 1"].map(fog_kept), [None; 5]);
+        assert_eq!(fog_kept("fog_filter = 1\nfog_filter = 0"), Some("0"));
+    }
+
+    #[test]
+    fn the_environment_goes_before_the_menus_file_for_the_fog_filter() {
+        let at_start = |asked: Option<&str>, kept: &str| fog_at_start(asked.map(str::to_owned), || kept.to_owned());
+        assert_eq!(at_start(None, ""), None, "off by itself");
+        assert_eq!(at_start(None, "fog_filter = on").as_deref(), Some("1"));
+        assert_eq!(at_start(Some(" "), "fog_filter = 1").as_deref(), Some("1"), "empty is not set");
+        assert_eq!(at_start(Some("0"), "fog_filter = 1").as_deref(), Some("0"));
+        assert_eq!(at_start(Some("1"), "fog_filter = 0").as_deref(), Some("1"));
+        assert!(matches!(about("fog_filter").unwrap().does, Does::Now(["0", "1"])));
     }
 
     #[test]

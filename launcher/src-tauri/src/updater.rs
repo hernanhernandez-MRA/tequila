@@ -119,8 +119,29 @@ impl Ord for SemVer {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => self.pre.cmp(&other.pre),
+                (false, false) => compare_pre(&self.pre, &other.pre),
             })
+    }
+}
+
+/// The parts after the `-` one by one, numbers as numbers: `marc.4` is before `marc.10`.
+fn compare_pre(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.split('.'), b.split('.'));
+    loop {
+        let order = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, _) => Ordering::Less,
+            (_, None) => Ordering::Greater,
+            (Some(a), Some(b)) => match (a.parse::<u64>(), b.parse::<u64>()) {
+                (Ok(a), Ok(b)) => a.cmp(&b),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => a.cmp(b),
+            },
+        };
+        if order.is_ne() {
+            return order;
+        }
     }
 }
 
@@ -283,7 +304,7 @@ pub fn check() -> Result<UpdateInfo> {
             latest_version: CURRENT_VERSION.to_owned(),
             update_available: false,
             release_name: format!("TEQUILA v{CURRENT_VERSION}"),
-            release_url: "https://github.com/skuza-oss/vodka".to_owned(),
+            release_url: "https://github.com/recompdev/tequila".to_owned(),
             notes: "Standalone Tequila community build (auto-update repository not configured).".to_owned(),
             asset_url: None,
             asset_size: None,
@@ -333,7 +354,7 @@ fn github_release_tag<'a>(repo: &str, url: &'a Url) -> Option<&'a str> {
     Some(tag)
 }
 
-// Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+// Adapted from VK v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 // Pin both downloads to the same tag. The normal SHA-256 check is mandatory
 // even when the REST API could not supply asset metadata.
 fn github_page_info(page: Response) -> Result<UpdateInfo> {
@@ -860,7 +881,7 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut launcher_bytes: Option<Vec<u8>> = None;
-    let mut installed_vodka_exe = false;
+    let mut installed_tequila_exe = false;
 
     for i in 0..archive.len() {
         let mut member = archive.by_index(i).context("Reading ZIP entry")?;
@@ -896,7 +917,7 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
             launcher_bytes = Some(bytes);
         } else {
             if rel == Path::new("tequila.exe") {
-                installed_vodka_exe = true;
+                installed_tequila_exe = true;
             }
             entries.push((rel, bytes));
         }
@@ -959,10 +980,10 @@ fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u
         fs::remove_file(install_dir.join(rel))?;
     }
     File::create(install_dir.join(JOURNAL).join("complete"))?.sync_all()?;
-    Ok((launcher_bytes, installed_vodka_exe))
+    Ok((launcher_bytes, installed_tequila_exe))
 }
 
-/// Download, SHA-256 verify, extract, self-replace, and relaunch VODKA from the latest GitHub Release.
+/// Download, SHA-256 verify, extract, self-replace, and relaunch VK from the latest GitHub Release.
 pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
     let info = check()?;
     if !info.update_available {
@@ -1189,6 +1210,8 @@ mod tests {
         assert!(is_newer("0.1.1", "0.2.0"));
         assert!(is_newer("0.1.1", "v0.2.0"));
         assert!(is_newer("0.2.9", "0.2.10"));
+        assert!(is_newer("0.7.2-marc.9", "0.7.2-marc.10"));
+        assert!(is_newer("0.7.2-marc.10", "0.7.2"));
         assert!(is_newer("0.2.0-beta.1", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.2.0"));
         assert!(!is_newer("0.2.0", "0.1.9"));
@@ -1481,17 +1504,17 @@ mod tests {
     #[test]
     fn allowed_github_hosts_rejects_untrusted_urls() {
         assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
+            "https://github.com/recompdev/tequila/releases/download/v0.2.0/tequila-win64.zip"
         ));
         assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
+            "https://objects.githubusercontent.com/abc/tequila-win64.zip"
         ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
+        assert!(!allowed_update_url("http://github.com/recompdev/tequila"));
         assert!(allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
         ));
         assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
+        assert!(!allowed_update_url("https://evil.example.com/tequila-win64.zip"));
     }
 
     /// Network: `cargo test -- --ignored github_release_is_usable`.

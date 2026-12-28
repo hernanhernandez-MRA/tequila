@@ -18,6 +18,34 @@ const RESTLESS: u32 = 120;
 
 const SHARDS: usize = 64;
 
+#[repr(align(64))]
+struct Pad<T>(T);
+
+/// Keep independent writers off one another's cache lines.
+enum Shards<T> {
+    Padded(Box<[Pad<Mutex<T>>]>),
+    Packed(Box<[Mutex<T>]>),
+}
+
+impl<T: Default> Shards<T> {
+    fn new(padded: bool) -> Self {
+        if padded {
+            Self::Padded((0..SHARDS).map(|_| Pad(Mutex::default())).collect())
+        } else {
+            Self::Packed((0..SHARDS).map(|_| Mutex::default()).collect())
+        }
+    }
+
+    #[inline]
+    fn at(&self, place: u32) -> &Mutex<T> {
+        let i = place as usize % SHARDS;
+        match self {
+            Self::Padded(all) => &all[i].0,
+            Self::Packed(all) => &all[i],
+        }
+    }
+}
+
 pub(crate) struct Places {
     /// The sum of the words each place's own view is made from (0: it has none).
     from: Box<[AtomicU64]>,
@@ -26,9 +54,9 @@ pub(crate) struct Places {
     /// The frame in which a place got other words than it had (0: never).
     changed: Box<[AtomicU32]>,
     /// Who borrows the slot of which place. `from` and `of` change under the lock of the lender's shard.
-    lent: Box<[Mutex<Map<u32, Vec<u32>>>]>,
+    lent: Shards<Map<u32, Vec<u32>>>,
     /// Whoever writes a view of its own for a place that may borrow, or its words, holds its lock. (Taken before the one above.)
-    making: Box<[Mutex<()>]>,
+    making: Shards<()>,
     frame: AtomicU32,
 }
 
@@ -38,12 +66,13 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Places {
     pub(crate) fn new(count: u32) -> Places {
+        let padded = super::dlss_inputs::says("LARP_PC_PLACES_OPT");
         Places {
             from: (0..count).map(|_| AtomicU64::new(0)).collect(),
             of: (0..count).map(|_| AtomicU32::new(0)).collect(),
             changed: (0..count).map(|_| AtomicU32::new(0)).collect(),
-            lent: (0..SHARDS).map(|_| Mutex::default()).collect(),
-            making: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            lent: Shards::new(padded),
+            making: Shards::new(padded),
             frame: AtomicU32::new(1),
         }
     }
@@ -59,11 +88,24 @@ impl Places {
 
     /// Nobody else writes a view or words for `place` until this is dropped.
     pub(crate) fn making(&self, place: u32) -> MutexGuard<'_, ()> {
-        lock(&self.making[place as usize % SHARDS])
+        lock(self.making.at(place))
     }
 
     fn lent(&self, lender: u32) -> MutexGuard<'_, Map<u32, Vec<u32>>> {
-        lock(&self.lent[lender as usize % SHARDS])
+        lock(self.lent.at(lender))
+    }
+
+    /// Read-only check that `place` already borrows `lender`'s slot for these same words, without touching any lock or state.
+    pub(crate) fn still_borrows(&self, place: u32, lender: u32, sum: u64) -> bool {
+        let Some(from) = self.from.get(lender as usize) else { return false };
+        let Some(of) = self.of.get(place as usize) else { return false };
+        let changed = self.changed[lender as usize].load(Relaxed);
+        place != lender
+            && sum != 0
+            && of.load(Acquire) == lender + 1
+            && from.load(Acquire) == sum
+            && (changed == 0 || self.frame.load(Relaxed).wrapping_sub(changed) >= RESTLESS)
+            && of.load(Acquire) == lender + 1
     }
 
     /// `place` holds words with this sum, a copy of what was once written to `lender`: it borrows that one's slot, if the view there is made
@@ -143,6 +185,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn padded_locks_start_on_separate_cache_lines() {
+        fn check<T: Default>() {
+            let shards = Shards::<T>::new(true);
+            for i in 0..SHARDS as u32 {
+                let address = std::ptr::from_ref(shards.at(i)).addr();
+                assert_eq!(address % 64, 0);
+                assert_ne!(address, std::ptr::from_ref(shards.at(i + 1)).addr());
+            }
+        }
+        check::<()>();
+        check::<Map<u32, Vec<u32>>>();
+    }
+
+    #[test]
     fn a_place_borrows_only_what_it_holds_a_copy_of() {
         let p = Places::new(16);
         // Nothing is known of a place nobody spoke of, whatever words it once had.
@@ -216,7 +272,7 @@ mod tests {
         for place in 0..4096u32 {
             assert_eq!(shows[p.of(place) as usize].load(Relaxed), holds[place as usize].load(Relaxed), "place {place}");
         }
-        let lent: usize = p.lent.iter().map(|l| lock(l).values().map(Vec::len).sum::<usize>()).sum();
+        let lent: usize = (0..SHARDS as u32).map(|i| p.lent(i).values().map(Vec::len).sum::<usize>()).sum();
         assert_eq!(lent, (0..4096).filter(|&place| p.of(place) != place).count());
     }
 }

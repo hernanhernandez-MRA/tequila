@@ -329,10 +329,9 @@ mod tests {
     /// index out word, rdi is the record pointer or null, eax is its index.
     #[test]
     fn full_pool_returns_none_record_and_thread_scratch() {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn VirtualAlloc(at: *const u8, bytes: usize, kind: u32, protect: u32) -> *mut u8;
-        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc,
+        };
         static NONE_INDEX: u32 = 77;
         let stub = taken_stub(
             pool_full as *const () as usize,
@@ -350,7 +349,13 @@ mod tests {
         // SAFETY: our code in a fresh executable page, called with the
         // signature the wrapper is written for.
         let run: extern "system" fn(*mut u32, usize, u32) -> usize = unsafe {
-            let page = VirtualAlloc(std::ptr::null(), 4096, 0x3000, 0x40);
+            let page = VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+            .cast::<u8>();
             assert!(!page.is_null());
             std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len());
             std::mem::transmute(page)

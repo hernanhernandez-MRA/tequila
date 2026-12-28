@@ -94,6 +94,7 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
     if let Err(why) = unsafe { device.GetDeviceRemovedReason() } {
         let _ = write!(text, "; the card's device is gone: {why} ({:#010x})", why.code().0);
     }
+    text += super::trail::stopped();
     if watched() {
         text += &fault(device);
     }
@@ -140,6 +141,7 @@ fn lists_of(device: &ID3D12Device) -> String {
     unsafe {
         let Ok(crumbs) = kept.GetAutoBreadcrumbsOutput() else { return text };
         let lists = lists();
+        let mut waiting = 0;
         let mut node = crumbs.pHeadAutoBreadcrumbNode;
         while let Some(n) = node.as_ref() {
             node = n.pNext;
@@ -151,13 +153,44 @@ fn lists_of(device: &ID3D12Device) -> String {
             }
             let names = names.map_or(&[][..], |names| names);
             if done == 0 || done >= n.BreadcrumbCount as usize || n.pCommandHistory.is_null() {
+                waiting += u32::from(done == 0 && n.BreadcrumbCount != 0);
                 continue;
             }
             let history = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
             let _ = write!(text, "; a list stopped at command {done} of {}: {}", history.len(), at(history, names, done));
         }
+        if waiting != 0 {
+            let _ = write!(text, "; {waiting} lists with no command done");
+        }
     }
     text
+}
+
+// Darner 667a533 (GPL-3.0-or-later). A fault on AMD can point into the
+// descriptor address range even for a descriptor index beyond the last slot.
+pub(super) fn beside(va: u64, heaps: &[(u64, u64, u32, &str)]) -> Option<String> {
+    let mut all = Vec::new();
+    for &(from, step, count, what) in heaps {
+        if from >> 32 == 0 || from >> 32 != va >> 32 || step == 0 {
+            continue;
+        }
+        all.push(match va.checked_sub(from) {
+            None => format!("{:#x} bytes before the heap of {what}", from - va),
+            Some(at) if at / step < count.into() => format!("in the heap of {what}, place {}", at / step),
+            Some(at) => format!("behind the end of the heap of {what}, as place {} of {count}", at / step),
+        });
+    }
+    (!all.is_empty()).then(|| all.join("; "))
+}
+
+#[test]
+fn faults_are_relative_to_the_heap_in_the_same_address_range() {
+    let base = 0x1234_0000_1000;
+    let heaps = [(base, 32, 64, "views"), (base, 0, 1, "absent")];
+    assert_eq!(beside(base - 16, &heaps).unwrap(), "0x10 bytes before the heap of views");
+    assert_eq!(beside(base + 45, &heaps).unwrap(), "in the heap of views, place 1");
+    assert!(beside(base + 2048, &heaps).unwrap().contains("place 64 of 64"));
+    assert!(beside(0, &heaps).is_none() && beside(base + (1 << 32), &heaps).is_none());
 }
 
 /// The work between the barriers around command `done`, which may all have been under way: nothing there waits for another.

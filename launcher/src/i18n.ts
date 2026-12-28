@@ -1,5 +1,5 @@
-// Launcher translations, adapted from VODKA 0.8.1 (launcher/src/i18n.ts, GPL-3.0).
-// The key is the English text itself. VODKA's catalogs (locales/*.ts) are kept
+// Launcher translations, adapted from VK 0.8.1 (launcher/src/i18n.ts, GPL-3.0).
+// The key is the English text itself. VK's catalogs (locales/*.ts) are kept
 // as shipped; Tequila-only texts live in locales/tequila/*.ts and win on clashes.
 // The launcher renders plain English HTML; translateDom() swaps text nodes and a
 // few attributes for their translation, so main.ts does not need t() everywhere.

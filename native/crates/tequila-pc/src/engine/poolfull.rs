@@ -458,23 +458,9 @@ mod tests {
     #[cfg(windows)]
     mod run {
         use super::*;
-        use std::ffi::c_void;
-
-        const MEM_COMMIT: u32 = 0x1000;
-        const MEM_RESERVE: u32 = 0x2000;
-        const MEM_RELEASE: u32 = 0x8000;
-        const PAGE_EXECUTE_READWRITE: u32 = 0x40;
-
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn VirtualAlloc(
-                address: *const c_void,
-                size: usize,
-                kind: u32,
-                protect: u32,
-            ) -> *mut c_void;
-            fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32;
-        }
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
 
         /// The pool header the take reads, as words: storage, stride and
         /// count, elements in use, a word the take does not read, the head,

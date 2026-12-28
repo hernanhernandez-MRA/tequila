@@ -24,7 +24,7 @@
 //! uses it. From Tequila (`crates/larp-hle/src/repairguard.rs`); its
 //! `LARP_TEST_REPAIR_MS`, a tool to see the jump, is not here.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 

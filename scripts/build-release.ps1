@@ -22,9 +22,12 @@ How the programs are linked: fat, as every published build is, or thin, which ta
 the better part of an hour and is for trying the package only. The closing line names it.
 .PARAMETER PipelineList
 A list of the engine's pipelines for tequila.exe to carry (apps/larp/src/native/list.rs), made with
-"tequila pipeline-list <file> --carry --from <render.pipelines>". With it a player's first native session has
+"tequila pipeline-list --carry <file> <render.pipelines>". With it a player's first native session has
 them compiled before play; without it only those that need no list, and the first session stutters. It
 holds hashes of the game's programs and states, none of the programs. Defaults to TEQUILA_NATIVE_LIST.
+.PARAMETER BuildId
+Explicit build ID (<commit12>-<yyyyMMddHHmmss>) to stamp in build mode or require in -SkipBuild mode.
+When omitted, build mode generates a fresh UTC timestamp and -SkipBuild accepts any ID matching HEAD.
 .PARAMETER SkipBuild
 Packages existing builds. All must carry a build ID of the current commit, from the same run
 of this script.
@@ -41,6 +44,7 @@ param(
     [string]$D3D12Core = $env:TEQUILA_D3D12CORE,
     [ValidateSet('fat', 'thin')][string]$Lto = 'fat',
     [string]$PipelineList = $env:TEQUILA_NATIVE_LIST,
+    [string]$BuildId = '',
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
@@ -141,7 +145,11 @@ function Invoke-Build([string]$Dir, [hashtable]$Env, [scriptblock]$Command) {
     } finally {
         Pop-Location
         foreach ($name in $previous.Keys) {
-            [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            if ($null -eq $previous[$name]) {
+                Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+            }
         }
     }
 }
@@ -234,6 +242,10 @@ $nativeFiles = [ordered]@{
     'native/D3D12/D3D12Core.dll' = $D3D12Core
 }
 
+if ($BuildId -and ($BuildId -notmatch '^[0-9a-f]{12}-[0-9]{14}$' -or -not $BuildId.StartsWith($commit.Substring(0, 12) + '-'))) {
+    throw "BuildId '$BuildId' must match '$($commit.Substring(0, 12))-<yyyyMMddHHmmss>'."
+}
+
 if ($SkipBuild) {
     foreach ($path in @($exe, $launcherExe) + @($nativeFiles.Values)) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -244,9 +256,12 @@ if ($SkipBuild) {
     if ($ids.Count -ne 1 -or -not $ids[0].StartsWith($commit.Substring(0, 12) + '-')) {
         throw "'$exe' was not built by this script from commit $($commit.Substring(0, 12)). Run without -SkipBuild."
     }
+    if ($BuildId -and $ids[0] -ne $BuildId) {
+        throw "'$exe' has build ID $($ids[0]), expected $BuildId. Refusing to package a stale or foreign build."
+    }
     $buildId = $ids[0]
 } else {
-    $buildId = $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+    $buildId = if ($BuildId) { $BuildId } else { $commit.Substring(0, 12) + '-' + (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss') }
     $dxc = Find-Dxc
     & $dxc -help | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "DXC failed to start at '$dxc'." }
@@ -450,7 +465,7 @@ $makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
 $rootFiles = @('tequila.exe', 'tequila-launcher.exe', 'LICENSE', 'ATTRIBUTION.md', 'README.md', 'CHANGELOG.md')
 $subfolders = @{
     'scripts' = '^get-runtimes\.ps1$'
-    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus)-LICENSE)\.txt$'
+    'licenses' = '^(D3D12MA-(LICENSE|NOTICES)|VI-Ultrawide-CREDITS|(D3D12|libdeflate|opus|RenoDX)-LICENSE)\.txt$'
     'native' = '^(tequila_native\.dll|tequila-native\.exe)$'
     'shader-replace' = '^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 }
@@ -465,6 +480,7 @@ $copies = [ordered]@{
     'licenses/VI-Ultrawide-CREDITS.txt' = 'crates\larp-ultrawide\CREDITS.txt'
     'licenses/libdeflate-LICENSE.txt' = 'native\third-party\libdeflate-1.27\COPYING'
     'licenses/opus-LICENSE.txt' = 'native\third-party\opus-1.5.2\COPYING'
+    'licenses/RenoDX-LICENSE.txt' = 'third-party\renodx\LICENSE'
 }
 
 # A release folder where someone installed runtimes or copied personal data is in use.
@@ -631,12 +647,9 @@ try {
 
     $setup = $null
     if ($makensis) {
-        # The legacy template hardcodes its registry key, shortcuts and finish action.
-        # Adapt a staged copy so the installer always points at the packaged launcher.
-        $template = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'vodka-setup.nsi')
+        $template = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'tequila-setup.nsi')
         $nsi = Join-Path $stage 'tequila-setup.nsi'
-        $installer = $template.Replace('VODKA', 'TEQUILA').Replace('vodka', 'tequila').Replace('skuza-oss', 'recompdev')
-        Set-Content -LiteralPath $nsi -Value $installer -Encoding UTF8
+        Set-Content -LiteralPath $nsi -Value $template -Encoding UTF8
         $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
         $setup = Join-Path $stage $setupName
         # Derive the uninstaller from the ZIP allowlist. User scripts and

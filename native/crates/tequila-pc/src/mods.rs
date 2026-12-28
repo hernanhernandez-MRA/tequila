@@ -23,22 +23,34 @@
 //! to that host, which loads them itself once it has loaded; if it fails to
 //! load, they are loaded here as without it.
 //!
+//! Homestead goes first, and the others wait until it has found the game ([`homestead`]; `TEQUILA_HOMESTEAD_START=0` turns that off).
+//!
 //! With a mod loaded, our changes to how the engine's threads wait and wake are left out ([`JOB_HOOKS`]): most `.asi` mods clash with them, as Tequila's
 //! testers found (0.4.3). `LARP_MODS_KEEP_JOB_HOOKS=1` keeps them, and so does a switch of theirs that the player sets for that one;
 //! `LARP_MODS_DISABLE_JOB_HOOKS=<name>,..` leaves out only those, to find the one that clashes.
 //!
 //! The game's program is there already when a mod loads. If one changes a place in it that we change too, ours finds other bytes there and the game does
-//! not start: then [`blamed`] names the mods.
+//! not start: then [`blamed`] names the proxies and the mods.
 //! Classic proxy and VISE compatibility adapted from Ememas07/tequila (GPL-3.0-or-later).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+mod homestead;
 mod host_name;
+pub(crate) mod truekeys;
 
-/// Those that were loaded, by their files' names, and those left to a plugin host.
-static LOADED: OnceLock<Vec<String>> = OnceLock::new();
+/// What was loaded, by the files' names.
+#[derive(Default)]
+struct Loaded {
+    /// Of [`ROOT_PROXIES`].
+    proxies: Vec<String>,
+    /// From the mods folders, with those left to a plugin host.
+    mods: Vec<String>,
+}
+
+static LOADED: OnceLock<Loaded> = OnceLock::new();
 
 /// Plugin hosts that load the `.asi` files beside them themselves.
 const ASI_HOSTS: &[&str] = &["vicehook.dll"];
@@ -151,9 +163,50 @@ fn add_dll_dir(dir: &Path) {
 #[cfg(not(windows))]
 fn add_dll_dir(_dir: &Path) {}
 
+/// Use the original title's imports. The Windows-facing table omits GameInput.
+fn gameinput_rva(imports: &[larp_pe::ImportModule], size: u32) -> Option<u32> {
+    let slot = imports.iter()
+        .filter(|module| module.dll.eq_ignore_ascii_case("gameinput.dll"))
+        .flat_map(|module| &module.entries)
+        .find(|entry| entry.symbol == larp_pe::ImportSymbol::Ordinal(1))?
+        .iat_slot_rva;
+    (slot != 0 && slot.is_multiple_of(8) && slot.checked_add(8)? <= size).then_some(slot)
+}
+
+/// A mod can chain GameInputCreate in its DLL initializer, before system::install.
+/// Resolve and bind it once, without touching the IAT when no library is loaded.
+#[cfg(windows)]
+fn prepare_gameinput() {
+    let Some(own) = crate::system::program::own() else { return };
+    if blake3::Hash::from_bytes(own.hash).to_hex().as_str() != crate::title::BUILD {
+        tracing::warn!("mods: skipping GameInput binding for an unknown title build");
+        return;
+    }
+    let info = &own.info;
+    let Some(rva) = gameinput_rva(&info.imports, info.size_of_image) else {
+        tracing::warn!("mods: no valid GameInput.dll ordinal 1 import in the title");
+        return;
+    };
+    let base = process_base();
+    if base == 0 || !info.sections.iter().any(|section| {
+        section.characteristics & 0x4000_0000 != 0 && rva >= section.rva
+            && section.rva.checked_add(section.virtual_size).is_some_and(|end| rva + 8 <= end)
+    }) {
+        tracing::warn!("mods: GameInput import outside a readable title section");
+        return;
+    }
+    // SAFETY: the verified program's aligned import lies in its mapped data,
+    // before the first library is loaded and before the title starts.
+    if let Err(error) = unsafe { tequila_input::bind_gameinput((base + rva as usize) as *mut usize) } {
+        tracing::warn!(%error, "mods: could not bind GameInput before loading mods");
+    }
+}
+
 #[cfg(windows)]
 fn load_library_ex(path: &Path, compat: bool) -> Result<(), u32> {
     use std::os::windows::ffi::OsStrExt;
+    static GAMEINPUT: std::sync::Once = std::sync::Once::new();
+    GAMEINPUT.call_once(prepare_gameinput);
     const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
     const LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: u32 = 0x0000_1000;
     const LOAD_LIBRARY_SEARCH_USER_DIRS: u32 = 0x0000_0400;
@@ -236,6 +289,7 @@ fn patch_pe_header_bytes(head: &mut [u8], original_size_of_image: u32, original_
 /// (leaving `AddressOfEntryPoint` untouched) so `.pcdata` stays inside the
 /// advertised image bounds after mod loaders finish scanning.
 /// Ported from Ememas07/tequila PR #66 (`411b8f3`, GPL-3.0-or-later).
+#[cfg(test)]
 fn patch_pe_size_of_image_bytes(head: &mut [u8], size_of_image: u32) -> Result<(), String> {
     let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
     let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
@@ -275,19 +329,37 @@ fn patch_pe_header_compat(_base: usize, _original_size_of_image: u32, _original_
 
 #[cfg(windows)]
 fn patch_pe_size_of_image(base: usize, size_of_image: u32) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    if base == 0 {
+        return Err("null module base".into());
+    }
+    // Validate offsets via immutable reads before changing page protection.
+    // SAFETY: first page of the mapped main module image.
+    let size_off = unsafe {
+        let head = std::slice::from_raw_parts(base as *const u8, 0x1000);
+        let e_lfanew = u32::from_le_bytes(head.get(0x3c..0x40).ok_or("header too small")?.try_into().unwrap()) as usize;
+        let sig = head.get(e_lfanew..e_lfanew + 4).ok_or("NT header out of bounds")?;
+        if sig != b"PE\0\0" {
+            return Err("missing PE signature".into());
+        }
+        let off = e_lfanew + 0x50;
+        if off + 4 > head.len() || (base + off) % align_of::<AtomicU32>() != 0 {
+            return Err("OptionalHeader SizeOfImage out of bounds or unaligned".into());
+        }
+        off
+    };
     let mut old = 0u32;
-    // SAFETY: first page of the mapped main module image; restored immediately after editing one u32 field.
+    // SAFETY: first page of the mapped main module image; atomic u32 store avoids `&mut [u8]` aliasing UB.
     unsafe {
         if VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut old) == 0 {
             return Err(format!("VirtualProtect failed: {}", std::io::Error::last_os_error()));
         }
-        let head = std::slice::from_raw_parts_mut(base as *mut u8, 0x1000);
-        let res = patch_pe_size_of_image_bytes(head, size_of_image);
+        AtomicU32::from_ptr((base + size_off) as *mut u32).store(size_of_image, Ordering::Release);
         if VirtualProtect(base as *const _, 0x1000, old, &mut old) == 0 {
             tracing::warn!(error = %std::io::Error::last_os_error(), "mods: could not restore PE header protection");
         }
-        res
+        Ok(())
     }
 }
 
@@ -411,6 +483,10 @@ fn file_stem(path: &Path) -> String {
     path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+fn is_external_input_mod_name(name: &str) -> bool {
+    tequila_input::EXTERNAL_INPUT_MODS.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// Loads the mods of `folders` (each one's load order and its `.dll` and
 /// `.asi` files, the folders in search order) with `load`, within a folder in
 /// load order and then by file name, a file name already seen in an earlier folder skipped, and tells `event` what
@@ -467,18 +543,35 @@ fn load_folders(folders: Vec<(Vec<String>, Vec<PathBuf>)>, mut load: impl FnMut(
 /// Loads the mods of the mods folders `dirs` ([`load_folders`]), then reports
 /// the disabled ones and the counts. An `all-off.txt` in any of the folders
 /// turns all of them off. Folders that are missing or empty report nothing.
-fn load_from(dirs: &[PathBuf], load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
+/// `homestead_first`: it is before all others of the first folder, whatever that one's load order says.
+fn load_from(dirs: &[PathBuf], homestead_first: bool, load: impl FnMut(&Path) -> Result<(), u32>, mut event: impl FnMut(ModEvent)) {
     if let Some(dir) = dirs.iter().find(|dir| larp_modman::is_all_off(dir)) {
         event(ModEvent::Off(dir.join(larp_modman::OFF_MARKER)));
         return;
     }
-    let files_in = |dir: &Path| larp_modman::mod_files(dir).unwrap_or_else(|why| {
-        if dir.is_dir() {
-            tracing::warn!(dir = %dir.display(), error = %why, "mods: could not list files");
+    let skip_truekeys = larp_modman::truekeys::asked() == Some(false);
+    let files_in = |dir: &Path| {
+        let mut files = larp_modman::mod_files(dir).unwrap_or_else(|why| {
+            if dir.is_dir() {
+                tracing::warn!(dir = %dir.display(), error = %why, "mods: could not list files");
+            }
+            Vec::new()
+        });
+        if skip_truekeys {
+            files.retain(|path| {
+                let is_tk = path.file_name().is_some_and(|n| truekeys::is_its_name(&n.to_string_lossy()));
+                if is_tk {
+                    tracing::info!(path = %path.display(), "TrueKeys: skipped in mods folder (LARP_TRUEKEYS=0)");
+                }
+                !is_tk
+            });
         }
-        Vec::new()
-    });
-    let folders = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
+        files
+    };
+    let mut folders: Vec<_> = dirs.iter().map(|dir| (larp_modman::read_order(dir), files_in(dir))).collect();
+    if let Some((order, _)) = folders.first_mut().filter(|_| homestead_first) {
+        homestead::first(order);
+    }
     let (mut loaded, mut failed, mut left, mut disabled) = (0, 0, 0, 0);
     load_folders(folders, load, |e| {
         match e {
@@ -600,22 +693,40 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
             add_dll_dir(dir);
         }
     }
-    let (mut loaded, vise_proxy_loaded) = match program.as_deref() {
+    let mut homestead = homestead::layout(program.as_deref(), &dirs).filter(|_| compat);
+    if homestead.is_some() && std::env::var("TEQUILA_HOMESTEAD_START").is_ok_and(|v| asks_off(&v)) {
+        tracing::info!("mods: Homestead is loaded in its turn, and nobody waits for it (TEQUILA_HOMESTEAD_START=0)");
+        homestead = None;
+    }
+    if let Some(layout) = homestead {
+        tracing::info!(
+            ?layout,
+            "mods: Homestead goes first, whatever load-order.txt says (the file stays as it is), and the other mods wait until it has found the game, 3 s at \
+             most; TEQUILA_HOMESTEAD_START=0 turns this off"
+        );
+    }
+    let bridge = homestead == Some(homestead::Layout::Bridge);
+    let compat_path = compat_path && !bridge;
+    let (proxies, vise_proxy_loaded) = match program.as_deref() {
         Some(prog) => load_root_proxies(prog, compat, compat_path),
         None => (Vec::new(), false),
     };
+    let mut loaded = Loaded { proxies, mods: Vec::new() };
     let there: Vec<String> = dirs.iter().filter(|dir| dir.is_dir()).map(|dir| dir.display().to_string()).collect();
     tracing::info!("mods: folders read: {}", if there.is_empty() { "none is there".to_owned() } else { there.join(", ") });
 
     let has_mod_files = compat && dirs.iter().any(|dir| larp_modman::mod_files(dir).is_ok_and(|f| !f.is_empty()));
     let base = process_base();
-    let vise_present = if compat && base != 0 {
+    let vise_present = if bridge {
+        // (The loader in the mods folder starts it. Ours would be a second host.)
+        true
+    } else if compat && base != 0 {
         vise_handoff(base, root_dir.as_deref(), vise_proxy_loaded)
     } else {
         vise_proxy_loaded
     };
     let mut _pe_size_guard = None;
-    if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref(), vise_present) {
+    if has_mod_files && base != 0 && should_patch_pe_compat(std::env::var("LARP_MOD_PE_COMPAT").ok().as_deref().or(bridge.then_some("1")), vise_present) {
         let mapped_size = mapped_image_size(base).and_then(|s| u32::try_from(s).ok());
         match patch_pe_header_compat(base, original_size_of_image, original_entry_rva) {
             Ok(()) => {
@@ -633,6 +744,7 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     }
 
     let root_exe = root_dir.as_deref().map(|root| root.join("tequila.exe"));
+    let mut start = homestead.map(|_| homestead::Start::before(&dirs[0]));
     let load_one = |path: &Path| -> Result<(), u32> {
         let outside_native = match (program.as_deref(), path.parent()) {
             (Some(prog), Some(parent)) => !parent.starts_with(prog),
@@ -643,11 +755,31 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         } else {
             None
         };
-        load_library_ex(path, compat)
+        let result = load_library_ex(path, compat);
+        if homestead::is(path)
+            && let Some(start) = start.take()
+        {
+            // (As it was before: what it does on its own thread it does without this.)
+            drop(_path_guard);
+            if result.is_ok() {
+                start.wait();
+            }
+            if bridge {
+                // (The header is for Homestead only: VISE and what builds on it want the program as it is mapped.)
+                drop(_pe_size_guard.take());
+            }
+        }
+        result
     };
-    load_from(&dirs, load_one, |event| {
+    load_from(&dirs, homestead.is_some(), load_one, |event| {
         if let ModEvent::Loaded(path) | ModEvent::LeftToHost { asi: path, .. } = &event {
-            loaded.extend(path.file_name().map(|name| name.to_string_lossy().into_owned()));
+            if let Some(name) = path.file_name() {
+                let name = name.to_string_lossy();
+                if is_external_input_mod_name(&name) && !truekeys::is_its_name(&name) {
+                    tequila_input::note_external_input_mod(&name);
+                }
+                loaded.mods.push(name.into_owned());
+            }
         }
         if let ModEvent::Loaded(path) = &event
             && path.file_name().is_some_and(|name| tequila_input::DUALSENSE_MOD.iter().any(|known| name.eq_ignore_ascii_case(known)))
@@ -657,9 +789,18 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
         report(event);
     });
     drop(_pe_size_guard);
-    if !loaded.is_empty() {
+    let all: Vec<&String> = loaded.proxies.iter().chain(&loaded.mods).collect();
+    if !all.is_empty() {
         let said = |name: &str| std::env::var(name).ok();
-        for name in quiet_job_hooks(said, said("LARP_MODS_KEEP_JOB_HOOKS").as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref()) {
+        let keep = said("LARP_MODS_KEEP_JOB_HOOKS");
+        let off = quiet_job_hooks(said, keep.as_deref(), said("LARP_MODS_DISABLE_JOB_HOOKS").as_deref());
+        if !off.is_empty() {
+            tracing::info!(mods = ?all, disabled = ?off,
+                "mods: CPU job hooks disabled for compatibility. Set LARP_MODS_KEEP_JOB_HOOKS=1 to keep them");
+        } else if keep.as_deref().is_some_and(|v| v.trim() == "1") {
+            tracing::info!(mods = ?all, "mods: CPU job hooks kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
+        }
+        for name in off {
             // SAFETY: Windows guards its environment block; the switches are read later, when our changes go in.
             unsafe { std::env::set_var(name, "0") };
         }
@@ -667,16 +808,18 @@ pub fn load_mods(original_size_of_image: u32, original_entry_rva: u32) {
     let _ = LOADED.set(loaded);
 }
 
-/// To an error while the game starts: that a mod may be behind it, if there is one.
+/// To an error while the game starts: what of others' was loaded before it, if anything. (It need not be behind it.)
 pub fn blamed(why: String) -> String {
-    with_mods(why, LOADED.get().map_or(&[], Vec::as_slice))
+    match LOADED.get() {
+        Some(loaded) => with_mods(why, loaded),
+        None => why,
+    }
 }
 
-fn with_mods(why: String, loaded: &[String]) -> String {
-    if loaded.is_empty() {
-        return why;
-    }
-    format!("{why}. These mods were loaded before, and one may have changed the game's program first: {}. Try without them", loaded.join(", "))
+fn with_mods(why: String, loaded: &Loaded) -> String {
+    let kinds = [("root proxies", &loaded.proxies), ("mods", &loaded.mods)];
+    let named: Vec<String> = kinds.iter().filter(|(_, names)| !names.is_empty()).map(|(kind, names)| format!("{kind}: {}", names.join(", "))).collect();
+    if named.is_empty() { why } else { format!("{why}. Loaded before failure ({})", named.join("; ")) }
 }
 
 /// Our changes that clash with most `.asi` mods. (Of Tequila's list `LARP_PHASE_AWARE_SPIN` is missing: there is no such change here.)
@@ -708,7 +851,6 @@ fn asks_off(value: &str) -> bool {
 /// (`only`). `value` reads a switch.
 fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, only: Option<&str>) -> Vec<&'static str> {
     if keep.is_some_and(|v| v.trim() == "1") {
-        tracing::info!("mods: our changes to the engine's jobs are kept (LARP_MODS_KEEP_JOB_HOOKS=1)");
         return Vec::new();
     }
     let given = |key: &str| value(key).filter(|v| !v.trim().is_empty());
@@ -725,11 +867,7 @@ fn quiet_job_hooks(value: impl Fn(&str) -> Option<String>, keep: Option<&str>, o
     }
     let named = named_job_hooks(only);
     let goes = |key: &&'static str| given(key).is_none() && !needed.contains(key) && named.as_ref().is_none_or(|n| n.contains(key));
-    let off: Vec<&'static str> = JOB_HOOKS.iter().copied().filter(goes).collect();
-    if !off.is_empty() {
-        tracing::info!("mods: left out, as they clash with most mods: {} (LARP_MODS_KEEP_JOB_HOOKS=1 keeps them, a name set to 1 that one)", off.join(", "));
-    }
-    off
+    JOB_HOOKS.iter().copied().filter(goes).collect()
 }
 
 /// Logs one mod event.
@@ -763,7 +901,7 @@ fn report(event: ModEvent) {
 
 #[cfg(test)]
 mod tests {
-    use super::{JOB_HOOKS, ModEvent, dirs_of, error_meaning, load_folders, load_from, quiet_job_hooks, with_mods};
+    use super::{JOB_HOOKS, Loaded, ModEvent, dirs_of, error_meaning, load_folders, load_from, quiet_job_hooks, with_mods};
     use std::path::{Path, PathBuf};
 
     #[test]
@@ -793,6 +931,8 @@ mod tests {
         let env = |set: &'static [(&str, &str)]| move |name: &str| set.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string());
         assert_eq!(quiet_job_hooks(env(&[]), None, None), JOB_HOOKS);
         assert!(quiet_job_hooks(env(&[]), Some(" 1 "), None).is_empty());
+        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("all")).is_empty());
+        assert!(quiet_job_hooks(env(&[]), Some("1"), Some("TTAS_SPINFIX")).is_empty());
         // One that the player set stays as it is set, and empty is not set.
         let off = quiet_job_hooks(env(&[("LARP_JOB_FUTEX", "1"), ("LARP_TTAS_SPINFIX", " ")]), None, None);
         assert!(!off.contains(&"LARP_JOB_FUTEX") && off.contains(&"LARP_TTAS_SPINFIX"));
@@ -816,10 +956,40 @@ mod tests {
     }
 
     #[test]
-    fn an_error_at_the_start_names_the_mods() {
-        assert_eq!(with_mods("it is another at +1".into(), &[]), "it is another at +1");
-        let said = with_mods("it is another at +1".into(), &["a.dll".into(), "b.asi".into()]);
-        assert!(said.starts_with("it is another at +1. ") && said.contains("a.dll, b.asi"));
+    fn external_input_mod_names_match_case_insensitively() {
+        for name in ["native_input.dll", "NATIVE_INPUT.DLL", "TrueKeys.dll", "truekey.dll", "TrueKeys.ASI", "truekey.asi", "Native-TrueKeys.dll", "native_truekeys.dll"] {
+            assert!(super::is_external_input_mod_name(name), "expected {name} to match");
+        }
+        assert!(!super::is_external_input_mod_name("worldsmith.dll"));
+    }
+
+    #[test]
+    fn gameinput_lookup_requires_the_exact_ordinal_and_an_aligned_in_image_slot() {
+        use larp_pe::{ImportEntry, ImportModule, ImportSymbol};
+        let lookup = |dll: &str, symbol, iat_slot_rva| {
+            let entries = vec![ImportEntry { symbol, iat_slot_rva }];
+            super::gameinput_rva(&[ImportModule { dll: dll.into(), entries }], 0x2000)
+        };
+        let ordinal = ImportSymbol::Ordinal(1);
+        assert_eq!(lookup("GameInput.DLL", ordinal.clone(), 0x1ff8), Some(0x1ff8));
+        assert_eq!(lookup("notgameinput.dll", ordinal.clone(), 0x1000), None);
+        assert_eq!(lookup("gameinput.dll", ImportSymbol::Ordinal(2), 0x1000), None);
+        assert_eq!(lookup("gameinput.dll", ImportSymbol::Name { hint: 1, name: "#1".into() }, 0x1000), None);
+        for invalid in [0, 0x1001, 0x2000, 0xffff_fff8] {
+            assert_eq!(lookup("gameinput.dll", ordinal.clone(), invalid), None);
+        }
+    }
+
+    #[test]
+    fn an_error_at_the_start_names_root_proxies_and_mods_apart() {
+        let said = |proxies: &[&str], mods: &[&str]| {
+            let [proxies, mods] = [proxies, mods].map(|names| names.iter().map(|name| name.to_string()).collect());
+            with_mods("it is another at +1".into(), &Loaded { proxies, mods })
+        };
+        assert_eq!(said(&[], &[]), "it is another at +1");
+        assert_eq!(said(&["xinput1_4.dll"], &["a.dll", "b.asi"]), "it is another at +1. Loaded before failure (root proxies: xinput1_4.dll; mods: a.dll, b.asi)");
+        assert_eq!(said(&["xinput1_4.dll", "winmm.dll"], &[]), "it is another at +1. Loaded before failure (root proxies: xinput1_4.dll, winmm.dll)");
+        assert_eq!(said(&[], &["a.dll"]), "it is another at +1. Loaded before failure (mods: a.dll)");
     }
 
     fn run(folders: Vec<Vec<&str>>, fail: &[&str]) -> Vec<ModEvent> {
@@ -864,17 +1034,17 @@ mod tests {
     }
 
     /// A temporary folder, removed when dropped.
-    struct Temp(PathBuf);
+    pub(super) struct Temp(pub(super) PathBuf);
 
     impl Temp {
-        fn new(test: &str) -> Self {
+        pub(super) fn new(test: &str) -> Self {
             let dir = std::env::temp_dir().join(format!("tequila-mods-{test}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             Temp(dir)
         }
 
-        fn write(&self, name: &str, text: &str) -> PathBuf {
+        pub(super) fn write(&self, name: &str, text: &str) -> PathBuf {
             let path = self.0.join(name);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, text).unwrap();
@@ -891,7 +1061,7 @@ mod tests {
     fn from(dirs: &[&Path], fail: &[&str]) -> Vec<ModEvent> {
         let dirs: Vec<PathBuf> = dirs.iter().map(|d| d.to_path_buf()).collect();
         let mut events = Vec::new();
-        load_from(&dirs, |p| if fail.iter().any(|f| p.ends_with(f)) { Err(193) } else { Ok(()) }, |e| events.push(e));
+        load_from(&dirs, false, |p| if fail.iter().any(|f| p.ends_with(f)) { Err(193) } else { Ok(()) }, |e| events.push(e));
         events
     }
 
@@ -924,6 +1094,26 @@ mod tests {
                 ModEvent::Summary { loaded: 2, failed: 1, disabled: 1 },
             ]
         );
+    }
+
+    #[test]
+    fn homestead_goes_before_the_saved_order_of_its_own_folder_only() {
+        let temp = Temp::new("homestead-order");
+        for name in ["one/a.dll", "one/b.dll", "one/Homestead.dll", "two/0.dll", "two/homestead.dll"] {
+            temp.write(name, "");
+        }
+        let file = temp.write("one/load-order.txt", "b.dll\na.dll\nhomestead.dll\n");
+        let dirs = ["one", "two"].map(|dir| temp.0.join(dir));
+        let loaded = |homestead_first| {
+            let mut names = Vec::new();
+            load_from(&dirs, homestead_first, |_| Ok(()), |e| if let ModEvent::Loaded(p) = e { names.push(p.file_name().unwrap().to_str().unwrap().to_owned()) });
+            names
+        };
+        assert_eq!(loaded(false), ["b.dll", "a.dll", "Homestead.dll", "0.dll"]);
+        assert_eq!(loaded(true), ["Homestead.dll", "b.dll", "a.dll", "0.dll"]);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "b.dll\na.dll\nhomestead.dll\n");
+        // It failed: the others are loaded all the same.
+        assert_eq!(from(&[&dirs[0]], &["Homestead.dll"]).iter().filter(|e| matches!(e, ModEvent::Loaded(_))).count(), 2);
     }
 
     #[test]

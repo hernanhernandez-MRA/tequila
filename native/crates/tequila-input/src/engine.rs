@@ -2,18 +2,177 @@
 //!
 //! The engine keeps a book of the pads (who holds which, which are free), four pad objects that read the pads of one player each, and a
 //! keyboard. The book stays the engine's. It is given one entry, the pad that all pads, keys and mouse of this PC are together: it has a name and
-//! no device behind it, which the engine's own code copes with everywhere. Replaced are the functions that would have asked a device, so nothing
-//! of the engine's comes near the library any more ([`imports`](crate::imports) says once if something does).
+//! no device behind it, which the engine's own code copes with everywhere. An external GameInput hook can supply that frame's readings.
 //!
 //! What they answer was read as the frame began ([`crate::frame`]): the keyboard is the first thing the engine asks for in a frame.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
+use std::sync::{Mutex, Once, PoisonError};
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
+use crate::gameinput_shim::{self, GAMEPAD_KIND, GameInputGamepadState, GameInputKeyState, KEYBOARD_KIND, S_OK};
 use crate::keys::Keys;
 use crate::pad;
 use crate::{feedback, frame, rumble, vibration};
+
+/// The resolved IAT address. Zero unless the mod loader bound it before loading libraries.
+static GAME_INPUT_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// Give mods a real GameInputCreate to chain before the rest of the imports are filled.
+///
+/// # Safety
+/// `slot` is the aligned, readable GameInput.dll ordinal 1 import of the verified
+/// title, mapped for the life of the process. No title or mod code runs yet.
+pub unsafe fn bind_gameinput(slot: *mut usize) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+    let mut old = 0;
+    // SAFETY: the loader verified the slot and no other thread is using it yet.
+    unsafe {
+        if VirtualProtect(slot.cast(), size_of::<usize>(), PAGE_READWRITE, &mut old) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        slot.write(gameinput_shim::game_input_create as *const () as usize);
+        if VirtualProtect(slot.cast(), size_of::<usize>(), old, &mut old) == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "input: could not restore GameInput slot protection");
+        }
+    }
+    GAME_INPUT_SLOT.store(slot as usize, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+pub(crate) fn game_input_slot_fn() -> Option<usize> {
+    let addr = GAME_INPUT_SLOT.load(std::sync::atomic::Ordering::Acquire);
+    if addr == 0 {
+        return None;
+    }
+    // SAFETY: bind_gameinput records only a process-lifetime, pointer-aligned
+    // IAT entry. Read it afresh since mods may install their hook later.
+    Some(unsafe { (*(addr as *const AtomicUsize)).load(Relaxed) })
+}
+
+/// The frame thread owns the factory's reference. Cache a failed creation too,
+/// so a broken hook doesn't cause a retry and a warning on every frame.
+fn external_gameinput(factory: usize) -> Option<usize> {
+    thread_local! {
+        static CACHED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+    let (previous, obj) = CACHED.get();
+    if previous == factory {
+        return (obj != 0).then_some(obj);
+    }
+    type Create = unsafe extern "system" fn(*mut usize) -> i32;
+    let mut input = 0;
+    // SAFETY: only the replacement of the verified GameInputCreate slot is called.
+    let hr = unsafe { std::mem::transmute::<usize, Create>(factory)(&mut input) };
+    if hr != S_OK || input == 0 {
+        tracing::warn!(hr, "input: external GameInputCreate failed, using host readings");
+        input = 0;
+    } else {
+        tracing::info!("input: bridging external GameInputCreate hook at {factory:#x}");
+    }
+    CACHED.set((factory, input));
+    if obj != 0 {
+        // SAFETY: the previous factory gave us one reference.
+        unsafe { release(obj) };
+    }
+    (input != 0).then_some(input)
+}
+
+/// # Safety
+/// A live COM interface with the indicated method in its vtable.
+unsafe fn method(object: usize, offset: usize) -> Option<usize> {
+    // SAFETY: each GameInput interface starts with its table of function pointers.
+    let table = unsafe { *(object as *const *const usize) };
+    if table.is_null() {
+        return None;
+    }
+    let function = unsafe { *table.add(offset / size_of::<usize>()) };
+    (function != 0).then_some(function)
+}
+
+unsafe fn release(object: usize) {
+    type Release = unsafe extern "system" fn(usize) -> u32;
+    // SAFETY: IUnknown::Release, on an interface we own a reference to.
+    if let Some(address) = unsafe { method(object, 0x10) } {
+        unsafe { std::mem::transmute::<usize, Release>(address)(object) };
+    }
+}
+
+struct ExternalReading(usize);
+
+impl Drop for ExternalReading {
+    fn drop(&mut self) {
+        // SAFETY: GetCurrentReading gave us one reference.
+        unsafe { release(self.0) };
+    }
+}
+
+impl ExternalReading {
+    unsafe fn current(input: usize, kind: u32) -> Option<Self> {
+        type GetCurrent = unsafe extern "system" fn(usize, u32, usize, *mut usize) -> i32;
+        // SAFETY: IGameInput::GetCurrentReading with no device filter.
+        unsafe {
+            let get: GetCurrent = std::mem::transmute(method(input, 0x20)?);
+            let mut reading = 0;
+            if get(input, kind, 0, &mut reading) == S_OK && reading != 0 {
+                return Some(Self(reading));
+            }
+        }
+        None
+    }
+
+    fn keys(&self) -> Option<Keys> {
+        type Count = unsafe extern "system" fn(usize) -> u32;
+        type GetKeys = unsafe extern "system" fn(usize, u32, *mut GameInputKeyState) -> u32;
+        // SAFETY: IGameInputReading::GetKeyCount and GetKeyState. Bound both
+        // the request and the reported length by the number of virtual keys.
+        unsafe {
+            let count: Count = std::mem::transmute(method(self.0, 0x70)?);
+            let get: GetKeys = std::mem::transmute(method(self.0, 0x78)?);
+            let n = count(self.0).min(256);
+            if n == 0 {
+                return Some(Keys::default());
+            }
+            let mut buf = [GameInputKeyState::default(); 256];
+            let got = get(self.0, n, buf.as_mut_ptr()).min(n);
+            Some(buf[..got as usize].iter().map(|key| key.virtual_key).collect())
+        }
+    }
+
+    fn pad(&self) -> Option<pad::PadState> {
+        type GetPad = unsafe extern "system" fn(usize, *mut GameInputGamepadState) -> bool;
+        // SAFETY: IGameInputReading::GetGamepadState with space for the complete state.
+        unsafe {
+            let get: GetPad = std::mem::transmute(method(self.0, 0xb0)?);
+            let mut state = GameInputGamepadState::default();
+            get(self.0, &mut state).then(|| gameinput_shim::gameinput_to_pad(&state))
+        }
+    }
+}
+
+/// Poll only the gamepad from an external GameInput hook (e.g. an input mod without a physical pad).
+fn external_pad_buttons() -> Option<u32> {
+    let factory = game_input_slot_fn().filter(|&f| gameinput_shim::is_external_hook_fn(f))?;
+    let input = external_gameinput(factory)?;
+    // SAFETY: the factory returned a live IGameInput interface.
+    unsafe { ExternalReading::current(input, GAMEPAD_KIND) }
+        .and_then(|reading| reading.pad())
+        .map(|pad| pad.buttons)
+}
+
+/// Poll once on the frame thread, before the pause menu takes its share.
+/// A mod may supply only one device. The other keeps its host reading.
+pub(crate) fn external_readings() -> Option<(Option<Keys>, Option<pad::PadState>)> {
+    let factory = game_input_slot_fn().filter(|&f| gameinput_shim::is_external_hook_fn(f))?;
+    let input = external_gameinput(factory)?;
+    // SAFETY: the factory returned a live IGameInput interface.
+    unsafe {
+        let keys = ExternalReading::current(input, KEYBOARD_KIND).and_then(|reading| reading.keys());
+        let pad = ExternalReading::current(input, GAMEPAD_KIND).and_then(|reading| reading.pad());
+        Some((keys, pad))
+    }
+}
 
 /// Where the program is mapped.
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -193,15 +352,26 @@ unsafe extern "system" fn keep_gamepads(count: u32, entries: *const Entry, out: 
 /// The first of the free pads that was pressed or let go, for the engine to give to a player; an empty entry without one.
 unsafe extern "system" fn pressed_free_pad(book: Object, out: *mut Entry, count: u32, entries: *const Entry) -> *mut Entry {
     let read = frame::shown();
-    let buttons = read.pad.buttons;
+    // An input mod plays through a pad of its own, and there may be no other one: a press on that counts too. (Without it the player never got a
+    // pad, and what such a mod does through its triggers, shooting on foot for one, did nothing.)
+    // Its buttons as they were last and are now; like ours, what was before is the last that was another.
+    static MODS: Mutex<(u32, u32)> = Mutex::new((0, 0));
+    let now = external_pad_buttons();
+    let mods = {
+        let mut mods = MODS.lock().unwrap_or_else(PoisonError::into_inner);
+        match now {
+            None => *mods = (0, 0),
+            Some(now) if now != mods.1 => *mods = (mods.1, now),
+            Some(_) => {}
+        }
+        *mods
+    };
+    let both = [(read.before, read.pad.buttons), mods];
     // SAFETY: the engine's book, its list of so many entries, and its room for one.
     unsafe {
-        let pressed = if book.add(0x661).read() != 0 {
-            buttons != 0
-        } else {
-            // Let go; the triangle, or Y, may be down still.
-            read.before != buttons && buttons & !pad::Y == 0
-        };
+        let any = book.add(0x661).read() != 0;
+        // (Else one that was let go; the triangle, or Y, may be down still.)
+        let pressed = both.iter().any(|&(before, now)| if any { now != 0 } else { before != now && now & !pad::Y == 0 });
         let found = (0..count as usize).map(|i| entries.add(i)).find(|&entry| pressed && ENTRY_IS_ONE.get()(entry));
         match found {
             Some(entry) => ENTRY_COPY.get()(out, entry),
@@ -221,6 +391,79 @@ unsafe fn has_pad(pad: Object) -> bool {
         let slot = BOOK_SLOT.get()(at(BOOK) as Object, pad.add(field::SLOT).cast::<u32>().read());
         !slot.is_null() && (0..(*slot).pads as usize).any(|i| ENTRY_IS_ONE.get()((*slot).entries.add(i)))
     }
+}
+
+/// The five calls in the engine's own pad update that TrueKeys turns to itself, one for each function; the other thirteen buttons' are the same.
+mod pad_calls {
+    pub(super) const BUTTON: usize = 0x7A_4339;
+    pub(super) const TRIGGERS: [usize; 2] = [0x7A_4494, 0x7A_44DD];
+    pub(super) const LEFT_STICK: usize = 0x7A_4671;
+    pub(super) const RIGHT_STICK: usize = 0x7A_4689;
+
+    pub(super) const SLOT_BUTTON: usize = 0;
+    pub(super) const SLOT_TRIGGERS: [usize; 2] = [1, 2];
+    pub(super) const SLOT_LEFT_STICK: usize = 3;
+    pub(super) const SLOT_RIGHT_STICK: usize = 4;
+}
+
+/// Snapshot of TrueKeys's redirected targets for [`pad_calls`], published with `Release`
+/// once TrueKeys has finished patching them (at startup or after its first `LOOKUP_CALL`)
+/// so [`through`] never reads live code bytes concurrently with TrueKeys's patcher.
+static PAD_CALL_TARGETS: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+
+/// Where the call (`E8`) `code` at `address` goes; `None` if it is none.
+fn called(address: usize, code: [u8; 5]) -> Option<usize> {
+    let [0xE8, distance @ ..] = code else { return None };
+    Some(address.wrapping_add(5).wrapping_add_signed(i32::from_le_bytes(distance) as isize))
+}
+
+/// Reads the five [`pad_calls`] sites once (on startup or immediately after TrueKeys's
+/// `LOOKUP_CALL` returns) and publishes any redirected targets for [`through`].
+/// Returns `true` if at least one site has been redirected away from the game's own function.
+pub fn refresh_truekeys_pad_calls() -> bool {
+    if !crate::truekeys() || BASE.load(Relaxed) == 0 {
+        return false;
+    }
+    let sites = [
+        (pad_calls::BUTTON, PAD_SET_BUTTON.rva),
+        (pad_calls::TRIGGERS[0], PAD_SET_TRIGGER.rva),
+        (pad_calls::TRIGGERS[1], PAD_SET_TRIGGER.rva),
+        (pad_calls::LEFT_STICK, PAD_SET_LEFT_STICK.rva),
+        (pad_calls::RIGHT_STICK, PAD_SET_RIGHT_STICK.rva),
+    ];
+    let mut any_turned = false;
+    for (slot, (site, own_rva)) in sites.into_iter().enumerate() {
+        // SAFETY: five bytes of the mapped program's code, read outside concurrent patching.
+        let code = unsafe { (at(site) as *const [u8; 5]).read_unaligned() };
+        let redirected = called(at(site), code).filter(|&target| target != at(own_rva)).unwrap_or(0);
+        if redirected != 0 {
+            any_turned = true;
+        }
+        PAD_CALL_TARGETS[slot].store(redirected, std::sync::atomic::Ordering::Release);
+    }
+    if any_turned {
+        static ITS: std::sync::Once = std::sync::Once::new();
+        ITS.call_once(|| tracing::info!("pads: TrueKeys gets the pad before the game"));
+    }
+    any_turned
+}
+
+/// `function`, or with TrueKeys whatever cached target was resolved for `slot` in [`PAD_CALL_TARGETS`].
+/// Our [`update_pad`] stands in for the function those calls are in, so TrueKeys would never see a pad:
+/// neither drop what a host makes of the keys, nor press its own buttons, nor notice a controller.
+///
+/// # Safety
+/// The engine is installed, and `slot` corresponds to `function` in [`pad_calls`].
+unsafe fn through<F: Copy>(function: Call<F>, slot: usize) -> F {
+    const { assert!(size_of::<F>() == size_of::<usize>()) }
+    if crate::truekeys() {
+        let target = PAD_CALL_TARGETS[slot].load(std::sync::atomic::Ordering::Acquire);
+        if target != 0 {
+            // SAFETY: a call of that function, or of what a mod put in its place, with the same signature.
+            return unsafe { std::mem::transmute_copy(&target) };
+        }
+    }
+    function.get()
 }
 
 /// A pad object reads its pad, once a frame, and has it shake.
@@ -247,13 +490,14 @@ unsafe extern "system" fn update_pad(pad: Object) {
 
         if there {
             let read = frame::shown().pad;
+            let set_button = through(PAD_SET_BUTTON, pad_calls::SLOT_BUTTON);
             for (number, button) in BUTTONS {
-                PAD_SET_BUTTON.get()(pad, number, read.buttons & button);
+                set_button(pad, number, read.buttons & button);
             }
             for (number, pull) in [read.left_trigger, read.right_trigger].into_iter().enumerate() {
                 let [rest, rest_over, end, end_over] = field::TRIGGER_PARTS[number].map(level);
                 let (rest, end) = (PAD_SETTING.get()(rest, rest_over), PAD_SETTING.get()(end, end_over));
-                PAD_SET_TRIGGER.get()(pad, number as u32, pull, rest, end);
+                through(PAD_SET_TRIGGER, pad_calls::SLOT_TRIGGERS[number])(pad, number as u32, pull, rest, end);
             }
             let sticks = [read.left_x, -read.left_y, read.right_x, -read.right_y];
             pad.add(field::STICKS).cast::<[f32; 4]>().write_unaligned(sticks);
@@ -277,8 +521,8 @@ unsafe extern "system" fn update_pad(pad: Object) {
 
         if pad.add(field::THERE).read() == 1 {
             word(field::BUTTONS).write(word(field::PRESSED).read());
-            PAD_SET_LEFT_STICK.get()(pad, level(field::STICKS), level(field::STICKS + 4));
-            PAD_SET_RIGHT_STICK.get()(pad, level(field::STICKS + 8), level(field::STICKS + 12));
+            through(PAD_SET_LEFT_STICK, pad_calls::SLOT_LEFT_STICK)(pad, level(field::STICKS), level(field::STICKS + 4));
+            through(PAD_SET_RIGHT_STICK, pad_calls::SLOT_RIGHT_STICK)(pad, level(field::STICKS + 8), level(field::STICKS + 12));
         } else {
             let functions = pad.cast::<usize>().read();
             let rest = *((functions + field::REST) as *const usize);
@@ -407,6 +651,7 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
         }
     }
     BASE.store(base, Relaxed);
+    refresh_truekeys_pad_calls();
     for Replaced { rva, entry, ours } in functions {
         // SAFETY: a function's beginning, by the bytes just compared; ours has its signature, read in its disassembly.
         unsafe { larp_loader::replace(base + rva, entry, ours) }.map_err(|why| format!("+{rva:x}: {why}"))?;

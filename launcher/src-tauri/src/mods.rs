@@ -3,14 +3,14 @@
 //! tequila.exe. Installing from archives and folders, and the check of each mod
 //! file, are in `mods/install.rs` and `mods/pe.rs`.
 
-mod install;
-mod pe;
+pub(crate) mod install;
+pub(crate) mod pe;
 
 use std::{
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, TryLockError},
+    sync::{Mutex, MutexGuard, TryLockError},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -82,6 +82,13 @@ const ASI_HOSTS: [&str; 1] = ["vicehook.dll"];
 
 /// Held during a change: an install runs beside the other commands.
 static CHANGES: Mutex<()> = Mutex::new(());
+
+/// Waits until no change runs, and keeps others from starting.
+pub(crate) fn hold_changes() -> MutexGuard<'static, ()> {
+    CHANGES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 fn mods_dir(config: &Config) -> Result<PathBuf> {
     Ok(process::runtime_dir(&config.paths.larp_exe)?.join("mods"))
@@ -307,4 +314,4 @@ pub fn open_mods_folder(config: Config) -> Reply<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

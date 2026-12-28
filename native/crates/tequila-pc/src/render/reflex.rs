@@ -14,8 +14,8 @@
 //! always, `hold` always the hold, `0` nobody. The rules are those of Tequila's `crates/larp-gpu/src/reflex.rs`.
 //!
 //! Where NVIDIA's Streamline is set up ([`super::streamline`]) the mode, the sleeps and the markers go through it, which passes them on to the driver: its
-//! frame generation goes by them. The pictures it makes it also shows, and paces them by the driver's sleep: that comes before every tick then, for one
-//! picture to a frame too, unless `LARP_SL_REFLEX_SLEEP` says `hold` or `0`. The driver itself is asked for nothing but what Streamline has no word for
+//! frame generation goes by them. At native DLSS 2x the hold can feed the card earlier, as in Classic. `LARP_PC_REFLEX_FG_FIX=0` restores the driver's
+//! sleep at 2x too. The driver itself is asked for nothing but what Streamline has no word for
 //! (the card's clocks without the mode; the mode left off behind Streamline while we hold the ticks of a game with generated pictures), and need not be
 //! there.
 //!
@@ -144,8 +144,21 @@ fn held_by(value: &str) -> Holder {
     }
 }
 
+/// Streamline must keep Reflex on for DLSS-G. If the driver won't separately turn its own hold off, leave the ticks to it for this session.
+static FG_REFUSED: AtomicBool = AtomicBool::new(false);
+
+fn fg_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_REFLEX_FG_FIX").ok().as_deref().and_then(shared_by) != Some(false))
+}
+
+/// Classic's native 2x case (one generated picture). Keep the driver's pacing for multi-frame generation and proxies.
+fn driver_paces(each: u32, fix: bool, refused: bool, unlocked: impl FnOnce() -> bool) -> bool {
+    each != 1 || !fix || refused || unlocked()
+}
+
 /// Whether we hold the ticks. `each`: pictures generated to a frame; `useful`: what the hold says of itself with those; `refresh`: the screen holds the
-/// presents; `paced`: Streamline shows those pictures, each at its time, and goes by the driver's sleep (two who hold one tick were in each other's way).
+/// presents; `paced`: Streamline needs the driver's sleep.
 fn own_hold(holder: Holder, each: u32, useful: bool, refresh: bool, given_up: bool, paced: bool) -> bool {
     let wanted = match holder {
         Holder::Auto => each == 0 || each == 1 && useful && !paced,
@@ -269,10 +282,17 @@ fn meant() -> (u8, u32) {
     let mode = effective(WANTED.load(Relaxed), intel, dlss);
     let least = least(mode != OFF, each, dlss);
     let streamline = super::streamline::active();
-    let refresh = each == 0 && super::refresh::holds();
+    let policy = holder();
+    let paced = streamline && dlss && driver_paces(each, fg_fix(), FG_REFUSED.load(Relaxed), super::generate::unlocked);
+    // Streamline does not report refresh headroom for generated pictures. Don't infer it from the last ordinary frame.
+    let refresh = if each == 0 {
+        super::refresh::holds()
+    } else {
+        policy == Holder::Auto && streamline && dlss && !paced && (super::refresh::interval() != 0 || super::refresh::holds())
+    };
     let who = if mode == OFF {
         0
-    } else if least == 0 && own_hold(holder(), each, super::tickhold::useful(), refresh, super::tickhold::given_up(), streamline && dlss) {
+    } else if least == 0 && own_hold(policy, each, super::tickhold::useful(), refresh, super::tickhold::given_up(), paced) {
         OWN
     } else if pauses(sleeps(), LIMITED.load(Relaxed), each) {
         PAUSED
@@ -318,7 +338,7 @@ enum To {
 fn api() -> Option<To> {
     let (wanted, least) = meant();
     if GIVEN.load(Acquire) != wanted || LEAST.load(Relaxed) != least {
-        give(wanted, least);
+        give();
     }
     told()
 }
@@ -352,20 +372,30 @@ fn through_streamline(wanted: u8) -> (u32, bool) {
 }
 
 #[cold]
-fn give(wanted: u8, least: u32) {
+fn give() {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    // A marker on another thread may already have applied a newer choice while we waited.
+    let (mut wanted, least) = meant();
     if GIVEN.load(Relaxed) == wanted && LEAST.load(Relaxed) == least {
         return;
     }
     let on = wanted & (ON | BOOST) != OFF;
-    let (own, lifted, paused) = (wanted & OWN != 0, wanted & LIFTED != 0, wanted & PAUSED != 0);
+    let (lifted, paused) = (wanted & LIFTED != 0, wanted & PAUSED != 0);
     let boost = wanted & BOOST != 0;
     let taken = if wanted & STREAMLINE != 0 {
         let (mode, behind) = through_streamline(wanted);
         let taken = super::streamline::reflex_mode_with_limit(mode, least, wanted & GENERATES != 0);
-        if taken && behind && let Ok(api) = API.get_or_init(load) {
-            let _ = tell(api, false, boost || lifted, 0).inspect_err(|answer| tracing::warn!("Reflex: the driver refuses what it hears behind Streamline: {answer}"));
+        if taken && behind {
+            let changed = match API.get_or_init(load) {
+                Ok(api) => tell(api, false, boost || lifted, 0).inspect_err(|answer| tracing::warn!("Reflex: the driver refuses what it hears behind Streamline: {answer}")).is_ok(),
+                Err(_) => false,
+            };
+            if !changed && wanted & GENERATES != 0 && holder() == Holder::Auto {
+                tracing::warn!("Reflex: cannot turn off the driver's hold behind Streamline, leaving 2x pacing to the driver");
+                FG_REFUSED.store(true, Relaxed);
+                wanted &= !OWN;
+            }
         }
         if !taken {
             // (The next who comes by tells the driver.)
@@ -382,11 +412,11 @@ fn give(wanted: u8, least: u32) {
                 }
                 false
             }
-            Some(Ok(api)) => tell(api, on && !own && !paused, boost || lifted, least).inspect_err(|answer| tracing::warn!("Reflex: the driver refuses the low latency mode: {answer}")).is_ok(),
+            Some(Ok(api)) => tell(api, on && wanted & OWN == 0 && !paused, boost || lifted, least).inspect_err(|answer| tracing::warn!("Reflex: the driver refuses the low latency mode: {answer}")).is_ok(),
         }
     };
     if taken {
-        let holds = match (on, own, paused) {
+        let holds = match (on, wanted & OWN != 0, paused) {
             (false, ..) => "",
             (_, true, _) => "; we hold the ticks",
             (.., true) => "; nobody holds the ticks, the processor is the limit (LARP_REFLEX_CPU_SLEEP)",
@@ -524,6 +554,10 @@ fn mark(to: To, frame: u64, kind: Kind) {
     COUNTS[5].fetch_add((!taken).into(), Relaxed);
 }
 
+fn driver_sleeps(given: u8, policy: Holder) -> bool {
+    given & (OWN | PAUSED) == 0 && policy != Holder::Nobody
+}
+
 fn tick_begins() {
     let Some(to) = api() else { return };
     let given = GIVEN.load(Relaxed);
@@ -531,7 +565,7 @@ fn tick_begins() {
     // (Before the sleep: Streamline's is that of the frame the tick makes.)
     let frame = number();
     let mut slept = 0;
-    if !own && given & PAUSED == 0 && holder() != Holder::Nobody {
+    if driver_sleeps(given, holder()) {
         let began = Instant::now();
         let taken = match to {
             // SAFETY: the renderer's device.
@@ -761,7 +795,29 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn the_ticks_of_what_streamline_shows_are_the_drivers() {
+    fn native_streamline_2x_can_use_the_hold_without_a_second_sleep() {
+        for mode in [ON, BOOST] {
+            for each in 1..=3 {
+                for fix in [false, true] {
+                    let paced = driver_paces(each, fix, false, || false);
+                    let own = own_hold(Holder::Auto, each, true, false, false, paced);
+                    assert_eq!(own, fix && each == 1);
+                    let given = mode | STREAMLINE | GENERATES | if own { OWN } else { 0 };
+                    assert_eq!(through_streamline(given), (u32::from(mode), own));
+                    assert_eq!(driver_sleeps(given, Holder::Auto), !own);
+                }
+            }
+        }
+        assert!(driver_paces(1, true, false, || true), "proxy");
+        assert!(driver_paces(1, true, true, || false), "driver refused the hold");
+        assert!(!own_hold(Holder::Auto, 1, true, true, false, false), "refresh holds the pictures");
+        assert!(!own_hold(Holder::Auto, 1, true, false, true, false), "the hold gave up");
+        assert!(!driver_sleeps(BOOST | STREAMLINE | GENERATES, Holder::Nobody));
+        assert!(!driver_sleeps(BOOST | PAUSED, Holder::Driver));
+    }
+
+    #[test]
+    fn explicit_sleep_choices_and_driver_paced_generation() {
         let of = |holder, each| own_hold(holder, each, true, false, false, true);
         assert!((1..=3).all(|each| !of(Holder::Auto, each) && !of(Holder::Driver, each) && !of(Holder::Nobody, each) && of(Holder::Hold, each)));
         // (Its sleep is left out by nobody then.)

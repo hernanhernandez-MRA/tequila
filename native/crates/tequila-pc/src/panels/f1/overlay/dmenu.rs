@@ -32,6 +32,8 @@ pub enum Tone {
 /// bad (coral), a fact (cyan) or quiet (muted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mark {
+    // (Kept with the box's other accents: no row's tag is one yet.)
+    #[allow(dead_code)]
     Good,
     Warn,
     Bad,
@@ -119,11 +121,6 @@ impl BarSpot {
     /// move in.
     pub fn order(menus: usize) -> Vec<BarSpot> {
         (0..menus).map(BarSpot::Menu).chain([BarSpot::Zip, BarSpot::Close, BarSpot::Save, BarSpot::SaveMore]).collect()
-    }
-
-    /// Whether it opens a menu rather than acting.
-    pub fn opens_menu(self) -> bool {
-        matches!(self, BarSpot::Menu(_) | BarSpot::SaveMore)
     }
 }
 
@@ -426,11 +423,6 @@ pub fn rows_shown(has_bar: bool) -> usize {
     }
 }
 
-/// The list as last painted: its tab, first row, rows in all and rows shown.
-pub fn painted_list() -> Option<(usize, usize, usize, usize)> {
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|h| h.list)
-}
-
 /// What lies under a point of the box (a click): a tab, a row of [`MenuView::rows`] (and
 /// whether on its arrow that steps back), an answer to the reset question, a place on the
 /// action bar, an entry (of [`BarMenu::lines`]) of the menu open, or anything else while a
@@ -465,8 +457,6 @@ struct Hits {
     /// Each row: its rect, its left arrow's span and its tags' span (x, from the box's left).
     rows: Vec<(usize, [u32; 4], Option<(u32, u32)>, Option<(u32, u32)>)>,
     answers: Vec<(bool, [u32; 4])>,
-    /// The list: its tab, first row, rows in all and rows shown ([`painted_list`]).
-    list: (usize, usize, usize, usize),
     /// The action bar's places, the open menu's entries (by line) and the menu's panel.
     bar: Vec<(BarSpot, [u32; 4])>,
     entries: Vec<(usize, [u32; 4])>,
@@ -915,12 +905,8 @@ fn draw_menu(c: &mut Canvas, menu: &BarMenu, places: &BarPlaces, text: f32, k: f
     }
 }
 
-/// The box's picture for a picture `height` lines high: its size and the canvas.
-fn render(v: &MenuView, height: u32) -> Option<(Canvas, Hits)> {
-    render_in(v, height, height)
-}
-
-/// [`render`] on an output `out_h` pixels high (the column takes its whole height).
+/// The box's picture for a picture `height` lines high, on an output `out_h` pixels high (the
+/// column takes its whole height): the canvas and where its parts are.
 fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
     let (k, width, box_h) = layout(height);
     let g = if v.dock { Geo::docked(out_h as f32 / k) } else { Geo::boxed() };
@@ -1263,7 +1249,6 @@ fn render_in(v: &MenuView, height: u32, out_h: u32) -> Option<(Canvas, Hits)> {
     let total = listed.len();
     let picked_at = listed.iter().position(|&i| i == v.picked);
     let top_row = list_top(v.top, picked_at, total, shown);
-    hits.list = (v.tab, top_row, total, shown);
     for (slot, (i, row)) in listed
         .iter()
         .map(|&i| (i, &v.rows[i]))

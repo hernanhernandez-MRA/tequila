@@ -1,15 +1,15 @@
 //! Whether a program of ours does what the title's own does, asked in the game (`docs/PC_RENDER.md`, "Proving our programs").
 //!
-//! The pack holds both forms of every program we wrote anew: ours, and the title's own as it was translated ([`pack::TITLES`]). With
+//! The reference for a swap or a Native override is the pack's unmodified form 0. Otherwise it is the title's translation ([`pack::TITLES`]). With
 //! `LARP_PC_RENDER_PROVE=1` (or hashes with `+` between them) some of the calls that run such a program are made three times, on the same inputs and
-//! into the same memory: what they may write is put aside; the title's own runs, its results are copied out and what was there is put back;
+//! into the same memory: what they may write is put aside; the reference runs, its results are copied out and what was there is put back;
 //! the same once more, to learn what of it is an accident of the order threads run in; then ours runs as it always does, and the game goes on with
 //! that. Some frames later a thread compares the three ([`super::super::compared`]) and writes a line for each thing the call wrote to `proofs.txt`.
 //! Nothing depends on two runs of the game being alike.
 //!
 //! What a program that is not the same was given and what came of it goes into a folder of its own, whole: the bytes of its constants, its
 //! views and its results, with a list that says what is what.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -17,8 +17,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use super::super::compared::{Found, Texels, Verdict};
-use super::super::pack::{Pack, TITLES};
-use super::super::sheet;
+use super::super::pack::{PROVE_FIRST, PROVE_PIXEL, Pack, TITLES};
+use super::super::{created, device, sheet};
 use super::*;
 use crate::render::desc::Stage;
 
@@ -47,8 +47,10 @@ struct Wanted {
     most: u32,
     /// Programs whose inputs are kept whole at the first chance.
     whole: Vec<u64>,
-    /// Those with both forms, compute and pixel.
-    there: Vec<(u64, Stage)>,
+    /// The pipeline form to use as a reference for each candidate.
+    there: BTreeMap<(u64, Stage), u8>,
+    /// A live device owns the descriptions. Recorder tests use synthetic object numbers.
+    describe: fn(usize) -> Option<Arc<[u8]>>,
 }
 
 /// What became of a program so far.
@@ -62,11 +64,12 @@ struct Turn {
     last: Option<Instant>,
     differs: bool,
     folders: u32,
+    failures: BTreeSet<String>,
 }
 
 static ON: AtomicBool = AtomicBool::new(false);
 static WANTED: Mutex<Option<Arc<Wanted>>> = Mutex::new(None);
-static TURNS: Mutex<BTreeMap<u64, Turn>> = Mutex::new(BTreeMap::new());
+static TURNS: Mutex<BTreeMap<(u64, Stage), Turn>> = Mutex::new(BTreeMap::new());
 static WAITING: AtomicU64 = AtomicU64::new(0);
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static NUMBER: AtomicU64 = AtomicU64::new(0);
@@ -85,28 +88,72 @@ fn hashes(of: &str) -> Vec<u64> {
     of.split(|c: char| !c.is_ascii_hexdigit()).filter(|h| h.len() == 16).filter_map(|h| u64::from_str_radix(h, 16).ok()).collect()
 }
 
+fn selection(what: &str) -> Option<Vec<u64>> {
+    match what.trim() {
+        "" | "0" => None,
+        "1" => Some(Vec::new()),
+        names => {
+            let named = hashes(names);
+            (!named.is_empty()).then_some(named)
+        }
+    }
+}
+
 /// Reads the switches. Returned: the compute programs whose other form is wanted, to be made with the pipelines.
 pub(crate) fn asked(pack: &Pack) -> Vec<(u64, u8)> {
     let said = |name: &str| std::env::var(name).unwrap_or_default();
-    let what = said("LARP_PC_RENDER_PROVE");
-    if matches!(what.trim(), "" | "0") {
-        return Vec::new();
-    }
+    let Some(named) = selection(&said("LARP_PC_RENDER_PROVE")) else { return Vec::new() };
     let folder = std::env::var_os("LARP_PC_RENDER_PROVE_TO").map_or_else(|| std::env::temp_dir().join("tequila-proofs"), Into::into);
     let most = said("LARP_PC_RENDER_PROVE_MOST").trim().parse().unwrap_or(48);
-    begin(pack, hashes(&what), folder, most, hashes(&said("LARP_PC_RENDER_PROVE_WHOLE")))
+    begin(pack, named, folder, most, hashes(&said("LARP_PC_RENDER_PROVE_WHOLE")), device::described)
 }
 
-fn begin(pack: &Pack, named: Vec<u64>, folder: PathBuf, most: u32, whole: Vec<u64>) -> Vec<(u64, u8)> {
+/// Only called after the proof switch. Ask the same pack as the workers so all
+/// vendor, binding, exclusion and swap precedence rules apply. A forced title
+/// has its own bindings and must not be mistaken for a Native override.
+fn references(pack: &Pack, named: &[u64]) -> BTreeMap<(u64, Stage), u8> {
+    let chosen = |hash| named.is_empty() || named.contains(&hash);
+    let mut there: BTreeMap<_, _> = pack.seconds()
+        .filter(|&(hash, stage, form)| form == TITLES && matches!(stage, Stage::Compute | Stage::Pixel) && chosen(hash))
+        .map(|(hash, stage, form)| ((hash, stage), form))
+        .collect();
+    for (hash, stage) in pack.programs() {
+        // The recorder only replays whole-pixel draws.
+        if stage == Stage::Quad || !chosen(hash) {
+            continue;
+        }
+        let form = if stage == Stage::Pixel { PROVE_PIXEL } else { PROVE_FIRST };
+        let Some(original) = pack.second(hash, stage, form) else { continue };
+        let (original, active) = match (original, pack.program(hash, stage)) {
+            (Ok(original), Ok(active)) => (original, active),
+            (Err(why), _) | (_, Err(why)) => {
+                tracing::warn!("{hash:016x} {stage:?} NOT PROVED: {why}");
+                there.remove(&(hash, stage));
+                continue;
+            }
+        };
+        if !Arc::ptr_eq(&active.bindings, &original.bindings) {
+            there.remove(&(hash, stage));
+        } else if !std::ptr::eq(&*active.code, &*original.code) && *active.code != *original.code {
+            there.insert((hash, stage), form);
+        }
+    }
+    there
+}
+
+fn begin(pack: &Pack, named: Vec<u64>, folder: PathBuf, most: u32, whole: Vec<u64>, describe: fn(usize) -> Option<Arc<[u8]>>) -> Vec<(u64, u8)> {
     if let Err(e) = std::fs::create_dir_all(&folder) {
         tracing::warn!("PC renderer: nothing is proved: {}: {e}", folder.display());
         return Vec::new();
     }
-    let there: Vec<(u64, Stage)> =
-        pack.seconds().filter(|&(hash, stage, form)| form == TITLES && matches!(stage, Stage::Compute | Stage::Pixel) && (named.is_empty() || named.contains(&hash))).map(|(hash, stage, _)| (hash, stage)).collect();
-    tracing::info!("PC renderer: {} programs of ours are held against the title's own; what comes of it goes to {}", there.len(), folder.display());
-    let compute = there.iter().filter(|(_, stage)| *stage == Stage::Compute).map(|&(hash, _)| (hash, TITLES)).collect();
-    *locked(&WANTED) = Some(Arc::new(Wanted { folder, most, whole, there }));
+    let there = references(pack, &named);
+    let originals = there.values().filter(|&&form| form != TITLES).count();
+    tracing::info!("PC renderer: {originals} overrides against pack form 0, {} programs against the title's own, proofs in {}", there.len() - originals, folder.display());
+    if there.is_empty() {
+        return Vec::new();
+    }
+    let compute = there.iter().filter_map(|(&(hash, stage), &form)| (stage == Stage::Compute).then_some((hash, form))).collect();
+    *locked(&WANTED) = Some(Arc::new(Wanted { folder, most, whole, there, describe }));
     ON.store(true, Relaxed);
     compute
 }
@@ -114,11 +161,8 @@ fn begin(pack: &Pack, named: Vec<u64>, folder: PathBuf, most: u32, whole: Vec<u6
 /// Whether this call of a program is one to prove, and whether its inputs are wanted whole. (A program has its first few turns at once, the others
 /// now and then, each at another of its calls in the frame.)
 fn turn(wanted: &Wanted, hash: u64, stage: Stage, frame: u64) -> Option<bool> {
-    if !wanted.there.contains(&(hash, stage)) {
-        return None;
-    }
     let mut turns = locked(&TURNS);
-    let t = turns.entry(hash).or_default();
+    let t = turns.entry((hash, stage)).or_default();
     if t.frame != frame {
         (t.frame, t.before, t.seen) = (frame, t.seen, 0);
     }
@@ -445,6 +489,9 @@ impl Recorder {
 
     /// Bytes at a title address into a buffer, or out of it.
     unsafe fn bytes_aside(&self, list: &ID3D12GraphicsCommandList7, address: u64, len: u64, other: (&ID3D12Resource, u64), out: bool) {
+        if !out {
+            self.r.buffers.invalidate(address, len);
+        }
         let (mut from, end) = (address, address + len);
         while from < end {
             let Some((buffer, at)) = self.r.space.place_of_any(from) else { return };
@@ -521,8 +568,13 @@ impl Recorder {
                         self.tracker.emit(list);
                         match (indirect, cut) {
                             (_, Some(at)) => list.ExecuteIndirect(&r.signatures[2], 1, &r.parts.numbers, Parts::place(at, part), None, 0),
-                            (None, _) => list.Dispatch((groups[0] - part * PART).min(PART), groups[1], groups[2]),
-                            (Some(address), _) => _ = self.indirect(list, 2, address),
+                            (None, _) => list.Dispatch((groups[0] - part * PART).min(PART), groups[1].min(PART), groups[2].min(PART)),
+                            (Some(address), _) => {
+                                if !self.indirect(list, 2, address) {
+                                    self.first_group = 0;
+                                    return false;
+                                }
+                            }
                         }
                     }
                     self.first_group = 0;
@@ -535,8 +587,8 @@ impl Recorder {
                     match work {
                         Work::Vertices { count, instances, first } => list.DrawInstanced(count, instances, first, 0),
                         Work::Indices { count, instances, first, base } => list.DrawIndexedInstanced(count, instances, first, base, 0),
-                        Work::Groups { count } => list.DispatchMesh(count, 1, 1),
-                        Work::Indirect { kind, address } => _ = self.indirect(list, kind, address),
+                        Work::Groups { count } => list.DispatchMesh(count.min(PART), 1, 1),
+                        Work::Indirect { kind, address } => return self.indirect(list, kind, address),
                     }
                 }
             }
@@ -544,7 +596,39 @@ impl Recorder {
         }
     }
 
-    /// The call that is about to be made with `made`, everything set, is made with the title's own program first, twice, if it is one's turn. What
+    /// Use the renderer's own pipeline cache and retirement rules. Check the
+    /// description against the bound pipeline before changing only its form.
+    fn reference(&self, wanted: &Wanted, hash: u64, stage: Stage, form: u8) -> Option<Arc<Made>> {
+        let programs = &self.r.programs;
+        if stage == Stage::Compute {
+            return programs.second(hash, form).cloned();
+        }
+        let (object, program) = self.program.as_ref()?;
+        if form == TITLES {
+            return programs.titles(program);
+        }
+        let words = (wanted.describe)(*object)?;
+        let mut of = created::pipeline(&words).ok()?;
+        if !program.is_usual(&programs.pipelines.get(&of, false)) {
+            return None;
+        }
+        of.form = form;
+        let reference = programs.pipelines.get(&of, false);
+        if let Some(why) = reference.failed() {
+            // A failed pipeline stays in the cache and may be asked for every draw.
+            let mut turns = locked(&TURNS);
+            let reported = &mut turns.entry((hash, stage)).or_default().failures;
+            if !reported.contains(why) {
+                reported.insert(why.to_owned());
+                drop(turns);
+                tracing::warn!("{hash:016x} {stage:?} NOT PROVED against pack form 0: {why}");
+            }
+            return None;
+        }
+        programs.pipelines.want(&reference).then_some(reference)
+    }
+
+    /// The call that is about to be made with `made`, everything set, is made with the reference first, twice, if it is one's turn. What
     /// that wrote is taken back, and all is set for ours again. [`Self::proved`] wants to hear when that is recorded.
     ///
     /// # Safety
@@ -553,26 +637,34 @@ impl Recorder {
         let nothing = Proof(None);
         let Some(wanted) = locked(&WANTED).clone() else { return nothing };
         let r = self.shared();
-        let (hash, stage) = match (pipe, self.hashes()) {
-            (Pipe::Graphics, [_, _, Some(h)]) => (h, Stage::Pixel),
-            (Pipe::Graphics, _) | (_, [None, ..]) => return nothing,
-            (_, [Some(h), ..]) => (h, Stage::Compute),
-        };
         // (What the engine asks of the draws it makes would count ours twice more.)
-        if !wanted.there.contains(&(hash, stage)) || pipe == Pipe::Graphics && !self.asking.is_empty() {
+        if pipe == Pipe::Graphics && !self.asking.is_empty() {
             return nothing;
         }
-        let title = match stage {
-            Stage::Compute => r.programs.second(hash, TITLES).cloned(),
-            _ => self.program.as_ref().and_then(|(_, p)| r.programs.titles(p)),
+        let Some((_, program)) = self.program.as_ref() else { return nothing };
+        let [compute, vertex, pixel] = program.hashes();
+        let candidates = match pipe {
+            Pipe::Graphics => [(pixel, Stage::Pixel), (vertex, Stage::Vertex), (program.mesh(), Stage::Mesh)],
+            _ => [(compute, Stage::Compute), (None, Stage::Vertex), (None, Stage::Mesh)],
         };
-        let Some(title) = title else { return nothing };
-        let form = match &self.program {
-            Some((_, p)) if !p.is_usual(made) => if raw_shadows::asked() { pack::RAW_SHADOWS } else { pack::REFLECTIONS },
-            _ => 0,
-        };
-        let Some(whole) = turn(&wanted, hash, stage, r.space.frames()) else { return nothing };
-        let mut said = format!("frame {} list {} {pipe:?} {}", r.space.frames(), self.number, self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default());
+        let usual = program.is_usual(made);
+        let next = candidates.into_iter().find_map(|(hash, stage)| {
+            let hash = hash?;
+            let &reference = wanted.there.get(&(hash, stage))?;
+            // Raw reflections and shadows can replace the override for this dispatch.
+            if !usual && reference != TITLES {
+                return None;
+            }
+            let title = self.reference(&wanted, hash, stage, reference)?;
+            let whole = turn(&wanted, hash, stage, r.space.frames())?;
+            Some((hash, stage, reference, title, whole))
+        });
+        let Some((hash, stage, reference, title, whole)) = next else { return nothing };
+        let form = if usual { 0 } else if raw_shadows::asked() { pack::RAW_SHADOWS } else { pack::REFLECTIONS };
+        let mut said = format!("frame {} list {} {pipe:?} {}", r.space.frames(), self.number, program.names());
+        if reference != TITLES {
+            said.push_str(" override vs pack form 0");
+        }
         _ = match call {
             Call::Groups(g, None) => write!(said, " groups {} {} {}", g[0], g[1], g[2]),
             Call::Groups(_, Some(a)) => write!(said, " groups at {a:#x}"),
@@ -618,6 +710,7 @@ impl Recorder {
             self.as_before(&case);
             let mut ours = Overrides::default();
             ours.swap(&mut self.first_word, &mut self.first_group);
+            let mut complete = true;
             for n in [TITLE, AGAIN] {
                 let ran = self.call(list, pipe, &title, call);
                 self.at_home(list, &case);
@@ -627,7 +720,8 @@ impl Recorder {
                 self.put_aside(list, &case, true);
                 self.as_before(&case);
                 if !ran {
-                    say(&wanted, &format!("{hash:016x} {stage:?} form {form} NOT PROVED: the title's own does not run | {}", case.said));
+                    say(&wanted, &format!("{hash:016x} {stage:?} form {form} NOT PROVED: the reference does not run | {}", case.said));
+                    complete = false;
                     break;
                 }
             }
@@ -639,7 +733,10 @@ impl Recorder {
             self.arguments(list, pipe, made, if pipe == Pipe::Graphics { 0xf } else { 0 });
             self.tracker.emit(list);
             self.worked = true;
-            Proof(Some(case))
+            // A failed replay still owns copies referenced by the list. Retire
+            // them through Proof::drop without comparing an unwritten buffer.
+            let proof = Proof(Some(case));
+            if complete { proof } else { nothing }
         }
     }
 
@@ -661,7 +758,7 @@ impl Recorder {
 /// For the tests: [`asked`] without the switches, whether anything waits for the card or a thread, and nothing asked any more.
 #[cfg(test)]
 pub(super) fn asked_for(pack: &Pack, folder: &std::path::Path) -> Vec<(u64, u8)> {
-    begin(pack, Vec::new(), folder.to_owned(), 8, Vec::new())
+    begin(pack, Vec::new(), folder.to_owned(), 8, Vec::new(), |_| None)
 }
 #[cfg(test)]
 pub(super) fn waits() -> u64 {
@@ -819,7 +916,7 @@ fn of_copies(wanted: &Wanted, case: &Case, number: u64, copies: [&[u8]; 4]) -> R
     }
     let keeps = {
         let mut turns = locked(&TURNS);
-        let t = turns.entry(case.hash).or_default();
+        let t = turns.entry((case.hash, case.stage)).or_default();
         t.differs |= worst == Verdict::Different;
         let keeps = t.folders < FOLDERS && (case.whole || worst == Verdict::Different && t.folders == 0) && WRITTEN.load(Relaxed) < DISK;
         t.folders += u32::from(keeps);
@@ -866,6 +963,70 @@ fn rows_of(item: &Item, part: usize, copy: &[u8], to: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::bindings::tests::{COMPUTE, Data, MESH, PIXEL, VERTEX};
+    use crate::render::pack::{NATIVE, tests::pack};
+
+    #[test]
+    fn proving_all_requires_an_explicit_one() {
+        for off in ["", " 0 ", "off", "false", "not a hash"] {
+            assert_eq!(selection(off), None);
+        }
+        assert_eq!(selection(" 1 "), Some(vec![]));
+        assert_eq!(selection("0000000000000011+0000000000000012"), Some(vec![0x11, 0x12]));
+    }
+
+    #[test]
+    fn swap_beats_titles_but_its_reference_keeps_the_original_code_and_bindings() {
+        let dir = std::env::temp_dir().join(format!("tequila-prove-swap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("0000000000000011.compute.dxil");
+        // Opaque bytes of the same length, never submitted to the driver.
+        let swap = b"the swapped program";
+        let original = b"the initial program";
+        std::fs::write(&file, swap).unwrap();
+        let words = || Data::of(COMPUTE).written();
+        let programs = [
+            (0x11, 3, 0, words(), original.to_vec()),
+            (0x11, 3, TITLES, words(), b"title".to_vec()),
+            (0x12, 3, 0, words(), b"no other form".to_vec()),
+            (0x13, 3, 0, words(), b"ordinary".to_vec()),
+            (0x13, 3, TITLES, words(), b"title".to_vec()),
+        ];
+        let pack = pack("proof-swap", &programs).with_others(Some(dir.clone()));
+        assert_eq!(references(&pack, &[]), BTreeMap::from([((0x11, Stage::Compute), PROVE_FIRST), ((0x13, Stage::Compute), TITLES)]));
+        assert_eq!(references(&pack, &[0x11]), BTreeMap::from([((0x11, Stage::Compute), PROVE_FIRST)]));
+        let active = pack.program(0x11, Stage::Compute).unwrap();
+        let reference = pack.second(0x11, Stage::Compute, PROVE_FIRST).unwrap().unwrap();
+        assert_eq!(&*active.code, swap);
+        assert_eq!(&*reference.code, original);
+        assert!(Arc::ptr_eq(&active.bindings, &reference.bindings));
+        drop(active);
+        std::fs::write(&file, original).unwrap();
+        assert_eq!(references(&pack, &[0x11]), BTreeMap::from([((0x11, Stage::Compute), TITLES)]));
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn native_overrides_are_provable_without_titles_and_only_the_selected_stage_changes() {
+        let entry = |hash, stage, kind| {
+            [(hash, stage, 0, Data::of(kind).written(), b"original".to_vec()), (hash, stage, NATIVE, vec![], b"native".to_vec())]
+        };
+        let mut entries = [entry(1, 1, VERTEX), entry(2, 2, PIXEL), entry(3, 4, MESH), entry(4, 3, COMPUTE), entry(5, 0, PIXEL)].concat();
+        entries.push((6, 3, 0, Data::of(COMPUTE).written(), b"identical".to_vec()));
+        entries.push((6, 3, NATIVE, vec![], b"identical".to_vec()));
+        let pack = pack("proof-native", &entries);
+        let refs = references(&pack, &[]);
+        assert_eq!(refs.len(), 4);
+        for (hash, stage) in [(1, Stage::Vertex), (2, Stage::Pixel), (3, Stage::Mesh), (4, Stage::Compute)] {
+            let form = refs[&(hash, stage)];
+            let partner = if stage == Stage::Pixel { PROVE_FIRST } else { PROVE_PIXEL };
+            assert_eq!(&*pack.second(hash, stage, form).unwrap().unwrap().code, b"original");
+            assert_eq!(&*pack.second(hash, stage, partner).unwrap().unwrap().code, b"native");
+            assert_eq!(&*pack.program(hash, stage).unwrap().code, b"native");
+        }
+        assert!(references(&pack, &[5, 6]).is_empty());
+    }
 
     #[test]
     fn the_replacement_gets_its_whole_group_base_back() {

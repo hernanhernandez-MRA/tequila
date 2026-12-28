@@ -248,14 +248,6 @@ pub(super) struct Plan {
     pub(super) ignored: Vec<String>,
 }
 
-impl Plan {
-    /// How many values the plan sets.
-    #[cfg(test)]
-    pub(super) fn count(&self) -> usize {
-        self.settings.len() + self.menu.len() + self.starts.len() + self.controls.count() + self.controller.len()
-    }
-}
-
 fn flag(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Some(true),

@@ -3,11 +3,13 @@
 //! The console had a piece of hardware that read, unpacked and put in place what the engine asked for. Here a few threads do: each takes the next
 //! read, has it from Windows, unpacks it into its place and says that it has landed. What is urgent goes first, but not at the cost of everything
 //! else ([`Lanes`]).
+//!
+//! What is damaged in memory is taken from the drive ([`Reads::from_drive`]): from Darner 6c3248b9 (GPL-3.0-or-later).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use larp_formats::bcpack::{self, Tables};
 use windows_sys::Win32::System::Threading::{INFINITE, WaitOnAddress, WakeByAddressAll};
@@ -102,11 +104,16 @@ impl Left {
 
     /// Until there are none.
     pub(super) fn wait(&self) {
+        let mut began = None;
         loop {
             let left = self.reads.load(SeqCst);
             if left == 0 {
+                if let Some(since) = began && let Some(reads) = READS.get() {
+                    reads.counts.blocked.fetch_max(Instant::now().duration_since(since).as_micros() as u64, Relaxed);
+                }
                 return;
             }
+            began.get_or_insert_with(Instant::now);
             // SAFETY: both hold four bytes; it returns when they differ, or somebody says that they do.
             unsafe { WaitOnAddress(self.reads.as_ptr().cast(), (&raw const left).cast(), 4, INFINITE) };
         }
@@ -119,6 +126,9 @@ pub(super) struct Underway {
     landing: Landing,
     left: Arc<Left>,
     since: Instant,
+    queued: Instant,
+    /// Number of consecutive pieces of this submission remaining, including this one.
+    run: usize,
     number: u64,
     lane: usize,
 }
@@ -126,7 +136,9 @@ pub(super) struct Underway {
 impl Underway {
     /// (The renderer is asked at once where it goes: what a texture is read into is known by its address only until all of it is there.)
     pub(super) fn new(read: Read, left: Arc<Left>) -> Underway {
-        Underway { landing: landing(read.to, read.bytes as usize), read, left, since: Instant::now(), number: 0, lane: URGENT }
+        let landing = landing(read.to, read.bytes as usize);
+        let since = Instant::now();
+        Underway { landing, read, left, since, queued: since, run: 1, number: 0, lane: URGENT }
     }
 
     /// What it takes of the threads' time, more or less.
@@ -152,26 +164,44 @@ struct Lanes {
     paid: [u64; 3],
     /// How often in a row something went before the oldest; nothing: it never does.
     before: Option<u32>,
+    rebase: bool,
+    /// So many threads at the most do what is wanted sometime while something else keeps coming (`None`: all of them may).
+    most: Option<usize>,
+    /// How many do.
+    sometime: usize,
+    /// When something more urgent came last.
+    pressed: Option<Instant>,
 }
 
 impl Default for Lanes {
     fn default() -> Lanes {
-        Lanes { waiting: Default::default(), paid: [0; 3], before: Some(0) }
+        Lanes { waiting: Default::default(), paid: [0; 3], before: Some(0), rebase: true, most: None, sometime: 0, pressed: None }
     }
 }
 
 impl Lanes {
     const PRICE: [u64; 3] = [1, 4, 16];
     const BEFORE: u32 = 3;
+    /// So long after the last of the more urgent reads one thread stays free for the next.
+    const PRESSED: Duration = Duration::from_millis(250);
 
     fn add(&mut self, lane: usize, reads: impl Iterator<Item = Underway>) {
         // (One that had nothing to do cannot save up for later.)
-        if self.waiting[lane].is_empty()
-            && let Some(least) = (0..3).filter(|&other| !self.waiting[other].is_empty()).map(|other| self.paid[other]).min()
-        {
-            self.paid[lane] = self.paid[lane].max(least);
+        if self.waiting[lane].is_empty() {
+            if let Some(least) = (0..3).filter(|&other| !self.waiting[other].is_empty()).map(|other| self.paid[other]).min() {
+                self.paid[lane] = self.paid[lane].max(least);
+            } else if self.rebase {
+                // A lane that ran alone in the previous burst must not owe the next one
+                // its entire cost. Otherwise background work can outrank a new urgent burst.
+                self.paid = [0; 3];
+                self.before = self.before.map(|_| 0);
+            }
         }
-        self.waiting[lane].extend(reads.map(|read| Underway { lane, ..read }));
+        let queued = Instant::now();
+        if lane != SOMETIME {
+            self.pressed = Some(queued);
+        }
+        self.waiting[lane].extend(reads.map(|read| Underway { lane, queued, ..read }));
     }
 
     /// Which of the urgent ones goes before the oldest.
@@ -181,25 +211,64 @@ impl Lanes {
         }
         let waiting = &self.waiting[URGENT];
         let oldest = &waiting.front()?.left;
-        let others = waiting.iter().enumerate().filter(|(_, one)| !Arc::ptr_eq(&one.left, oldest));
-        let asked = others.filter_map(|(i, one)| Some((one.left.asked.load(Relaxed), i)).filter(|&(asked, _)| asked != 0));
-        asked.min().map(|(_, i)| i)
+        // Only a run's head can win (same Left, earliest index). Removing it leaves
+        // every other piece's suffix length valid, even for a barrier overtaking FIFO.
+        let mut best = (u64::MAX, usize::MAX);
+        let mut i = 0;
+        while let Some(one) = waiting.get(i) {
+            if !Arc::ptr_eq(&one.left, oldest) {
+                let asked = one.left.asked.load(Relaxed);
+                if asked != 0 {
+                    best = best.min((asked, i));
+                }
+            }
+            i += one.run;
+        }
+        (best.1 != usize::MAX).then_some(best.1)
+    }
+
+    /// Whether one more thread may do what is wanted sometime. If all of them did, a texture the player is about to see would wait until one is
+    /// through with it.
+    fn may(&self) -> bool {
+        self.most.is_none_or(|most| self.sometime < most || self.pressed.is_none_or(|at| at.elapsed() >= Self::PRESSED))
+    }
+
+    /// A thread is through with what it took from this lane.
+    fn over(&mut self, lane: usize) {
+        self.sometime -= usize::from(lane == SOMETIME);
+    }
+
+    /// Somebody who sleeps could do something: he may have found only what he was not to begin.
+    fn spare(&self) -> bool {
+        self.most.is_some() && !self.waiting[SOMETIME].is_empty() && self.may()
     }
 
     fn next(&mut self) -> Option<Underway> {
-        let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty()).min_by_key(|&lane| self.paid[lane])?;
+        let lane = (0..3).filter(|&lane| !self.waiting[lane].is_empty() && (lane != SOMETIME || self.may())).min_by_key(|&lane| self.paid[lane])?;
         let first = if lane == URGENT { self.awaited() } else { None };
         if lane == URGENT {
             self.before = self.before.map(|n| if first.is_some() { n + 1 } else { 0 });
         }
         let next = self.waiting[lane].remove(first.unwrap_or(0))?;
         self.paid[lane] += next.cost() * Self::PRICE[lane];
+        self.sometime += usize::from(lane == SOMETIME);
         Some(next)
     }
 
     /// What comes behind this one, as far as anyone knows by now.
-    fn behind(&self, lane: usize) -> Option<Read> {
+    fn behind(&self, lane: usize, guard: bool) -> Option<Read> {
+        if guard && self.waiting[..lane].iter().any(|q| !q.is_empty()) {
+            return None;
+        }
         self.waiting[lane].front().map(|next| next.read)
+    }
+}
+
+fn group(reads: &mut [Underway]) {
+    for run in reads.chunk_by_mut(|a, b| Arc::ptr_eq(&a.left, &b.left)) {
+        for (i, piece) in run.iter_mut().rev().enumerate() {
+            piece.run = i + 1;
+        }
     }
 }
 
@@ -247,6 +316,13 @@ struct Counts {
     unpacking: AtomicU64,
     /// The longest a read has waited for its turn, in microseconds.
     waited: AtomicU64,
+    started: [AtomicU64; 3],
+    queue_us: [AtomicU64; 3],
+    blocked: AtomicU64,
+    prefetch_us: AtomicU64,
+    to_decode_us: AtomicU64,
+    zlib_us: AtomicU64,
+    bcpack_us: AtomicU64,
     failed: AtomicU64,
 }
 
@@ -260,6 +336,11 @@ struct Reads {
     warm: Warm,
     tables: Option<Tables>,
     counts: Counts,
+    group: bool,
+    lazy_places: bool,
+    guard: bool,
+    unpin: bool,
+    shield: ReaderShield,
 }
 
 static READS: OnceLock<Reads> = OnceLock::new();
@@ -277,11 +358,12 @@ struct Room {
 }
 
 impl Room {
+    const KEPT: usize = 16 << 20;
+
     /// What only one read in many has needed goes again.
     fn tidy(&mut self) {
-        const KEPT: usize = 16 << 20;
         for buffer in [&mut self.packed, &mut self.other] {
-            if buffer.capacity() > KEPT {
+            if buffer.capacity() > Self::KEPT {
                 *buffer = Vec::new();
             }
         }
@@ -306,7 +388,14 @@ impl<T: Into<String>> From<T> for Wrong {
 /// it is tried once more; none: there is none then either. (From Tequila's `crates/larp-hle/src/modules/dstorage.rs`, GPL-3.0-or-later.)
 fn part(buffer: &mut Vec<u8>, bytes: usize, free: impl FnOnce()) -> Option<&mut [u8]> {
     if buffer.len() < bytes {
-        if buffer.try_reserve(bytes - buffer.len()).is_err() {
+        // Doubling a 9 MiB buffer for a 10 MiB read would make tidy discard it immediately.
+        // Keep geometric growth up to the limit and ask only for the bytes needed above it.
+        let room = if bytes > buffer.capacity() && buffer.capacity() > Room::KEPT / 2 && pool_opt() {
+            buffer.try_reserve_exact(bytes.max(Room::KEPT) - buffer.len())
+        } else {
+            buffer.try_reserve(bytes - buffer.len())
+        };
+        if room.is_err() {
             *buffer = Vec::new();
             free();
             buffer.try_reserve_exact(bytes).ok()?;
@@ -322,11 +411,82 @@ fn ordered(asked: Option<&str>) -> Option<u32> {
     (!off).then_some(0)
 }
 
+pub(super) fn enabled(name: &str) -> bool {
+    shield::on(std::env::var(name).ok().as_deref(), true)
+}
+
+pub(super) fn pool_opt() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled("LARP_PC_STREAM_POOL_OPT"))
+}
+
+/// Size the automatic pool using the whole process, including CPUs outside the frame mask.
+/// LARP_PC_READ_WORKERS=0 keeps Native's base pool. An explicit size still wins.
+fn workers(base: usize, logical: usize, scale: bool, asked: Option<&str>) -> usize {
+    match asked.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(0) => return base.max(1),
+        Some(n) => return n.min(16),
+        None => {}
+    }
+    let floor = match logical {
+        20.. => 8,
+        16.. if scale => 6,
+        12.. if scale => 5,
+        _ => 1,
+    };
+    let count = base.max(floor);
+    if scale && logical != 0 { count.min((logical / 2).max(1)) } else { count }
+}
+
+/// How many of the threads may do what is wanted sometime while the rest keeps coming. (With fewer than three, one is too many to go without.)
+/// `LARP_PC_FILES_OPT2=0`: all of them.
+fn background(workers: usize, on: bool) -> Option<usize> {
+    (on && workers >= 3).then(|| workers - 1)
+}
+
+#[derive(Clone, Copy)]
+enum ReaderShield {
+    Late { large: bool },
+    UrgentMips,
+    Full,
+}
+
+impl ReaderShield {
+    fn new(logical: usize, frame_threads: usize, scale: bool, asked: Option<&str>) -> Self {
+        let large = frame_threads > 16;
+        if shield::on(asked, large) {
+            Self::Full
+        } else if scale && logical >= 12 && shield::on(asked, true) {
+            // On a smaller frame mask, lift just reader zero for urgent textures.
+            Self::UrgentMips
+        } else {
+            Self::Late { large }
+        }
+    }
+
+    fn lift(self, reader: usize, urgent: bool, texture: bool, waited: Duration) -> shield::Lift {
+        let (on, large) = match self {
+            Self::Late { large } => (false, large),
+            Self::UrgentMips => (reader == 0 && urgent && texture, false),
+            Self::Full => (true, true),
+        };
+        // Lift::Most requests HIGHEST. Keep every reader at or below ABOVE_NORMAL.
+        match shield::lift(on, large, reader, urgent, texture, waited) {
+            shield::Lift::No => shield::Lift::No,
+            shield::Lift::Step | shield::Lift::Most => shield::Lift::Step,
+        }
+    }
+}
+
 impl Reads {
-    fn new(store: Option<Store>) -> Reads {
+    fn new(store: Option<Store>, shield: ReaderShield) -> Reads {
         let tables = Tables::builtin().inspect_err(|why| tracing::error!("files: no packed texture can be read: {why:?}")).ok();
         Reads {
-            lanes: Mutex::new(Lanes { before: ordered(std::env::var("LARP_DSTORAGE_BARRIER_PRIO").ok().as_deref()), ..Default::default() }),
+            lanes: Mutex::new(Lanes {
+                before: ordered(std::env::var("LARP_DSTORAGE_BARRIER_PRIO").ok().as_deref()),
+                rebase: enabled("LARP_PC_READ_REBASE"),
+                ..Default::default()
+            }),
             more: Condvar::new(),
             places: Mutex::default(),
             numbers: AtomicU64::new(1),
@@ -334,18 +494,28 @@ impl Reads {
             warm: Warm::asked(),
             tables,
             counts: Counts::default(),
+            group: enabled("LARP_PC_READ_BATCH"),
+            lazy_places: enabled("LARP_PC_READ_PLACES"),
+            guard: enabled("LARP_PC_PREFETCH_GUARD"),
+            unpin: shield::on(std::env::var("LARP_PC_READ_UNPIN").ok().as_deref(), false),
+            shield,
         }
     }
 
     /// Begins with these, when their turn comes.
     fn start(&self, lane: usize, mut reads: Vec<Underway>) {
+        if self.group && lane == URGENT {
+            group(&mut reads);
+        }
         let first = self.numbers.fetch_add(reads.len() as u64, Relaxed);
         {
-            let mut places = lock(&self.places);
+            // Texture-only batches never use the pool's destination index. Publish all
+            // other destinations under one guard before making any reads runnable.
+            let mut places = (!self.lazy_places).then(|| lock(&self.places));
             for (underway, number) in reads.iter_mut().zip(first..) {
-                underway.number = number;
                 if matches!(underway.landing, Landing::There) {
-                    places.add(underway.read.to, number, underway.read.bytes as usize);
+                    underway.number = number;
+                    places.get_or_insert_with(|| lock(&self.places)).add(underway.read.to, number, underway.read.bytes as usize);
                 }
             }
         }
@@ -356,48 +526,59 @@ impl Reads {
 
     /// What each thread does; the first ones are lifted ([`shield`]).
     fn work(&self, reader: usize) {
-        let large = crate::engine::placement::frame_threads() > 16;
-        let shielded = shield::on(std::env::var("LARP_DSTORAGE_SHIELD").ok().as_deref(), large);
-        if reader == 0 {
-            tracing::info!("files: the threads that read for a waiting frame are {}", if shielded { "lifted" } else { "lifted only for what is late" });
-        }
         let mut room = Room::default();
+        let mut done = None;
         loop {
-            let (next, behind) = {
+            let (next, behind, spare) = {
                 let mut lanes = lock(&self.lanes);
+                if let Some(lane) = done.take() {
+                    lanes.over(lane);
+                }
                 loop {
                     if let Some(next) = lanes.next() {
-                        let behind = lanes.behind(next.lane);
-                        break (next, behind);
+                        let behind = lanes.behind(next.lane, self.guard);
+                        break (next, behind, lanes.spare());
                     }
                     lanes = self.more.wait(lanes).unwrap_or_else(|e| e.into_inner());
                 }
             };
-            crate::engine::placement::behind(true);
-            let waited = next.since.elapsed();
+            done = Some(next.lane);
+            if spare {
+                self.more.notify_one();
+            }
+            let now = Instant::now();
+            let waited = now.duration_since(next.since);
+            self.counts.started[next.lane].fetch_add(1, Relaxed);
+            self.counts.queue_us[next.lane].fetch_max(now.duration_since(next.queued).as_micros() as u64, Relaxed);
             self.counts.waited.fetch_max(waited.as_micros() as u64, Relaxed);
             let texture = matches!(next.landing, Landing::Texture(..));
-            let raised = shield::raise(shield::lift(shielded, large, reader, next.lane != SOMETIME, texture, waited));
-            super::quiet::next(next.lane != SOMETIME, texture);
-            self.finish(next, &mut room, behind);
+            let urgent = next.lane != SOMETIME;
+            let critical = next.left.asked.load(Relaxed) != 0 || shield::late(urgent, waited) || urgent && texture;
+            crate::engine::placement::behind(!(self.unpin && critical && reader < shield::READERS));
+            let raised = shield::raise(self.shield.lift(reader, urgent, texture, waited));
+            super::quiet::next(urgent, texture);
+            self.finish(next, &mut room, behind.filter(|_| !self.guard || !critical));
             drop(raised);
         }
     }
 
     /// Does a read, and says so. Meanwhile the disk can look for what comes behind it.
     fn finish(&self, underway: Underway, room: &mut Room, behind: Option<Read>) {
-        let Underway { read, landing, left, number, .. } = underway;
+        let Underway { read, landing, left, number, queued, .. } = underway;
         if let Some(read) = behind {
+            let began = Instant::now();
             self.soon(&read);
+            self.counts.prefetch_us.fetch_max(began.elapsed().as_micros() as u64, Relaxed);
         }
         let there = matches!(landing, Landing::There);
-        let ok = !matches!(landing, Landing::Across) && self.do_it(&read, room);
+        let ok = !matches!(landing, Landing::Across) && self.do_it(&read, room, queued);
         self.counts.reads.fetch_add(1, Relaxed);
         if !ok {
             self.counts.failed.fetch_add(1, Relaxed);
         }
         landed(landing, read.bytes as usize, ok);
-        if there {
+        // Inline reads (number zero) were never registered.
+        if there && (number != 0 || !self.lazy_places) {
             lock(&self.places).remove(read.to, number);
         }
         left.one_less(ok);
@@ -417,7 +598,7 @@ impl Reads {
     }
 
     /// Whether the bytes are in their place. If not, there are noughts.
-    fn do_it(&self, read: &Read, room: &mut Room) -> bool {
+    fn do_it(&self, read: &Read, room: &mut Room, queued: Instant) -> bool {
         if read.bytes == 0 {
             return true;
         }
@@ -427,10 +608,10 @@ impl Reads {
         }
         // SAFETY: the place is the engine's for this read, or the renderer's, which has as many bytes; nobody else touches it until it has landed.
         let out = unsafe { std::slice::from_raw_parts_mut(read.to as *mut u8, read.bytes as usize) };
-        let mut why = String::new();
+        let (mut why, mut damaged) = (String::new(), true);
         // (Damaged bytes are read once more.)
         for _ in 0..2 {
-            let done = self.unpacked(read, out, room);
+            let done = self.unpacked(read, out, room, queued);
             room.tidy();
             match done {
                 Ok(n) => {
@@ -441,14 +622,45 @@ impl Reads {
                 }
                 Err(Wrong::Damaged(wrong)) => why = wrong,
                 Err(Wrong::Gone(wrong)) => {
-                    why = wrong;
+                    (why, damaged) = (wrong, false);
                     break;
                 }
+            }
+        }
+        // (What is not packed cannot be told to be damaged: it only does not fit.)
+        if let (true, Source::File(file, at)) = (damaged && read.packing != Packing::None, read.from) {
+            let done = self.from_drive(read, file, at, out, room, queued);
+            room.tidy();
+            match done {
+                Ok(n) => {
+                    out[n..].fill(0);
+                    self.counts.stored.fetch_add(u64::from(read.stored), Relaxed);
+                    self.counts.bytes.fetch_add(n as u64, Relaxed);
+                    static SAID: AtomicU64 = AtomicU64::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 32 {
+                        tracing::warn!(
+                            "files: {} bytes of {} at {at:#x} are damaged in the PC's memory ({why}); on the drive they are as they should be, and were taken from there",
+                            read.stored,
+                            file.name
+                        );
+                    }
+                    return true;
+                }
+                Err(Wrong::Damaged(wrong)) => why = format!("{why}; from the drive itself, too: {wrong}"),
+                Err(Wrong::Gone(wrong)) => why = format!("{why}; from the drive itself: {wrong}"),
             }
         }
         said(read, &why);
         out.fill(0);
         false
+    }
+
+    /// The same with the bytes the drive has, past Windows' copy in memory, which may be what is damaged.
+    fn from_drive(&self, read: &Read, file: &File, at: u64, out: &mut [u8], room: &mut Room, queued: Instant) -> Result<usize, Wrong> {
+        let began = Instant::now();
+        let bytes = shield::disk(|| file.from_drive(at, read.stored as usize)).map_err(|e| Wrong::Gone(e.to_string()))?;
+        self.counts.reading.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        self.unpacked(&Read { from: Source::Memory(bytes.as_ptr() as usize), ..*read }, out, room, queued)
     }
 
     /// How a stream's bytes are kept for a while ([`warm`]), if they are.
@@ -464,7 +676,7 @@ impl Reads {
     }
 
     /// Fills `out` from its beginning on, and says how far.
-    fn unpacked(&self, read: &Read, out: &mut [u8], room: &mut Room) -> Result<usize, Wrong> {
+    fn unpacked(&self, read: &Read, out: &mut [u8], room: &mut Room, queued: Instant) -> Result<usize, Wrong> {
         let stored = read.stored as usize;
         if read.packing == Packing::None {
             let out = out.get_mut(..stored).ok_or("it is longer than its place")?;
@@ -507,27 +719,44 @@ impl Reads {
             }
         };
         let began = Instant::now();
+        // The worker decodes in place, with no separate decompression queue. Distinguish
+        // time to the decoder (submission, queue, prefetch and I/O) from the decoder itself.
+        let decoding = || {
+            let now = Instant::now();
+            self.counts.to_decode_us.fetch_max(now.duration_since(queued).as_micros() as u64, Relaxed);
+            now
+        };
         let n = match read.packing {
             Packing::Blocks(format) => {
                 let tables = self.tables.as_ref().ok_or("there are no tables for it")?;
-                bcpack::decode(format, packed, out, tables).map(|()| out.len()).map_err(|e| format!("a packed texture: {e:?}"))
+                let since = decoding();
+                let decoded = bcpack::decode(format, packed, out, tables);
+                self.counts.bcpack_us.fetch_max(since.elapsed().as_micros() as u64, Relaxed);
+                decoded.map(|()| out.len()).map_err(|e| format!("a packed texture: {e:?}"))
             }
             _ => {
                 if unpacker.is_none() {
                     *unpacker = larp_deflate::Decompressor::new();
                 }
                 let unpacker = unpacker.as_mut().ok_or("no memory to unpack it")?;
-                let mut unpack = |out: &mut [u8]| unpacker.zlib(packed, out).map_err(|e| format!("a packed stream: {e:?}"));
                 // (What is kept is unpacked beside its place: the card's memory is slow to read.)
-                match stream.and_then(|key| Some((key, Warm::room(out.len())?))) {
-                    Some((key, mut there)) => unpack(&mut there).map(|n| {
-                        there.truncate(n);
-                        out[..n].copy_from_slice(&there);
-                        self.warm.put(key, there);
-                        n
-                    }),
-                    None => unpack(out),
+                let mut room = stream.and_then(|key| Some((key, self.warm.room(&key, out.len())?)));
+                let since = decoding();
+                let decoded = match &mut room {
+                    Some((_, there)) if self.warm.uninit => unpacker.zlib_uninit(packed, &mut there.spare_capacity_mut()[..out.len()]),
+                    Some((_, there)) => unpacker.zlib(packed, there),
+                    None => unpacker.zlib(packed, out),
+                };
+                self.counts.zlib_us.fetch_max(since.elapsed().as_micros() as u64, Relaxed);
+                let n = decoded.map_err(|e| format!("a packed stream: {e:?}"))?;
+                if let Some((key, mut there)) = room {
+                    // SAFETY: only a successful libdeflate result guarantees that exactly
+                    // this prefix is initialized. The rest is never copied or cached.
+                    unsafe { there.set_len(n) };
+                    out[..n].copy_from_slice(&there);
+                    self.warm.put(key, there);
                 }
+                Ok(n)
             }
         }?;
         self.counts.unpacking.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
@@ -583,7 +812,7 @@ pub(super) fn now(all: Vec<Read>) -> bool {
     let left = Arc::new(Left::default());
     left.add(all.len());
     let mut all: Vec<Underway> = all.into_iter().map(|read| Underway::new(read, left.clone())).collect();
-    let mine = if all.len() <= ALONE { all.split_off(0) } else { Vec::new() };
+    let mine = if all.len() <= ALONE { std::mem::take(&mut all) } else { Vec::new() };
     if !all.is_empty() {
         left.ask();
         start(URGENT, all);
@@ -607,7 +836,9 @@ pub(super) fn line() -> String {
     let (counts, mb) = (&reads.counts, |bytes: u64| bytes as f64 / (1 << 20) as f64);
     let waiting: usize = lock(&reads.lanes).waiting.iter().map(VecDeque::len).sum();
     format!(
-        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {}; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}",
+        "files: {} reads, {:.1} MiB to {:.1} MiB, {} textures as they were kept, {}; {} ms reading, {} ms unpacking, {} ms the longest wait, {waiting} waiting, {} tried again, {} failed; {}; \
+         urgent={} soon={} background={} urgent_queue_max_us={} soon_queue_max_us={} background_queue_max_us={} caller_wait_max_us={} \
+         prefetch_max_us={} to_decode_max_us={} zlib_max_us={} bcpack_max_us={} {}",
         take(&counts.reads),
         mb(take(&counts.stored)),
         mb(take(&counts.bytes)),
@@ -619,15 +850,36 @@ pub(super) fn line() -> String {
         super::files::AGAIN.load(Relaxed),
         take(&counts.failed),
         reads.store.as_ref().map_or_else(|| "nothing is kept".into(), Store::line),
+        take(&counts.started[URGENT]), take(&counts.started[SOON]), take(&counts.started[SOMETIME]),
+        take(&counts.queue_us[URGENT]), take(&counts.queue_us[SOON]), take(&counts.queue_us[SOMETIME]),
+        take(&counts.blocked), take(&counts.prefetch_us), take(&counts.to_decode_us), take(&counts.zlib_us), take(&counts.bcpack_us), shield::line(),
     )
 }
 
 /// Starts the threads.
 pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String> {
-    if READS.set(Reads::new(store)).is_err() {
+    let logical = std::thread::available_parallelism().map_or(0, usize::from);
+    let frame_threads = crate::engine::placement::frame_threads();
+    let scale = enabled("LARP_PC_READS_SCALE");
+    let shield = ReaderShield::new(logical, frame_threads, scale, std::env::var("LARP_DSTORAGE_SHIELD").ok().as_deref());
+    if READS.set(Reads::new(store, shield)).is_err() {
         return Err("the threads that read are there already".into());
     }
-    for i in 0..threads.max(1) {
+    let workers = workers(threads, logical, scale, std::env::var("LARP_PC_READ_WORKERS").ok().as_deref());
+    let config = reads();
+    let background = background(workers, enabled("LARP_PC_FILES_OPT2"));
+    lock(&config.lanes).most = background;
+    tracing::info!(
+        workers, logical, base = threads, frame_threads, scale, background,
+        batch = config.group, rebase = lock(&config.lanes).rebase, lazy_places = config.lazy_places, prefetch_guard = config.guard, unpin = config.unpin,
+        shield = !matches!(shield, ReaderShield::Late { .. }), "files: the threads that read for a waiting frame are {}",
+        match shield {
+            ReaderShield::Full => "lifted",
+            ReaderShield::UrgentMips => "lifted for urgent textures on reader 0 or for late reads",
+            ReaderShield::Late { .. } => "lifted only for what is late",
+        }
+    );
+    for i in 0..workers {
         std::thread::Builder::new()
             .name(format!("pc-reads-{i}"))
             .spawn(move || reads().work(i))
@@ -645,3 +897,291 @@ pub(super) fn install(threads: usize, store: Option<Store>) -> Result<(), String
 #[cfg(test)]
 #[path = "reads_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+
+    #[test]
+    fn growth_within_the_scratch_limit_survives_tidy() {
+        let mut room = Room::default();
+        let mib = 1 << 20;
+        for bytes in [9 * mib, 10 * mib] {
+            part(&mut room.packed, bytes, || panic!("unexpected allocation failure")).unwrap();
+            room.tidy();
+        }
+        if pool_opt() {
+            assert_eq!(room.packed.len(), 10 * mib);
+            let at = room.packed.as_ptr();
+            part(&mut room.packed, Room::KEPT, || panic!("already reserved")).unwrap();
+            assert_eq!(room.packed.as_ptr(), at);
+        }
+        part(&mut room.packed, Room::KEPT + 1, || panic!("unexpected allocation failure")).unwrap();
+        room.tidy();
+        assert_eq!(room.packed.capacity(), 0);
+    }
+
+    fn piece(left: &Arc<Left>, number: u64) -> Underway {
+        let read = Read { from: Source::Memory(0), stored: 0, packing: Packing::None, to: 0, bytes: 0 };
+        Underway { number, ..Underway::new(read, left.clone()) }
+    }
+
+    #[test]
+    fn both_inflate_paths_cache_only_verified_bytes_and_leave_the_tail_alone() {
+        use super::super::files::tests::stream;
+        let plain = vec![0x5a; 5000];
+        let packed = stream(&plain);
+        let mut reads = Reads::new(None, ReaderShield::Late { large: false });
+        let mut room = Room::default();
+        for uninit in [false, true] {
+            reads.warm = Warm::new(1 << 20);
+            reads.warm.uninit = uninit;
+            let read = Read { from: Source::Memory(packed.as_ptr() as usize), stored: packed.len() as u32, packing: Packing::Stream, to: 0, bytes: 8192 };
+            let mut out = [0xaa; 8192];
+            let bad = Read { stored: read.stored - 1, ..read };
+            assert!(reads.unpacked(&bad, &mut out, &mut room, Instant::now()).is_err());
+            assert!(!reads.warm.has(&reads.streamed(&bad).unwrap()));
+            assert_eq!(out, [0xaa; 8192]);
+            for _ in 0..2 {
+                out.fill(0xaa);
+                assert_eq!(reads.unpacked(&read, &mut out, &mut room, Instant::now()).ok(), Some(plain.len()));
+                assert_eq!(&out[..plain.len()], plain);
+                assert!(out[plain.len()..].iter().all(|b| *b == 0xaa));
+                assert!(reads.warm.has(&reads.streamed(&read).unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_reader_counts_and_rollback() {
+        for (logical, base, scaled, previous) in [
+            (8, 2, 2, 2), (12, 3, 5, 3), (15, 3, 5, 3), (16, 4, 6, 4), (19, 4, 6, 4), (20, 5, 8, 8), (24, 6, 8, 8),
+        ] {
+            assert_eq!(workers(base, logical, true, None), scaled);
+            assert_eq!(workers(base, logical, false, None), previous);
+        }
+        assert_eq!(workers(4, 0, true, None), 4); // Unknown topology.
+        assert_eq!(workers(2, 1, true, None), 1);
+        for logical in 2..=64 {
+            assert!(workers(16, logical, true, None) <= logical / 2);
+        }
+    }
+
+    #[test]
+    fn explicit_reader_counts_win_with_or_without_scaling() {
+        for scale in [true, false] {
+            assert_eq!(workers(6, 64, scale, Some("0")), 6);
+            assert_eq!(workers(4, 16, scale, Some(" 2 ")), 2);
+            assert_eq!(workers(6, 32, scale, Some("500")), 16);
+        }
+        assert_eq!(workers(3, 12, true, Some("?")), 5);
+    }
+
+    #[test]
+    fn urgent_textures_on_reader_zero_use_the_logical_cpu_count() {
+        use shield::Lift::{No, Step};
+        for (logical, frames) in [(8, 8), (11, 11), (12, 8), (12, 12), (16, 16), (20, 12), (24, 16)] {
+            let shield = ReaderShield::new(logical, frames, true, None);
+            let previous = ReaderShield::new(logical, frames, false, None);
+            assert_eq!(shield.lift(0, true, true, Duration::ZERO), if logical >= 12 { Step } else { No });
+            assert_eq!(ReaderShield::new(logical, frames, true, Some("off")).lift(0, true, true, Duration::ZERO), No);
+            assert_eq!(previous.lift(0, true, true, Duration::ZERO), No);
+            for policy in [shield, previous] {
+                assert_eq!(policy.lift(1, true, true, Duration::ZERO), No);
+                assert_eq!(policy.lift(0, true, false, Duration::ZERO), No);
+                assert_eq!(policy.lift(0, false, true, Duration::ZERO), No);
+                assert_eq!(policy.lift(0, true, false, Duration::from_millis(10)), Step);
+                assert_eq!(policy.lift(0, false, false, Duration::from_millis(30)), Step);
+            }
+        }
+    }
+
+    #[test]
+    fn shield_overrides_and_large_frame_masks_never_request_highest() {
+        use shield::Lift::{No, Step};
+        for scale in [true, false] {
+            let off = ReaderShield::new(24, 16, scale, Some("0"));
+            assert_eq!(off.lift(0, true, true, Duration::ZERO), No);
+            assert_eq!(off.lift(0, true, true, Duration::from_millis(10)), Step);
+            let large_off = ReaderShield::new(24, 24, scale, Some("off"));
+            assert_eq!(large_off.lift(1, true, true, Duration::ZERO), No);
+            assert_eq!(large_off.lift(1, true, true, Duration::from_millis(10)), Step);
+            for policy in [ReaderShield::new(8, 8, scale, Some("1")), ReaderShield::new(24, 24, scale, None)] {
+                assert_eq!(policy.lift(0, true, true, Duration::ZERO), Step);
+                assert_eq!(policy.lift(1, false, true, Duration::ZERO), Step);
+                assert_eq!(policy.lift(2, true, true, Duration::from_secs(1)), No);
+            }
+        }
+    }
+
+    #[test]
+    fn an_urgent_texture_lifts_the_reader_one_step_only_while_reading() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL};
+
+        std::thread::spawn(|| {
+            // SAFETY: query the calling thread's own priority.
+            let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            for policy in [ReaderShield::UrgentMips, ReaderShield::Full] {
+                let raised = shield::raise(policy.lift(0, true, true, Duration::ZERO));
+                assert_eq!(priority(), THREAD_PRIORITY_ABOVE_NORMAL);
+                drop(raised);
+                assert_eq!(priority(), THREAD_PRIORITY_NORMAL);
+            }
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn idle_debt_cannot_delay_the_next_turn() {
+        let left = Arc::new(Left::default());
+        for rebase in [false, true] {
+            let mut lanes = Lanes { rebase, ..Default::default() };
+            lanes.add(URGENT, (0..100).map(|i| piece(&left, i)));
+            while lanes.next().is_some() {}
+            lanes.add(SOMETIME, (0..10).map(|i| piece(&left, i)));
+            lanes.add(URGENT, std::iter::once(piece(&left, 100)));
+            assert!(lanes.behind(SOMETIME, true).is_none());
+            assert!(lanes.behind(SOMETIME, false).is_some());
+            assert_eq!(lanes.next().unwrap().lane, if rebase { URGENT } else { SOMETIME });
+        }
+    }
+
+    /// While urgent reads keep coming one thread stays free for the next of them; else all of them do what is wanted sometime.
+    #[test]
+    fn background_reads_leave_a_thread_free_while_urgent_ones_come() {
+        assert_eq!([1, 2, 3, 6].map(|n| background(n, true)), [None, None, Some(2), Some(5)]);
+        assert_eq!(background(6, false), None);
+        let left = Arc::new(Left::default());
+        let lane = |lanes: &mut Lanes| lanes.next().map(|n| n.lane);
+        let mut lanes = Lanes { most: Some(2), ..Default::default() };
+        // Nothing urgent came yet, as while the game loads.
+        lanes.add(SOMETIME, (0..12).map(|i| piece(&left, i)));
+        for _ in 0..4 {
+            assert_eq!(lane(&mut lanes), Some(SOMETIME));
+            assert!(lanes.spare());
+        }
+        for urgent in [URGENT, SOON] {
+            lanes.add(urgent, std::iter::once(piece(&left, 20)));
+            assert!(!lanes.spare());
+            assert_eq!(lane(&mut lanes), Some(urgent));
+            assert_eq!(lane(&mut lanes), None);
+            // The next one finds a thread.
+            lanes.add(urgent, std::iter::once(piece(&left, 21)));
+            assert_eq!(lane(&mut lanes), Some(urgent));
+        }
+        lanes.over(URGENT);
+        assert_eq!((lane(&mut lanes), lanes.sometime), (None, 4));
+        for _ in 0..3 {
+            lanes.over(SOMETIME);
+        }
+        assert!(lanes.spare());
+        assert_eq!((lane(&mut lanes), lanes.spare(), lane(&mut lanes)), (Some(SOMETIME), false, None));
+        // None of the urgent ones for a while: whoever comes back wakes the one that sleeps.
+        lanes.pressed = Instant::now().checked_sub(Lanes::PRESSED);
+        assert!(lanes.spare());
+        assert_eq!(lane(&mut lanes), Some(SOMETIME));
+        // Without a limit nothing is held back or counted against anybody.
+        let mut lanes = Lanes::default();
+        lanes.add(SOMETIME, (0..4).map(|i| piece(&left, i)));
+        lanes.add(URGENT, std::iter::once(piece(&left, 9)));
+        assert_eq!(std::iter::from_fn(|| lane(&mut lanes)).count(), 5);
+        assert!(!lanes.spare());
+    }
+
+    /// Threads that found nothing they may begin are not forgotten: all that is asked for lands, whatever comes in between.
+    #[test]
+    fn everything_lands_with_a_thread_kept_free() {
+        let mut reads = Reads::new(None, ReaderShield::Late { large: false });
+        reads.lanes.get_mut().unwrap().most = Some(2);
+        let reads: &'static Reads = Box::leak(Box::new(reads));
+        for i in 0..3 {
+            std::thread::spawn(move || reads.work(i));
+        }
+        let from = vec![7u8; 64 << 10];
+        for round in 0..200 {
+            let mut out = vec![0u8; 24 * from.len()];
+            let left = Arc::new(Left::default());
+            left.add(24);
+            for (n, to) in out.chunks_mut(from.len()).enumerate() {
+                let bytes = from.len() as u32;
+                let read = Read { from: Source::Memory(from.as_ptr() as usize), stored: bytes, packing: Packing::None, to: to.as_mut_ptr() as usize, bytes };
+                let lane = if n % 8 == round % 8 { URGENT } else { SOMETIME };
+                reads.start(lane, vec![Underway::new(read, left.clone())]);
+            }
+            left.wait();
+            assert!(out.iter().all(|&b| b == 7), "round {round}");
+        }
+    }
+
+    #[test]
+    fn batch_heads_preserve_barrier_order_and_fifo_relief() {
+        let lefts: Vec<_> = (0..5).map(|_| Arc::new(Left::default())).collect();
+        let mut reference = Lanes::default();
+        let mut grouped = Lanes::default();
+        let mut batch = Vec::new();
+        for (i, which) in [0, 1, 2, 0, 3, 4, 2].into_iter().enumerate() {
+            for n in 0..64 {
+                batch.push(piece(&lefts[which], (i * 64 + n) as u64));
+                lefts[which].add(1);
+            }
+        }
+        reference.add(URGENT, batch.iter().map(|u| piece(&u.left, u.number)));
+        group(&mut batch);
+        grouped.add(URGENT, batch.into_iter());
+        for i in [3, 1, 0, 4] {
+            lefts[i].ask();
+        }
+        while let Some(next) = reference.next() {
+            assert_eq!(grouped.next().unwrap().number, next.number);
+            next.left.one_less(true);
+        }
+        assert!(grouped.next().is_none());
+        assert!(lefts.iter().all(|left| left.none()));
+    }
+
+    /// Sixteen waves through a 12 MiB ring. With LARP_INFLATE_CACHE_MB=0 all 192 MiB
+    /// go through file reads and zlib. With the cache on, later waves can hit it.
+    #[test]
+    fn camera_burst_lands_every_piece() {
+        use super::super::files::tests::{Folder, stream, threads};
+
+        threads();
+        const PIECES: usize = 192;
+        const BYTES: usize = 64 << 10;
+        let folder = Folder::new("camera-burst");
+        let mut file_bytes = Vec::new();
+        for i in 0..PIECES {
+            file_bytes.extend(stream(&vec![i as u8; BYTES]));
+        }
+        let stored = file_bytes.len() / PIECES;
+        let file = folder.file("burst.bin", &file_bytes).file();
+        drop(file_bytes);
+        let mut out = vec![0u8; PIECES * BYTES];
+        for wave in 0..16 {
+            let mut lefts = Vec::new();
+            out.fill(255);
+            for (lane, chunk) in [SOMETIME, SOON, URGENT].into_iter().zip(out.chunks_mut(PIECES / 3 * BYTES)) {
+                let left = Arc::new(Left::default());
+                let batch: Vec<_> = chunk.chunks_mut(BYTES).enumerate().map(|(i, dst)| {
+                    let index = ((SOMETIME - lane) * (PIECES / 3) + i + wave) % PIECES;
+                    let read = Read {
+                        from: Source::File(file, (index * stored) as u64), stored: stored as u32,
+                        packing: Packing::Stream, to: dst.as_mut_ptr() as usize, bytes: BYTES as u32,
+                    };
+                    Underway::new(read, left.clone())
+                }).collect();
+                left.add(batch.len());
+                start(lane, batch);
+                lefts.push(left);
+            }
+            for left in lefts.iter().rev() {
+                left.ask();
+                left.wait();
+            }
+            assert!(lefts.iter().all(|left| left.failed.load(SeqCst) == 0));
+            for (i, piece) in out.chunks(BYTES).enumerate() {
+                assert!(piece == [((i + wave) % PIECES) as u8; BYTES], "wave {wave}, piece {i}");
+            }
+        }
+        println!("{}", line());
+    }
+}

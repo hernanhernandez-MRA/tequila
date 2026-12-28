@@ -155,7 +155,7 @@ fn more_figures() {
     if !tequila::others() {
         return tequila::more_figures();
     }
-    FIGURES.store((FIGURES.load(Relaxed) + 1) % 3, Relaxed);
+    FIGURES.store(overlay::next_size(FIGURES.load(Relaxed)), Relaxed);
     tell(Event::Changed);
 }
 
@@ -524,7 +524,7 @@ impl Panels {
         if !limits {
             self.painted[3] = None;
         }
-        if figures != 2 && !limits {
+        if figures == 0 && !limits {
             self.load = None;
         }
         if figures == 0 && !limits && !rate {
@@ -534,7 +534,7 @@ impl Panels {
             let all = figures == 2;
             let mut numbers = Figures::of_frames(&render::frames::last_minute());
             numbers.shown = render::frames::with_generated();
-            if all || limits {
+            if figures > 0 || limits {
                 self.load.get_or_insert_with(Load::default).fill(&mut numbers, now);
             }
             if let Some(line) = &mut self.rate {

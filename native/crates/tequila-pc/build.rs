@@ -238,6 +238,13 @@ fn forwarder() {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The verified retail hook module is optional. A renderer-only build must
+    // still expose the settings and report why no title can consume a pass.
+    println!("cargo:rustc-check-cfg=cfg(retail_pt_hooks)");
+    println!("cargo:rerun-if-changed=src/engine/mod.rs");
+    if Path::new("src/engine/pt/mod.rs").is_file() {
+        println!("cargo:rustc-cfg=retail_pt_hooks");
+    }
     build_pictures::write();
     forwarder();
     // (What stands between AMD's compiler and the program: `src/render/guard.rs`.)

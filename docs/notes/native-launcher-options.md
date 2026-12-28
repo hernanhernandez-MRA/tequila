@@ -29,6 +29,7 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Texture streaming policy | `LARP_TEXTURE_POLICY` | no | not needed. Row says so |
 | LOD fade variants | `LARP_QUAD_PREWARM` | no | not needed: pipelines are made before play. Row says so |
 | Rain streak barrier fix | `LARP_RAIN_BARRIERS` | no | not needed: a switch of the classic renderer. Row says so |
+| AMD Foliage Fix (RX 6000) | `LARP_KILLS_GO_ON=all`, unset when off | no | Classic only, for Play and Prepare Shaders. Unset keeps 0.8's built-in AMD default (on except RX 6000) and never sets `LARP_NO_LIVE_QUADS`. Row says so |
 | Shader Preparation | `prepare-shaders` | no | not needed: native prepares itself. Row says so |
 | Ultimate Edition, Vice City pack | `LARP_OWNED` | yes | |
 | DLSS Render Preset | `LARP_DLSS_PRESET` | yes, letters and numbers | |
@@ -42,6 +43,8 @@ arguments, the launcher also sets as variables for Native (`environment` in
 | Ultrawide | `LARP_ULTRAWIDE=1`, unset for off | yes | both read `ultrawide\uw-options.ini` beside `tequila.exe`. A Resolution the game does not list (3440x1440, 16:10) is fitted without the option too; `LARP_ULTRAWIDE=0`, which the launcher does not send, turns that off for Native |
 | Allow Tearing | `LARP_NO_TEARING` | yes | |
 | VSync | `LARP_VSYNC` | yes | |
+| Steady Indirect Light | none | yes, `LARP_STEADY_INDIRECT_LIGHT` | native alone, off by default from 0.8.1: the launcher sets it only with the native engine, because a variable Classic does not know gives its warm pipeline list another name |
+| Far RT Reflections | none | yes, `LARP_RT_FAR_OBJECTS` | native alone, off by default from 0.8.1 (`1` enables 1-degree moving-object RT inclusion at every quality level) |
 | Dynamic Weather Fix | `LARP_WEATHER_FIX` | yes | |
 | DualSense triggers, strength, light bar, haptics, haptics gain, speaker, speaker gain, police radio, PS5 feel, diagnostic log | `LARP_DS_TRIGGERS`, `LARP_DS_TRIGGER_STRENGTH`, `LARP_DS_LIGHTBAR`, `LARP_DS_HAPTICS`, `LARP_HAPTICS_GAIN_DB`, `LARP_DS_SPEAKER`, `LARP_DS_SPEAKER_GAIN_DB`, `LARP_DS_POLICE_RADIO`, `LARP_DS_PS5_FEEL`, `LARP_HAPTICS_LOG` | yes | |
 | Other controllers' LED | `LARP_XBOX_LED` | yes | |

@@ -45,10 +45,32 @@ impl Part {
         Some(bytes.clone())
     }
 
+    /// Borrow the allocation of the first cold entry that insertion would evict.
+    /// Never scan for one, displace a second-chance entry, or recycle an in-flight hit.
+    fn recycle(&mut self, key: &Key, bytes: usize, most: usize) -> Option<Vec<u8>> {
+        if (self.bytes + bytes <= most && self.order.len() < ENTRIES) || self.kept.contains_key(key) {
+            return None;
+        }
+        let old = *self.order.front()?;
+        let Entry::Occupied(entry) = self.kept.entry(old) else { return None };
+        let (v, again) = entry.get();
+        if *again || v.capacity() != bytes || Arc::strong_count(v) != 1 {
+            return None;
+        }
+        let (v, _) = entry.remove();
+        self.order.pop_front();
+        self.bytes -= bytes;
+        let mut v = Arc::try_unwrap(v).ok()?;
+        v.clear();
+        Some(v)
+    }
+
     /// Those that have to go for it, for the caller to free without the lock.
     fn put(&mut self, key: Key, bytes: Arc<Vec<u8>>, most: usize) -> Vec<Arc<Vec<u8>>> {
-        let (mut gone, n) = (Vec::new(), bytes.len());
-        let Entry::Vacant(place) = self.kept.entry(key) else { return gone };
+        // A short inflate still owns its entire allocation. Count that, including on reuse.
+        let (mut gone, n) = (Vec::new(), bytes.capacity());
+        // Two readers can miss concurrently. Release the losing buffer outside this lock too.
+        let Entry::Vacant(place) = self.kept.entry(key) else { return vec![bytes] };
         place.insert((bytes, false));
         while self.bytes + n > most || self.order.len() >= ENTRIES {
             let Some(old) = self.order.pop_front() else { break };
@@ -58,7 +80,7 @@ impl Part {
                 continue;
             }
             let (old, _) = entry.remove();
-            self.bytes -= old.len();
+            self.bytes -= old.capacity();
             gone.push(old);
         }
         self.order.push_back(key);
@@ -72,6 +94,9 @@ pub(super) struct Warm {
     /// Bytes a part may have.
     most: usize,
     hits: AtomicU64,
+    reused: AtomicU64,
+    reuse: bool,
+    pub(super) uninit: bool,
 }
 
 fn lock(part: &Mutex<Part>) -> std::sync::MutexGuard<'_, Part> {
@@ -99,12 +124,17 @@ impl Warm {
     pub(super) fn asked() -> Warm {
         let said = std::env::var("LARP_INFLATE_CACHE_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
         let mib = said.unwrap_or_else(|| mib(gib())).min(2048);
-        tracing::info!("files: {mib} MiB for streams unpacked a short time ago");
-        Warm::new(mib << 20)
+        let warm = Warm::new(mib << 20);
+        tracing::info!(uninit = warm.uninit, reuse = warm.reuse, "files: {mib} MiB for streams unpacked a short time ago");
+        warm
     }
 
-    fn new(bytes: usize) -> Warm {
-        Warm { parts: Default::default(), most: bytes / PARTS, hits: AtomicU64::new(0) }
+    pub(super) fn new(bytes: usize) -> Warm {
+        Warm {
+            parts: Default::default(), most: bytes / PARTS, hits: AtomicU64::new(0), reused: AtomicU64::new(0),
+            reuse: super::reads::enabled("LARP_PC_INFLATE_REUSE"),
+            uninit: super::reads::enabled("LARP_PC_INFLATE_UNINIT"),
+        }
     }
 
     /// Whether one so large is kept.
@@ -131,19 +161,34 @@ impl Warm {
         lock(self.part(key)).kept.contains_key(key)
     }
 
-    /// Room for one that is to be [`put`][Self::put] there; none: there is no memory for it.
-    pub(super) fn room(bytes: usize) -> Option<Vec<u8>> {
-        let mut room = Vec::new();
+    /// With LARP_PC_INFLATE_UNINIT on, only reserve capacity. A recycled allocation
+    /// is also empty, so zlib_uninit can initialize the same prefix in either case.
+    pub(super) fn room(&self, key: &Key, bytes: usize) -> Option<Vec<u8>> {
+        // No global free list or extra memory allowance. A damaged stream may evict one
+        // cold entry, but no unverified bytes ever go back into the cache.
+        let spare = if self.reuse {
+            self.part(key).try_lock().ok().and_then(|mut part| part.recycle(key, bytes, self.most))
+        } else {
+            None
+        };
+        if spare.is_some() {
+            self.reused.fetch_add(1, Relaxed);
+        }
+        let mut room = spare.unwrap_or_default();
         room.try_reserve_exact(bytes).ok()?;
-        room.resize(bytes, 0);
+        if !self.uninit {
+            room.resize(bytes, 0);
+        }
         Some(room)
     }
 
     pub(super) fn put(&self, key: Key, bytes: Vec<u8>) {
-        if self.takes(bytes.len()) {
-            let gone = lock(self.part(&key)).put(key, Arc::new(bytes), self.most);
-            drop(gone);
+        if !self.takes(bytes.len()) || bytes.capacity() > self.most {
+            return;
         }
+        let bytes = Arc::new(bytes);
+        let gone = lock(self.part(&key)).put(key, bytes, self.most);
+        drop(gone);
     }
 
     /// The PC is short of memory: all of it goes. (What is being copied just now stays until that is done.)
@@ -157,7 +202,7 @@ impl Warm {
     /// How often one was there, and how many bytes there are.
     pub(super) fn line(&self) -> String {
         let bytes: usize = self.parts.iter().map(|part| lock(part).bytes).sum();
-        format!("{} streams unpacked before ({} MiB of them)", self.hits.load(Relaxed), bytes >> 20)
+        format!("{} streams unpacked before ({} MiB of them), {} buffers reused", self.hits.load(Relaxed), bytes >> 20, self.reused.swap(0, Relaxed))
     }
 }
 
@@ -176,6 +221,47 @@ mod tests {
         let warm = Warm::new(PARTS << 20);
         assert!(warm.takes(1 << 20) && !warm.takes((1 << 20) + 1) && !warm.takes(LEAST - 1));
         assert!(!Warm::new(2 << 30).takes(MOST + 1));
+    }
+
+    #[test]
+    fn recycling_keeps_readers_immutable_and_obeys_pressure() {
+        let mut warm = Warm::new(PARTS * LEAST);
+        warm.reuse = true;
+        warm.uninit = true;
+        let k = key(1);
+        let k2 = (2..).map(key).find(|candidate| std::ptr::eq(warm.part(candidate), warm.part(&k))).unwrap();
+        let data = vec![7; LEAST];
+        let original = data.as_ptr();
+        warm.put(k, data);
+        // Another reader populated the key after a miss. It must not evict itself.
+        let duplicate = warm.room(&k, LEAST).unwrap();
+        assert_ne!(duplicate.as_ptr(), original);
+        assert!(warm.has(&k));
+        let room = warm.room(&k2, LEAST).unwrap();
+        assert!(room.is_empty() && room.as_ptr() == original);
+        assert!(!warm.has(&k));
+        assert_eq!(warm.reused.load(Relaxed), 1);
+        warm.put(k, vec![8; LEAST]);
+        let reading = lock(warm.part(&k)).get(&k).unwrap();
+        let other = warm.room(&k2, LEAST).unwrap();
+        assert_ne!(other.as_ptr(), reading.as_ptr());
+        assert!(warm.has(&k));
+        warm.let_go();
+        assert!(!warm.has(&k));
+        assert_eq!(reading.as_slice(), &[8; LEAST]);
+        warm.uninit = false;
+        assert_eq!(warm.room(&k, LEAST).unwrap(), vec![0; LEAST]);
+    }
+
+    #[test]
+    fn short_streams_pay_for_their_allocation() {
+        let mut part = Part::default();
+        let mut short = vec![1; 8000];
+        short.truncate(4000);
+        assert!(part.put(key(1), Arc::new(short), 9000).is_empty());
+        assert_eq!(part.bytes, 8000);
+        assert_eq!(part.put(key(2), Arc::new(vec![2; 2000]), 9000).len(), 1);
+        assert_eq!(part.bytes, 2000);
     }
 
     #[test]
@@ -200,7 +286,7 @@ mod tests {
         for i in 0..4 {
             assert!(part.put(key(i), of(100), 400).is_empty());
         }
-        assert!(part.put(key(3), of(100), 400).is_empty(), "it is there already");
+        assert_eq!(part.put(key(3), of(100), 400).len(), 1, "it is there already, discard the duplicate outside the lock");
         part.get(&key(0));
         assert_eq!(part.put(key(4), of(100), 400).len(), 1);
         assert!(part.kept.contains_key(&key(0)) && !part.kept.contains_key(&key(1)) && part.bytes == 400);

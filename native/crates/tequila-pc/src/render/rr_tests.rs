@@ -14,6 +14,101 @@ fn a_small_card_has_no_room_for_it_beside_generated_pictures() {
     assert_eq!(no_room(8 * GIB, false, false, true, 15_005, 5), (false, 5));
 }
 
+const DUSK_BUDGET: u64 = 7400 << 20;
+
+fn dusk(p: &mut Pressure, now: u64, used_mib: u64) -> bool {
+    let used = used_mib << 20;
+    let short = DUSK_BUDGET.saturating_sub(used) < 768 << 20;
+    p.update(DUSK_BUDGET, false, short, now, || Some([used, DUSK_BUDGET]))
+}
+
+#[test]
+fn dusk_on_8gb_stays_on_sr_for_a_minute_then_recovers_with_real_headroom() {
+    for guard in [true, false] {
+        let mut p = Pressure::new(guard);
+        let (mut sr, mut fallbacks, mut recoveries) = (false, 0, 0);
+        // Feed the allocation back into the next sample. Recreating RR costs the
+        // same 668 MiB that switching to SR freed in the Wave 28 Dusk trace.
+        for now in (0..=60_000).step_by(50) {
+            let next = dusk(&mut p, now, if sr { 6262 } else { 6930 });
+            if next != sr {
+                if next {
+                    fallbacks += 1;
+                } else {
+                    recoveries += 1;
+                }
+                sr = next;
+            }
+        }
+        if guard {
+            assert_eq!((fallbacks, recoveries, p.trips), (1, 0, 0));
+            assert!(sr);
+            assert!(!dusk(&mut p, 60_050, 5500));
+            assert!(!dusk(&mut p, 60_100, 5500 + 668));
+        } else {
+            assert!(recoveries > 1 && fallbacks > 1, "rollback must reproduce the loop");
+            assert_eq!(p.trips, 0);
+        }
+    }
+}
+
+#[test]
+fn recovery_needs_a_fresh_budget_and_the_full_rr_margin() {
+    let mut p = Pressure::new(true);
+    assert!(!dusk(&mut p, 0, 6930));
+    assert!(dusk(&mut p, 250, 6930));
+    assert!(p.update(DUSK_BUDGET, false, false, 2249, || panic!("still cooling down")));
+    let free = 1536 << 20;
+    for sample in [None, Some([0, 0]), Some([DUSK_BUDGET + 1, DUSK_BUDGET]), Some([DUSK_BUDGET - free + 1, DUSK_BUDGET])] {
+        assert!(p.update(DUSK_BUDGET, false, false, 2250, || sample));
+    }
+    assert!(!p.update(DUSK_BUDGET, false, false, 2250, || Some([DUSK_BUDGET - free, DUSK_BUDGET])));
+    assert!(!p.update(DUSK_BUDGET, false, false, 2251, || panic!("already recovered")));
+}
+
+#[test]
+fn rapid_reentry_escalates_once_per_fallback_and_a_stable_minute_resets_it() {
+    let mut p = Pressure::new(true);
+    let mut now = 0;
+    for (trips, delay) in [(0, 2_000), (1, 15_000), (2, 60_000), (3, 300_000), (3, 300_000)] {
+        assert!(!dusk(&mut p, now, 6930));
+        assert!(dusk(&mut p, now + 250, 6930));
+        assert!(dusk(&mut p, now + 300, 6930));
+        assert_eq!(p.trips, trips);
+        let retry = now + 300 + delay;
+        assert!(dusk(&mut p, retry - 1, 5500));
+        assert!(!dusk(&mut p, retry, 5500));
+        now = retry + 50;
+    }
+    let recovered = now - 50;
+    assert!(!dusk(&mut p, recovered + 59_999, 5500));
+    assert_eq!(p.trips, 3);
+    assert!(!dusk(&mut p, recovered + 60_000, 5500));
+    assert_eq!(p.trips, 0);
+    assert!(!dusk(&mut p, recovered + 60_050, 6930));
+    assert!(dusk(&mut p, recovered + 60_300, 6930));
+    assert!(!dusk(&mut p, recovered + 62_300, 5500));
+}
+
+#[test]
+fn late_fallback_does_not_escalate_and_manual_retry_still_needs_room() {
+    let mut p = Pressure::new(true);
+    assert!(!dusk(&mut p, 0, 6930));
+    assert!(dusk(&mut p, 250, 6930));
+    assert!(!dusk(&mut p, 2250, 5500));
+    assert!(!dusk(&mut p, 32_001, 6930));
+    assert!(dusk(&mut p, 32_251, 6930));
+    assert_eq!(p.trips, 0);
+    assert!(!dusk(&mut p, 34_251, 5500));
+    assert!(!dusk(&mut p, 34_300, 6930));
+    assert!(dusk(&mut p, 34_550, 6930));
+    assert_eq!(p.trips, 1);
+    p.reset_trips(35_000);
+    assert_eq!(p.trips, 0);
+    assert!(dusk(&mut p, 37_000, 6262));
+    assert!(!dusk(&mut p, 37_050, 5500));
+}
+
 const PITCH: u32 = 256;
 const SIZE: [u32; 2] = [32, 16];
 

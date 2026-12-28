@@ -54,7 +54,7 @@ fn emit_shipped_shaders() {
     fs::write(out_dir.join("shipped_shaders.rs"), code).unwrap();
 }
 
-// Ported from VODKA 1b58668 (GPL-3.0-or-later).
+// Ported from VK 1b58668 (GPL-3.0-or-later).
 /// Loads every static import from System32 (`LOAD_LIBRARY_SEARCH_SYSTEM32`),
 /// never from the launcher's folder, where game mods may have left their own
 /// `winmm.dll` or `dxgi.dll`. Windows applies it before `main`, which limits
@@ -70,13 +70,11 @@ fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
     // Release identity checked by build scripts (see apps/larp/build.rs).
     println!("cargo:rerun-if-env-changed=TEQUILA_BUILD_ID");
-    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
     println!("cargo:rerun-if-env-changed=TEQUILA_DISCORD_APP_ID");
     println!("cargo:rerun-if-env-changed=TEQUILA_DISCORD_CONFIG_URL");
     let id = env::var("TEQUILA_BUILD_ID")
         .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty()));
+        .filter(|v| !v.is_empty());
     let fallback = concat!(env!("CARGO_PKG_VERSION"), "-dev");
     println!("cargo:rustc-env=TEQUILA_BUILD_ID={}", id.as_deref().unwrap_or(fallback));
     emit_shipped_shaders();

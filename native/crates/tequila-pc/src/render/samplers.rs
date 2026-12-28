@@ -85,8 +85,10 @@ pub(super) fn goes_by() -> (u32, u32) {
 fn bias(own: f32, second: f32) -> f32 {
     let (wanted, part) = (f32::from_bits(BIAS.load(Relaxed)), super::upscaler::drawn_part());
     static SAID: AtomicU32 = AtomicU32::new(u32::MAX);
+    static OPT: OnceLock<bool> = OnceLock::new();
     let most = added(wanted, part, 0.0, 0.0);
-    if SAID.swap(most.to_bits(), Relaxed) != most.to_bits() {
+    let bits = most.to_bits();
+    if (!*OPT.get_or_init(|| super::dlss_inputs::says("LARP_PC_SAMPLERS_OPT")) || SAID.load(Relaxed) != bits) && SAID.swap(bits, Relaxed) != bits {
         tracing::info!("PC renderer: {most:+.3} is added to the level of most textures (part of the output that is drawn: {part:?})");
     }
     added(wanted, part, own, second)

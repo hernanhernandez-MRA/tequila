@@ -18,10 +18,12 @@
 //! * [`dlss`]: NVIDIA's upscaler in the place of the engine's. [`generate`], [`dlssg`]: pictures between the engine's frames. [`streamline`]: NVIDIA's
 //!   library that makes and shows them by itself, with Reflex.
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`asked`]: what its processor can read of what the card wrote, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
-//!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
+//!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
+//!   [`broken`]: those its compiler crashes on.
 mod ahead;
 mod asked;
 pub mod bindings;
+mod broken;
 pub(crate) mod buffers;
 mod cached;
 pub(crate) mod canvas;
@@ -51,6 +53,7 @@ pub mod joined;
 pub mod pack;
 pub mod pipelines;
 pub mod plan;
+pub mod pt;
 pub(crate) mod pool;
 pub mod rootsig;
 pub(crate) mod rr;
@@ -63,6 +66,7 @@ pub(crate) mod facts;
 mod fast;
 mod field;
 pub(crate) mod figures;
+mod filling;
 mod finished;
 pub mod generate;
 mod given_back;
@@ -102,6 +106,7 @@ pub(crate) mod sharpen;
 mod sheet;
 mod shelf;
 pub(crate) mod places;
+mod preload;
 mod prepare;
 pub(crate) mod refresh;
 pub(crate) mod programs;
@@ -121,10 +126,12 @@ mod sampler_places;
 pub(crate) mod samplers;
 mod sizes;
 pub(crate) mod slow;
+pub(crate) mod smooth;
 pub(crate) mod space;
 mod sides;
 mod start;
 mod stock;
+pub(crate) mod strayed;
 pub(crate) mod streamline;
 pub(crate) mod submit;
 pub(crate) mod targets;
@@ -136,6 +143,7 @@ mod tickhold;
 mod xefg;
 mod xess;
 mod tokens;
+mod trail;
 mod trial;
 mod turns;
 mod unlock;
@@ -150,6 +158,8 @@ pub(crate) mod testgpu;
 mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
+#[cfg(test)]
+mod space_cost;
 
 pub(crate) use files::Landing;
 pub use prepare::{compile_everything, only_compiles};
@@ -229,6 +239,11 @@ pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
 }
 
+/// Whether rays find anything in this run: what the player chose and the card can do, settled when it is asked first.
+pub(crate) fn finds_with_rays() -> bool {
+    light::rays()
+}
+
 pub(crate) fn is_nvidia() -> bool {
     card::get().is_some_and(|card| card.vendor == driver_profile::NVIDIA)
 }
@@ -251,6 +266,10 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
 /// Whether the card's memory is short, or some of it was refused lately.
 pub(crate) fn card_memory_short() -> bool {
     card::short()
+}
+
+pub(crate) fn card_memory_pressure() -> (bool, bool) {
+    match limit::pressure() { limit::Pressure::Normal => (false, false), limit::Pressure::Small => (true, false), limit::Pressure::Tight => (false, true) }
 }
 
 /// The card's name.

@@ -62,7 +62,11 @@ pub(crate) unsafe fn install(image: &LoadedImage) {
         Choice::Always(style) => (vec![style], Box::new(move || Some(style))),
         Choice::Auto => (
             vec![Style::KeyCaps, Style::PlayStation],
-            Box::new(|| style(last_input(), playstation::present(), pads::connected(), mnk::enabled())),
+            Box::new(|| {
+                let style = style(last_input(), playstation::present(), pads::connected(), mnk::enabled());
+                // (TrueKeys puts its own key caps in the game's pictures.)
+                style.filter(|&style| style != Style::KeyCaps || !crate::truekeys())
+            }),
         ),
     };
     let Some(build) = larp_game::identify(BUILD) else {

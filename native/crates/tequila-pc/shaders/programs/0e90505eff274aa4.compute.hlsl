@@ -20,8 +20,10 @@ RWByteAddressBuffer groups_b : register(u3, space2);
 
 static const uint MAX_BYTE = 2147483584u;
 
-groupshared uint key_of[64];
-groupshared uint takes[64];
+// Cross-wave reduction for groups of 64 lanes on any D3D12 SM 6.0+ wave size (>= 4, at most 16 waves).
+// state: 0 = no valid pixel in wave, 1 = all valid pixels share w_key, 2 = mixed keys.
+groupshared uint w_key[16];
+groupshared uint w_state[16];
 
 // How many bytes a raw view begins before the console's: two bits each in the user data.
 uint early(uint bit) { return (ud[1].z >> bit) & 12u; }
@@ -45,20 +47,52 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
             valid = (object != 0u && kind < 64u && decals != 0xffffffffu) ? 1u : 0u;
         }
     }
-    key_of[t] = key;
-    takes[t] = valid;
-    GroupMemoryBarrierWithGroupSync();
-    if (t != 0u) return;
 
-    uint first = 64u;
-    bool one = true;
-    for (uint i = 0u; i < 64u; ++i) {
-        if (takes[i] == 0u) continue;
-        if (first == 64u) first = i;
-        else if (key_of[i] != key_of[first]) one = false;
+    uint4 ballot = WaveActiveBallot(valid != 0u);
+    bool wave_any = (ballot.x | ballot.y | ballot.z | ballot.w) != 0u;
+    uint wave_key = 0u;
+    uint wave_state = 0u;
+    if (wave_any) {
+        uint first_lane = (ballot.x != 0u) ? firstbitlow(ballot.x) : (32u + firstbitlow(ballot.y));
+        wave_key = WaveReadLaneAt(key, first_lane);
+        wave_state = WaveActiveAllTrue(valid == 0u || key == wave_key) ? 1u : 2u;
     }
-    if (first == 64u) return;
 
+    uint lane_count = WaveGetLaneCount();
+    uint state = wave_state;
+    if (lane_count < 64u) {
+        uint wave_id = t / lane_count;
+        if (WaveIsFirstLane()) {
+            w_key[wave_id] = wave_key;
+            w_state[wave_id] = wave_state;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (t != 0u) return;
+
+        uint waves = 64u / lane_count;
+        state = 0u;
+        uint first_key = 0u;
+        for (uint w = 0u; w < waves; ++w) {
+            uint ws = w_state[w];
+            if (ws == 0u) continue;
+            if (ws == 2u) {
+                state = 2u;
+                break;
+            } else if (state == 0u) {
+                state = 1u;
+                first_key = w_key[w];
+            } else if (w_key[w] != first_key) {
+                state = 2u;
+                break;
+            }
+        }
+    } else {
+        if (t != 0u) return;
+    }
+
+    if (state == 0u) return;
+
+    bool one = (state == 1u);
     uint counter = one ? 0u : 32u, slot, unused;
     groups_a.InterlockedAdd(counter + early(20u), 1u, slot);
     groups_b.InterlockedAdd(counter + early(18u), 1u, unused);

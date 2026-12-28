@@ -15,6 +15,7 @@ use windows::core::{HRESULT, HSTRING};
 
 use larp_core::patience::{Patience, of_windows};
 
+use super::story_events::{self, Of};
 use super::tasks::{self, Block, Outcome, answered, lock, outcome};
 use super::{game, put, text, user};
 
@@ -85,7 +86,10 @@ pub fn settle(at_most: Duration) -> bool {
         .moved
         .wait_timeout_while(turns, until - Instant::now(), |turns| turns.1 < last)
         .unwrap_or_else(|e| e.into_inner());
-    turns.1 >= last
+    let done = turns.1 >= last;
+    drop(turns);
+    story_events::settle(Duration::from_millis(500));
+    done
 }
 
 // ---- On disk -----------------------------------------------------------------------------------------------------------------------------
@@ -191,10 +195,21 @@ fn whole(folder: &Path) -> Io<Option<Saved>> {
     if folder.parent().and_then(Path::file_name).zip(of.file_name()).is_none_or(|(is, should)| !is.eq_ignore_ascii_case(should)) {
         return Ok(None);
     }
+    // A version written here can never exceed the whole store. Reject it before
+    // exposing its sizes to the title or allocating for a read, so latest can
+    // still find the previous whole version.
+    let mut left = LIMIT;
     let mut sized = Vec::with_capacity(parts.len());
     for (n, part) in parts.into_iter().enumerate() {
         match itself(&folder.join(n.to_string()))? {
-            Some(meta) if meta.is_file() => sized.push((part, meta.len())),
+            Some(meta) if meta.is_file() && meta.len() <= left => {
+                left -= meta.len();
+                sized.push((part, meta.len()));
+            }
+            Some(meta) if meta.is_file() => {
+                tracing::warn!("saves: {} exceeds the store limit of {LIMIT} bytes", folder.display());
+                return Ok(None);
+            }
             _ => return Ok(None),
         }
     }
@@ -401,10 +416,18 @@ fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Res
     commit(&slot, number, name, shown, &parts, &patience).map_err(|e| failed(name, &e))?;
     // The versions before it have had their time, but for two: the last one, and the one there was when the game started. If one evening's saves turn out
     // to be of no use, whatever the reason, those of the evening before are still there. (One that cannot go yet goes with the next.)
-    let last = before.map_or(0, |before| before.number);
+    let last = before.as_ref().map_or(0, |before| before.number);
     let began = *lock(&AS_IT_BEGAN).entry(slot.clone()).or_insert(last);
     for old in versions(&slot).unwrap_or_default().into_iter().filter(|&old| old < number && old != last && old != began) {
         let _ = std::fs::remove_dir_all(slot.join(format!("v{old}")));
+    }
+    // (Only what is new in it, and nobody waits for the mod that hears of it.)
+    for (part, now) in &parts {
+        if let Part::New(now) = now
+            && let Some(of) = Of::story(name, number, part, now.len())
+        {
+            story_events::committed(of, now);
+        }
     }
     Ok(())
 }
@@ -470,7 +493,7 @@ fn remove(root: &Path, name: &str) -> Result<(), HRESULT> {
 }
 
 /// Parts of a slot with what they hold: those asked for, in that order, or all.
-fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Read, HRESULT> {
     let (slot, patience) = (slot_folder(root, name), Patience::of(PATIENCE));
     // (The game reads a part of every slot for its list, and gives the list up if it cannot.)
     let failed = |e: Error| {
@@ -489,14 +512,17 @@ fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Vec<(Str
     };
     let read = |n: usize| {
         let (part, size) = &saved.parts[n];
-        let mut bytes = Vec::with_capacity(*size as usize + 1);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(*size as usize + 1).map_err(Error::other)?;
         std::fs::File::open(saved.folder.join(n.to_string()))?.take(size + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != *size {
             return Err(Error::new(ErrorKind::InvalidData, "a part changed while it was read"));
         }
         Ok((part.clone(), bytes))
     };
-    wanted.into_iter().map(|n| patience.with(|| read(n))).collect::<Io<_>>().map_err(failed)
+    let parts: Parts = wanted.into_iter().map(|n| patience.with(|| read(n))).collect::<Io<_>>().map_err(failed)?;
+    let story = parts.iter().enumerate().find_map(|(n, (part, bytes))| Some((n, Of::story(name, saved.number, part, bytes.len())?)));
+    Ok(Read { parts, story })
 }
 
 // ---- As the game asks for it -------------------------------------------------------------------------------------------------------------
@@ -748,6 +774,28 @@ unsafe fn wanted(names: *const *const c_char, count: u32) -> Option<Vec<String>>
 
 type Parts = Vec<(String, Vec<u8>)>;
 
+/// Parts as they were read, and which of them is the story, of which version.
+#[derive(Debug, PartialEq)]
+struct Read {
+    parts: Parts,
+    story: Option<(usize, Of)>,
+}
+
+/// The game has what was read, or this error. (Then nobody hears of a load.)
+fn given(read: Result<(u32, Read), HRESULT>, count: *mut u32) -> HRESULT {
+    let (laid, mut read) = match read {
+        Ok(read) => read,
+        Err(e) => return e,
+    };
+    let answer = put(count, laid);
+    if answer.is_ok()
+        && let Some((n, of)) = read.story
+    {
+        story_events::loaded(of, read.parts.swap_remove(n).1);
+    }
+    answer
+}
+
 /// The records, then every name with its end and its contents, without gaps: the game reckons the room for them itself.
 fn room_for(parts: &Parts) -> usize {
     parts.iter().map(|(name, bytes)| size_of::<PartRead>() + name.len() + 1 + bytes.len()).sum()
@@ -780,7 +828,7 @@ unsafe fn lay_out(parts: &Parts, out: *mut u8, size: usize) -> Result<u32, HRESU
 
 /// # Safety
 /// As for [`wanted`].
-unsafe fn read_now(slot: *const Slot, names: *const *const c_char, count: u32) -> Result<Parts, HRESULT> {
+unsafe fn read_now(slot: *const Slot, names: *const *const c_char, count: u32) -> Result<Read, HRESULT> {
     // SAFETY: the game's handle, and by contract.
     let (slot, names) = unsafe { (held(slot)?, wanted(names, count)) };
     let _turn = turn();
@@ -791,19 +839,19 @@ pub(super) extern "system" fn read_parts(slot: *const Slot, names: *const *const
     // SAFETY: the caller's count (how many are asked for, then how many there are), names and room.
     let laid = unsafe {
         let asked = count.as_ref().copied().unwrap_or(0);
-        read_now(slot, names, asked).and_then(|parts| lay_out(&parts, out, size))
+        read_now(slot, names, asked).and_then(|read| Ok((lay_out(&read.parts, out, size)?, read)))
     };
-    laid.map_or_else(|e| e, |parts| put(count, parts))
+    given(laid, count)
 }
 
 pub(super) extern "system" fn read_async(slot: *const Slot, names: *const *const c_char, count: u32, block: *mut Block) -> HRESULT {
     // SAFETY: the caller's names.
-    let parts = unsafe { read_now(slot, names, count) };
+    let read = unsafe { read_now(slot, names, count) };
     answered(
         block,
-        parts.map(|parts| {
-            let room = room_for(&parts);
-            Outcome::sized(parts, room)
+        read.map(|read| {
+            let room = room_for(&read.parts);
+            Outcome::sized(read, room)
         }),
     )
 }
@@ -819,8 +867,8 @@ pub(super) extern "system" fn parts_read(block: *mut Block, size: usize, out: *m
         return NO_ROOM_GIVEN;
     }
     // SAFETY: the caller's room.
-    let laid = outcome::<Parts>(block).and_then(|parts| unsafe { lay_out(&parts, out, size) });
-    laid.map_or_else(|e| e, |parts| put(count, parts))
+    let laid = outcome::<Read>(block).and_then(|read| Ok((unsafe { lay_out(&read.parts, out, size) }?, read)));
+    given(laid, count)
 }
 
 pub(super) extern "system" fn update(slot: *const Slot, shown: *const c_char, out: *mut usize) -> HRESULT {
@@ -908,7 +956,7 @@ mod tests {
         (name.into(), Some(bytes.to_vec()))
     }
     fn all(root: &Path, name: &str) -> Vec<(String, Vec<u8>)> {
-        read(root, name, None).unwrap()
+        read(root, name, None).unwrap().parts
     }
     fn listed(root: &Path) -> Vec<Saved> {
         slots(root, &Patience::of(PATIENCE), &OUT_OF_REACH).unwrap()
@@ -926,7 +974,7 @@ mod tests {
         assert_eq!(all(root, "Player"), [("b".into(), b"22".to_vec()), ("c".into(), b"333".to_vec())]);
         let [saved] = &listed(root)[..] else { panic!("one slot") };
         assert_eq!((&*saved.name, &*saved.shown, saved.bytes(), saved.number, saved.highest), ("Player", "Player One", 5, 2, 2));
-        assert_eq!(read(root, "Player", Some(vec!["c".into()])).unwrap(), [("c".into(), b"333".to_vec())]);
+        assert_eq!(read(root, "Player", Some(vec!["c".into()])).unwrap().parts, [("c".into(), b"333".to_vec())]);
         assert_eq!(read(root, "Player", Some(vec!["a".into()])), Err(NO_SUCH_PART));
         remove(root, "Player").unwrap();
         remove(root, "Player").unwrap();
@@ -1077,6 +1125,24 @@ mod tests {
     }
 
     #[test]
+    fn a_version_larger_than_the_whole_store_cannot_displace_a_good_save() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let slot = slot_folder(root, "Player");
+        write(root, "Player", None, &vec![new("one", b"last good")]).unwrap();
+        write(root, "Player", None, &vec![new("one", b"x"), new("two", b"y")]).unwrap();
+        let part = slot.join("v2/0");
+        let size = |n| std::fs::File::options().write(true).open(&part).unwrap().set_len(n).unwrap();
+        size(LIMIT - 1);
+        assert_eq!(latest(&slot).unwrap().unwrap().bytes(), LIMIT);
+        size(LIMIT);
+        assert_eq!(latest(&slot).unwrap().unwrap().number, 1);
+        size(LIMIT + 1);
+        assert_eq!(all(root, "Player"), [("one".into(), b"last good".to_vec())]);
+        assert_eq!(versions(&slot).unwrap(), [2, 1]);
+    }
+
+    #[test]
     fn a_broken_version_does_not_stand_in_for_a_whole_one() {
         let folder = Folder::new();
         let root = &folder.0;
@@ -1156,6 +1222,209 @@ mod tests {
             assert_eq!(c(bad), Err(BAD_NAME), "{bad}");
         }
         assert_eq!(slot_name(std::ptr::null()), Err(E_INVALIDARG));
+    }
+
+    /// The program has one place for a mod: one test after the other.
+    static A_MOD: Mutex<()> = Mutex::new(());
+    const STORY: &str = "Save Game Data";
+    const HEADER: &str = "Save Game Header";
+    /// As long as a real one.
+    const STORY_BYTES: usize = 572_928;
+
+    /// Every file below a folder with what it holds.
+    fn files(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+            if entry.is_dir() { found.extend(files(&entry)) } else { found.push((entry.clone(), std::fs::read(&entry).unwrap())) }
+        }
+        found.sort();
+        found
+    }
+
+    /// The handle of a slot in this folder, as the game has it.
+    fn handle_of(root: &Path, name: &str) -> *mut Slot {
+        give(Slot { root: root.into(), name: name.into() }) as *mut Slot
+    }
+
+    /// As the game writes: handed in, and waited for.
+    fn save(slot: *const Slot, parts: &[(&str, &[u8])]) -> HRESULT {
+        let mut handle = 0;
+        assert_eq!(update(slot, std::ptr::null(), &mut handle), S_OK);
+        let update = handle as *mut Arc<Update>;
+        for (name, bytes) in parts {
+            assert_eq!(write_part(update, c_string(name).as_ptr(), bytes.as_ptr(), bytes.len()), S_OK);
+        }
+        let done = block(std::ptr::null(), std::ptr::null_mut(), None);
+        assert_eq!(write_async(update, done), S_OK);
+        close_update(update);
+        let answer = tasks::status(done, true);
+        assert_eq!(plain_answer(done), answer);
+        // SAFETY: the test's own block, with its answer.
+        drop(unsafe { Box::from_raw(done) });
+        answer
+    }
+
+    /// With a mod that listens and without one the same files are written and the same bytes given back; and the mod hears of what was done, in that
+    /// order, and of nothing that failed.
+    #[test]
+    fn a_mod_hears_of_saves_and_changes_nothing() {
+        type Heard = Vec<(u32, u64, [u64; 2])>;
+        static HEARD: Mutex<Heard> = Mutex::new(Vec::new());
+        extern "system" fn hear(what: u32, slot: u32, number: u64, a: u64, b: u64) {
+            if slot == 7981 {
+                lock(&HEARD).push((what, number, [a, b]));
+            }
+        }
+        let _one = lock(&A_MOD);
+        let mut room = vec![0_u8; 600_000];
+        let mut evening = |root: &Path| {
+            let slot = handle_of(root, "SARC7981");
+            let mut answers = Vec::new();
+            let mut note = |answer: HRESULT, count: u32, room: &[u8]| answers.push((answer, count, room.to_vec()));
+            let mut load = |parts: Option<&str>, size: usize| {
+                room.fill(0);
+                let name = parts.map(c_string);
+                let (mut count, names) = (u32::from(name.is_some()), name.as_ref().map(|n| n.as_ptr()));
+                let answer = read_parts(slot, names.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), &mut count, size, room.as_mut_ptr());
+                note(answer, count, &room);
+            };
+            load(None, 600_000);
+            assert_eq!(save(slot, &[(STORY, &[1; STORY_BYTES]), (HEADER, &[1; 296])]), S_OK);
+            // The header alone is no load of the story and no new one; and so little room is no load at all.
+            load(Some(HEADER), 600_000);
+            load(None, 1000);
+            load(None, 600_000);
+            assert_eq!(save(slot, &[(HEADER, &[2; 296])]), S_OK);
+            assert_eq!(save(slot, &[(STORY, &vec![3; AT_ONCE]), (HEADER, &[3])]), TOO_MUCH_AT_ONCE);
+            // A load that is asked for before the next save, and given after it.
+            let one = block(std::ptr::null(), std::ptr::null_mut(), None);
+            assert_eq!(read_async(slot, std::ptr::null(), 0, one), S_OK);
+            let mut count = 0;
+            assert_eq!(parts_read(one, 1000, room.as_mut_ptr(), &mut count), NO_ROOM_GIVEN);
+            assert_eq!(save(slot, &[(STORY, &[4; STORY_BYTES])]), S_OK);
+            room.fill(0);
+            let answer = parts_read(one, room.len(), room.as_mut_ptr(), &mut count);
+            answers.push((answer, count, room.clone()));
+            // SAFETY: the test's own block, with its answer.
+            drop(unsafe { Box::from_raw(one) });
+            // One that cannot be written: a file stands where the next version is made.
+            std::fs::write(slot_folder(root, "SARC7981").join("v4.new"), "in the way").unwrap();
+            assert_eq!(save(slot, &[(STORY, &[5; STORY_BYTES])]), NO_ACCESS);
+            close_slot(slot);
+            let files: Vec<_> = files(root).into_iter().map(|(at, bytes)| (at.strip_prefix(root).unwrap().to_owned(), bytes)).collect();
+            (answers, files)
+        };
+        let folders = [Folder::new(), Folder::new()];
+        let without = evening(&folders[0].0);
+        assert!(lock(&HEARD).is_empty());
+        // (What the first evening loaded last it hears of when it registers.)
+        assert_eq!(story_events::subscribe(Some(hear), 1), 1);
+        let late = std::mem::take(&mut *lock(&HEARD));
+        let with = evening(&folders[1].0);
+        assert!(settle(Duration::from_secs(5)));
+        assert_eq!(story_events::subscribe(Some(hear), 0), 1);
+        assert!(without == with, "the same files and the same answers");
+        assert_eq!(with.0.iter().map(|(answer, count, _)| (*answer, *count)).collect::<Vec<_>>()[1..], [(S_OK, 1), (NO_ROOM_GIVEN, 0), (S_OK, 2), (S_OK, 2)]);
+        let hash = |byte: u8| {
+            let hash = blake3::hash(&vec![byte; STORY_BYTES]);
+            [0, 8].map(|at| u64::from_le_bytes(hash.as_bytes()[at..at + 8].try_into().unwrap()))
+        };
+        assert_eq!(late, [(1, 2, hash(1))]);
+        assert_eq!(*lock(&HEARD), [(2, 1, hash(1)), (1, 1, hash(1)), (2, 3, hash(4)), (1, 2, hash(1))]);
+    }
+
+    /// A mod whose function does not come back: the game goes on saving and loading, and all of it is on disk.
+    #[test]
+    fn a_mod_that_hangs_loses_no_save() {
+        static GATE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
+        extern "system" fn hang(_: u32, slot: u32, _: u64, _: u64, _: u64) {
+            if slot == 7982 {
+                drop(GATE.1.wait_timeout_while(lock(&GATE.0), Duration::from_secs(60), |open| !*open));
+            }
+        }
+        let _one = lock(&A_MOD);
+        let folder = Folder::new();
+        let slot = handle_of(&folder.0, "SARC7982");
+        assert_eq!(story_events::subscribe(Some(hang), 1), 1);
+        let began = Instant::now();
+        for n in 1..=5 {
+            assert_eq!(save(slot, &[(STORY, &[n; STORY_BYTES])]), S_OK);
+            assert_eq!(all(&folder.0, "SARC7982"), [(STORY.into(), vec![n; STORY_BYTES])]);
+            let (mut count, mut room) = (0, vec![0; 600_000]);
+            assert_eq!(read_parts(slot, std::ptr::null(), &mut count, room.len(), room.as_mut_ptr()), S_OK);
+        }
+        // (The end of the game waits half a second for it, and says that the saves are there.)
+        assert!(settle(Duration::from_secs(5)));
+        assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
+        *lock(&GATE.0) = true;
+        GATE.1.notify_all();
+        assert_eq!(story_events::subscribe(Some(hang), 0), 1);
+        close_slot(slot);
+    }
+
+    /// A mod that ends the process in its function: what it was told of is on disk as a whole, and so is the one before.
+    #[test]
+    fn a_mod_that_crashes_damages_no_save() {
+        const CRASHES: &str = "TEQUILA_TEST_STORY_CRASH";
+        extern "system" fn crash(_: u32, _: u32, number: u64, _: u64, _: u64) {
+            if number == 2 {
+                std::process::abort();
+            }
+        }
+        if let Some(root) = std::env::var_os(CRASHES) {
+            assert_eq!(story_events::subscribe(Some(crash), 1), 1);
+            let slot = handle_of(Path::new(&root), "SARC7983");
+            for n in 1..=200_u8 {
+                assert_eq!(save(slot, &[(STORY, &[n; STORY_BYTES])]), S_OK);
+            }
+            std::thread::sleep(Duration::from_secs(20));
+            std::process::exit(0);
+        }
+        let folder = Folder::new();
+        let this = ["--exact", "system::saves::tests::a_mod_that_crashes_damages_no_save", "--test-threads=1"];
+        let ended = std::process::Command::new(std::env::current_exe().unwrap()).args(this).env(CRASHES, &folder.0).output().unwrap();
+        assert!(!ended.status.success(), "it crashed");
+        let story = all(&folder.0, "SARC7983");
+        let n = story[0].1[0];
+        assert!(n >= 2 && story == [(STORY.into(), vec![n; STORY_BYTES])]);
+        let versions = versions(&slot_folder(&folder.0, "SARC7983")).unwrap();
+        assert!(versions.contains(&u64::from(n)) && versions.contains(&u64::from(n - 1)), "{versions:?}");
+        // The game goes on from there.
+        write(&folder.0, "SARC7983", None, &vec![new(STORY, &[0; STORY_BYTES])]).unwrap();
+        assert_eq!(all(&folder.0, "SARC7983"), [(STORY.into(), vec![0; STORY_BYTES])]);
+    }
+
+    #[test]
+    #[ignore = "a measure"]
+    fn what_a_mod_that_listens_costs() {
+        extern "system" fn hear(_: u32, _: u32, _: u64, _: u64, _: u64) {}
+        let _one = lock(&A_MOD);
+        let folder = Folder::new();
+        let slot = handle_of(&folder.0, "SARC7984");
+        let story: Vec<u8> = (0..STORY_BYTES as u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let middle = |mut all: Vec<Duration>| {
+            all.sort();
+            all[all.len() / 2]
+        };
+        let timed = |f: &mut dyn FnMut()| {
+            let began = Instant::now();
+            f();
+            began.elapsed()
+        };
+        println!("the hash of {STORY_BYTES} bytes: {:?}", middle((0..201).map(|_| timed(&mut || _ = std::hint::black_box(blake3::hash(&story)))).collect()));
+        let mut room = vec![0; 600_000];
+        for listens in [false, true, false, true] {
+            assert!(!listens || story_events::subscribe(Some(hear), 1) == 1);
+            let writes = middle((0..41).map(|_| timed(&mut || write(&folder.0, "SARC7984", None, &vec![new(STORY, &story)]).unwrap())).collect());
+            let mut load = || {
+                let mut count = 0;
+                assert_eq!(read_parts(slot, std::ptr::null(), &mut count, room.len(), room.as_mut_ptr()), S_OK);
+            };
+            let loads = middle((0..201).map(|_| timed(&mut load)).collect());
+            println!("a mod listens: {listens}; a save {writes:?}, a load {loads:?}");
+            assert!(!listens || story_events::subscribe(Some(hear), 0) == 1);
+        }
+        close_slot(slot);
     }
 
     #[test]

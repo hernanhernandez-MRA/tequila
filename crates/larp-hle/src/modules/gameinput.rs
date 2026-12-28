@@ -50,6 +50,81 @@ pub(crate) use feedback::set_feedback_strength;
 use feedback::{Feedback, Motors};
 pub(crate) use mnk::aim_settings;
 
+static TRUEKEYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The keyboard and the mouse are TrueKeys' (`why`: how that is known). Ours
+/// are as with `Enabled = 0` in `bindings.ini`, which its own README asks of a
+/// host: no pad made of keys, no native actions, no look, no key caps. Call it
+/// before anything here reads the bindings.
+pub fn yield_to_truekeys(why: &str) {
+    TRUEKEYS.store(true, Ordering::Release);
+    tracing::info!("input: Tequila's own mouse and keyboard are off, TrueKeys has them ({why}); LARP_TRUEKEYS=0 gives them back");
+}
+
+/// Whether [`yield_to_truekeys`] was called.
+pub fn truekeys() -> bool {
+    TRUEKEYS.load(Ordering::Acquire)
+}
+
+/// Says once in the log whether TrueKeys runs: it turns the title's call that
+/// looks up an interface file to itself when it starts (its `glyphs.rs`), which
+/// was before the title's own code.
+fn report_truekeys() {
+    const LOOKUP_CALL: usize = 0x1A3_00B0;
+    const LOOKUP: usize = 0x1A3_0100;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(base) = truekeys().then(crate::runtime::main_image).flatten() else { return };
+    ONCE.call_once(|| {
+        if crate::runtime::image_size(base) < LOOKUP_CALL + 5 {
+            return;
+        }
+        // SAFETY: five bytes of the mapped title's code.
+        let code = unsafe { ((base + LOOKUP_CALL) as *const [u8; 5]).read_unaligned() };
+        if calls_other_than(code, LOOKUP_CALL, LOOKUP) {
+            tracing::info!("TrueKeys: started (its own log is truekeys.log in the game's folder)");
+        } else {
+            tracing::warn!("TrueKeys: it is there but did not start; its truekeys.log may say why. LARP_TRUEKEYS=0 gives the mouse and keyboard back to Tequila");
+        }
+    });
+}
+
+/// Whether `code`, at `site`, is a call of something else than `function`.
+fn calls_other_than(code: [u8; 5], site: usize, function: usize) -> bool {
+    let [0xE8, distance @ ..] = code else { return false };
+    (site + 5).wrapping_add_signed(i32::from_le_bytes(distance) as isize) != function
+}
+
+#[test]
+fn a_call_turned_elsewhere_is_seen() {
+    assert!(!calls_other_than([0xE8, 0x4B, 0, 0, 0], 0x1A3_00B0, 0x1A3_0100));
+    assert!(calls_other_than([0xE8, 0x4B, 0, 0, 0x10], 0x1A3_00B0, 0x1A3_0100));
+    assert!(!calls_other_than([0; 5], 0x1A3_00B0, 0x1A3_0100));
+}
+
+/// TrueKeys has the keyboard and the mouse: ours are as with `Enabled = 0`, and
+/// no bindings file is made for them. In a process of its own, as it stays so.
+#[test]
+fn truekeys_turns_ours_off() {
+    const CHILD: &str = "LARP_TEST_TRUEKEYS";
+    let path = std::env::temp_dir().join(format!("larp-truekeys-{}.ini", std::process::id()));
+    if std::env::var(CHILD).is_err() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env(CHILD, "1")
+            .env("LARP_MNK", "1")
+            .env("LARP_MNK_BINDINGS", &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(!path.exists());
+        return;
+    }
+    assert!(!truekeys());
+    yield_to_truekeys("a test");
+    assert!(truekeys() && !mnk::enabled() && !mnk::refused());
+    assert!(aim_settings().is_none() && mnk::vehicle_settings().is_none() && mnk::native_action_settings().is_none());
+}
+
 /// The F10 settings menu has the input.
 pub(crate) fn f10_open() -> bool {
     mnk::MENU_OPEN.load(Ordering::Relaxed)
@@ -2598,27 +2673,29 @@ impl State {
         // the layer compiles pipelines, even on the last poll of the hold.
         let holding = larp_gpu::pipeline::holding_input();
         let (pad, keys) = if holding { (PadState::default(), Vec::new()) } else { (pad, keys) };
-        let keys = if mnk::refused() { Vec::new() } else { keys };
+        let refused = mnk::refused();
         // The keyboard's and mouse's presses on the pad: from bindings.ini
         // when it is on (`mnk`), with a host pad or without; else the fixed
         // table's keys until a host pad has pressed something (with a pad
         // in the user's hands the keyboard is a keyboard).
         let (typed, retain_taps) = match mnk::sample(&keys, &mut self.taps) {
-            _ if holding => (PadState::default(), false),
+            _ if holding || refused => (PadState::default(), false),
             Some(sample) => (sample.pad, sample.retain_taps),
             None if HOST_PAD_USED.load(Ordering::Relaxed) => (PadState::default(), false),
             None => (fallback(&keys), false),
         };
-        if !pad.pressed() && (!keys.is_empty() || typed.pressed()) {
+        if !pad.pressed() && ((!refused && !keys.is_empty()) || typed.pressed()) {
             note_input(LastInput::KeyboardMouse);
         }
         // Compare the title's keys after F10 and pipeline filtering, before
         // storing this poll. A retained virtual pad tap is not a new key.
-        let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
-            Some(Value::Keys(keys)) => keys.as_slice(),
-            _ => &[],
-        };
-        menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+        if !refused {
+            let previous = match self.slots[KEYBOARD].history.back().map(|r| &r.value) {
+                Some(Value::Keys(keys)) => keys.as_slice(),
+                _ => &[],
+            };
+            menumouse::on_keys(&keys, previous, crate::mouselook::ui_mode);
+        }
         let typed = self.taps.poll(typed, retain_taps, now);
         // The pads' presses too: none fits between two of the title's reads
         // unseen. Not while the menu or a pipeline hold has them.
@@ -2698,6 +2775,7 @@ type Out = *mut *const c_void;
 /// The DLL's only export (ordinal 1): the input object, static and shared.
 pub extern "system" fn GameInputCreate(out: *mut This) -> HRESULT {
     tracing::debug!("GameInputCreate: called");
+    report_truekeys();
     larp_gpu::on_window_input(mnk::window_message);
     if out.is_null() {
         return E_INVALIDARG;
@@ -3616,9 +3694,11 @@ pub(super) fn extended_scan_code(vk: u8, raw_scan: u32) -> u32 {
     }
 }
 
-/// `LARP_MNK=0`: neither the keyboard nor the keys that stand in for a pad reach the title.
+/// `LARP_MNK=0`: raw keyboard readings still reach GameInput consumers (e.g.
+/// `jf-pc-native-controls`), while keyboard-to-pad fallback and `LastInput::KeyboardMouse`
+/// are suppressed.
 #[test]
-fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
+fn raw_keys_reach_gameinput_without_pad_mapping_when_mnk_is_off() {
     // The switch is read once: a child of its own.
     const CHILD: &str = "LARP_TEST_MNK_OFF";
     if std::env::var(CHILD).is_err() {
@@ -3632,6 +3712,7 @@ fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
         assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
         return;
     }
+    LAST_INPUT.store(0, Ordering::Relaxed);
     let w = || vec![KeyState { virtual_key: b'W', ..Default::default() }];
     assert_ne!(fallback(&w()), PadState::default());
     let hub = Hub::new(Box::new(host::Host::default()));
@@ -3639,7 +3720,8 @@ fn no_key_reaches_the_title_with_keyboard_and_mouse_off() {
     state.poll(&hub.devices, PadState::default(), w());
     let last = |slot: usize| state.slots[slot].history.back().map(|r| &r.value);
     assert!(matches!(last(PAD), Some(Value::Pad(p)) if *p == PadState::default()));
-    assert!(matches!(last(KEYBOARD), Some(Value::Keys(k)) if k.is_empty()));
+    assert!(matches!(last(KEYBOARD), Some(Value::Keys(k)) if *k == w()));
+    assert_ne!(last_input(), Some(LastInput::KeyboardMouse));
 }
 
 #[cfg(test)]

@@ -141,6 +141,24 @@ const MIP_BIASES: &[(&str, &str)] = &[
 /// `LARP_NO_...` switch from it.
 const EFFECT: &[(&str, &str)] = &[("0", "menu.choice.off"), ("1", "menu.choice.on")];
 
+/// The row of the outputs, of which [`values`] says how many there are.
+const OUTPUTS: &str = "audio_device";
+/// The one Windows names, then the outputs by their places (`crate::settings::sound`).
+const AUDIO_DEVICES: &[(&str, &str)] = &[
+    ("default", "look.audio.default"),
+    ("#1", "#1"), ("#2", "#2"), ("#3", "#3"), ("#4", "#4"), ("#5", "#5"), ("#6", "#6"), ("#7", "#7"), ("#8", "#8"), ("#9", "#9"), ("#10", "#10"), ("#11", "#11"), ("#12", "#12"),
+];
+/// The volume, whole first.
+const VOLUMES: &[(&str, &str)] = &[
+    ("100%", "100%"), ("95%", "95%"), ("90%", "90%"), ("85%", "85%"), ("80%", "80%"), ("75%", "75%"), ("70%", "70%"), ("65%", "65%"), ("60%", "60%"), ("55%", "55%"), ("50%", "50%"), ("45%", "45%"), ("40%", "40%"), ("35%", "35%"), ("30%", "30%"), ("25%", "25%"), ("20%", "20%"), ("15%", "15%"), ("10%", "10%"), ("5%", "5%"), ("0%", "0%"),
+];
+
+/// The values row `i` has now: of the outputs only those there are.
+pub(super) fn values(i: usize) -> &'static [(&'static str, &'static str)] {
+    let all = STARTS[i].values;
+    if STARTS[i].key == OUTPUTS { &all[..(ours::choices(OUTPUTS) + 1).min(all.len())] } else { all }
+}
+
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
     Start {
@@ -344,7 +362,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("default", "look.dlss_preset.default"), ("k", "K"), ("j", "J"), ("m", "M"), ("l", "L")],
         first: Some("LARP_DLSS_PRESET"),
     },
-    Start { key: "hdr", store: Store::Menu, values: OFF_ON, first: Some("LARP_HDR") },
+    Start { key: "hdr", store: Store::Menu, values: &[("0", "menu.choice.off"), ("1", "HDR10"), ("2", "RenoDX HDR")], first: Some("LARP_HDR") },
     // F1 > Display and info > Output: HDR's paper white (menus and HUD) and peak brightness,
     // `LARP_HDR_PAPER_WHITE` (at once, a setting of settings.ini) / `LARP_HDR_MAX_NITS` (from the next start).
     Start {
@@ -498,10 +516,9 @@ pub(super) const STARTS: &[Start] = &[
     // F1 > Display and info > Power: the render and recording threads held at highest
     // priority (`crate::panels::f1::base::modules::recordside`); off by default (it can starve the sound threads).
     Start { key: "record_side", store: Store::Menu, values: OFF_ON, first: Some("LARP_RECORD_SIDE") },
-    // F1 > Display and info > Achievements: off, none are kept or shown and the
-    // pause menu has no Achievements entry (`crate::panels::f1::base::achievements::enabled`), from the next start.
+    // F1 > Display and info > Achievements: off, none are kept or shown
+    // (`crate::panels::f1::base::achievements::enabled`), from the next start.
     Start { key: "achievements", store: Store::Menu, values: OFF_ON, first: Some("LARP_ACHIEVEMENTS") },
-    Start { key: "pause_entries", store: Store::Menu, values: OFF_ON, first: Some("LARP_PAUSE_ENTRIES") },
     // F1 > Display and info > Screenshots: where the screenshot key saves
     // (`crate::panels::f1::base::modules::display`, read at each shot).
     Start {
@@ -523,6 +540,29 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("1", "look.dsp_gain.default"), ("1.5", "1.5"), ("2", "2"), ("3", "3"), ("4", "4")],
         first: Some("LARP_DSP_GAIN"),
     },
+    // The Sound page of COROQ 1.5.1 (rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U, GPL-3.0-or-later). The outputs are those the PC has: `values`.
+    Start { key: OUTPUTS, store: Store::Menu, values: AUDIO_DEVICES, first: Some("LARP_AUDIO_DEVICE") },
+    Start { key: "audio_volume", store: Store::Menu, values: VOLUMES, first: Some("LARP_AUDIO_VOLUME") },
+    Start { key: "audio_mute_background", store: Store::Menu, values: OFF_ON, first: Some("LARP_AUDIO_MUTE_BACKGROUND") },
+    Start {
+        key: "audio_speakers",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("stereo", "look.audio.stereo"), ("5.1", "5.1"), ("7.1", "7.1")],
+        first: Some("LARP_AUDIO_SPEAKERS"),
+    },
+    Start {
+        key: "audio_latency",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("low", "look.audio.latency.low"), ("safe", "look.audio.latency.safe")],
+        first: Some("LARP_AUDIO_LATENCY"),
+    },
+    Start {
+        key: "audio_cores",
+        store: Store::Menu,
+        values: &[("fast", "look.audio.cores.fast"), ("primary", "look.audio.cores.primary"), ("all", "look.audio.cores.all")],
+        first: Some("LARP_AUDIO_CORES"),
+    },
+    Start { key: "audio_realtime", store: Store::Menu, values: OFF_ON, first: Some("LARP_AUDIO_REALTIME") },
     // Darner's Controls rows (its F1 menu): MOUSE CAPTURE, DIRECT MOUSE AIM,
     // MAP KEY SPEED (live), ENGLISH KEYBOARD, OTHER CONTROLLERS and STADIA
     // CONTROLLER. `darner run` hands each to the next start as its variable.
@@ -620,15 +660,22 @@ pub(super) const STARTS: &[Start] = &[
     // Shown by default, unlike the rows above: off (`LARP_NO_HEAT_HAZE=1`) leaves out the
     // shimmer alone, where the Lighting tab's `leave_out` also skips the heap defrag.
     Start { key: "heat_haze", store: Store::Menu, values: ON_OFF, first: Some("LARP_NO_HEAT_HAZE") },
-    // DLSS Ray Reconstruction (`LARP_RR=1`): off by default, at the next start.
-    Start { key: "ray_reconstruction", store: Store::Menu, values: OFF_ON, first: Some("LARP_RR") },
-    // Its model (`LARP_RR_PRESET`): NGX's own pick by default, shown as F (what it picks on a
-    // current driver; E on one older than 580), or the transformer presets D and E.
+    Start { key: "fog_filter", store: Store::Menu, values: OFF_ON, first: Some("LARP_FOG_FILTER") },
+    Start { key: "path_tracing", store: Store::Menu, values: &[("off", "menu.choice.off"), ("lite", "Lite"), ("full", "Full")], first: Some("LARP_PT_LITE") },
+    Start { key: "standalone_rtao", store: Store::Menu, values: OFF_ON, first: Some("LARP_STANDALONE_RTAO") },
+    // DLSS Ray Reconstruction (`LARP_RR=1`): off by default. Forced, it also stays where memory is short.
+    Start {
+        key: "ray_reconstruction",
+        store: Store::Menu,
+        values: &[("0", "menu.choice.off"), ("1", "menu.choice.on"), (larp_game::settings::RR_FORCE, "look.start.ray_reconstruction.force")],
+        first: Some("LARP_RR"),
+    },
+    // Native accepts the Classic LARP_RR_PRESET when its own override is absent.
     Start {
         key: "rr_preset",
         store: Store::Menu,
-        values: &[("", "Auto (F)"), ("d", "D"), ("e", "E")],
-        first: Some("LARP_RR_PRESET"),
+        values: &[("auto", "Auto (E · Perf: F)"), ("f", "F"), ("e", "E"), ("d", "D")],
+        first: Some("LARP_DLSS_RR_PRESET"),
     },
     Start {
         key: "weather",
@@ -828,7 +875,7 @@ pub(super) fn fixed(i: usize) -> bool {
         // These environment values supply defaults. The controls file wins.
         return false;
     }
-    match super::base::at_once::variable(STARTS[i].key).or(STARTS[i].first) {
+    match super::base::at_once::variable(STARTS[i].key).or(STARTS[i].first).map(crate::settings::variable) {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
         // Set by the user, or because of the Controls choice (a DualSense picked
         // fixes its pads and prompts), not from the menu's own row.
@@ -846,7 +893,7 @@ pub(super) fn shown(s: &State, i: usize) -> usize {
     let kept = super::picture::current(s, i);
     let o = &STARTS[i];
     let var = o.first.filter(|first| !first.starts_with("--") && !ours::is(o.key));
-    let value = var.filter(|_| fixed(i)).and_then(|var| std::env::var(var).ok());
+    let value = var.filter(|_| fixed(i)).and_then(|var| std::env::var(crate::settings::variable(var)).ok());
     shown_of(o, value.as_deref(), kept)
 }
 
@@ -859,6 +906,19 @@ fn shown_of(o: &Start, value: Option<&str>, kept: usize) -> usize {
         .and_then(|value| token_of(o, value))
         .and_then(|token| o.values.iter().position(|(v, _)| *v == token))
         .unwrap_or(kept)
+}
+
+#[test]
+fn rr_row_shows_explicit_f_and_distinguishes_it_from_auto() {
+    let row = &STARTS[start("rr_preset").unwrap()];
+    assert_eq!(row.first, Some("LARP_DLSS_RR_PRESET"));
+    for (value, token) in [("0", "auto"), ("D", "d"), ("5", "e"), (" F ", "f"), ("6", "f")] {
+        assert_eq!(row.values[shown_of(row, Some(value), usize::MAX)].0, token);
+        // The Classic name for it means the same.
+        let classic = Start { first: Some("LARP_RR_PRESET"), ..*row };
+        assert_eq!(row.values[shown_of(&classic, Some(value), usize::MAX)].0, token);
+    }
+    assert_eq!(row.values.iter().map(|v| v.0).collect::<Vec<_>>(), ["auto", "f", "e", "d"]);
 }
 
 /// The row token a launcher's `value` for the row's variable means.
@@ -887,10 +947,11 @@ fn token_of(o: &Start, value: &str) -> Option<String> {
     match var {
         "LARP_DLSS_PRESET" => Some(crate::panels::f1::base::gpu::dlss::preset_label(v).to_ascii_lowercase()),
         // NGX's default (0) is the row's Auto; an unknown preset also asks the default.
-        "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
-            0 => Some(String::new()),
+        "LARP_DLSS_RR_PRESET" | "LARP_RR_PRESET" => match crate::panels::f1::base::gpu::dlss::rr_preset_of(Some(v)).unwrap_or(0) {
+            0 => Some("auto".to_owned()),
             4 => Some("d".to_owned()),
             5 => Some("e".to_owned()),
+            6 => Some("f".to_owned()),
             _ => None,
         },
         // The variable's words (`crate::panels::f1::base::gpu::slfg`) as the row's.
@@ -983,6 +1044,11 @@ pub(super) const LIVE_ROWS: &[&str] = &[
     "keep_awake",
     "dark_title",
     "dsp_gain",
+    "audio_device",
+    "audio_volume",
+    "audio_mute_background",
+    "audio_speakers",
+    "audio_latency",
     "hdr_paper_white",
 ];
 

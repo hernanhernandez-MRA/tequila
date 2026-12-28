@@ -22,6 +22,7 @@ pub mod program;
 mod quiet;
 mod reads;
 mod saves;
+pub mod story_events;
 pub(crate) mod pool_size;
 mod services;
 mod shield;
@@ -173,7 +174,9 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     let card = crate::render::limit::of(crate::render::card_memory());
     let given = crate::render::card_memory_used().map_or(0, |[_, room]| room);
     let wine = crate::panels::f1::base::rig::on_wine() && crate::render::is_nvidia();
-    let asked = streamed::Asked { asked: game.stream_budget, target: game.stream_budget.or_else(|| small_card(card, given, wine)), card, awaited: reads::into };
+    // A manual LARP_STREAM_BUDGET_MB still takes precedence over either automatic policy.
+    let target = game.stream_budget.or_else(|| small_card(card, given, wine, reads::enabled("LARP_PC_8GB_STREAM_LIMIT")));
+    let asked = streamed::Asked { asked: game.stream_budget, target, card, awaited: reads::into };
     let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
         let store = store::Store::open(folder, *bytes);
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
@@ -189,7 +192,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
     // SAFETY: the build all of these are for, by its hash.
     unsafe {
         window::watched(base);
-        files::install(base, &game.folder, &game.temporary)?;
+        files::install(base, &game.folder, &game.temporary, &game.storage)?;
         streams::install(base)?;
         services::install(base, game)?;
         memory::install(base)?;
@@ -215,10 +218,11 @@ pub(crate) fn pool_frame() {
 }
 
 /// How much of the world the game should aim for with a card of `bytes`, of which Windows gives it `given` (0: it does not say): with 10 GiB and more what
-/// it aims for by itself; with less than 7 a third; between them three fifths, but no more than 4,000 MiB, no less than 2,880 or half of what is given,
+/// it aims for by itself; with less than 7 a third; between them half, capped at 3,328 MiB (Ememas07/tequila, GPL-3.0-or-later),
 /// and never above two thirds of that. `wine`: a card of NVIDIA's under Wine, whose driver there ends the game when it maps too much: a third of any,
 /// 3,000 MiB at the most. (From Tequila's `crates/larp-gpu/src/pager.rs`, GPL-3.0-or-later.)
-fn small_card(bytes: u64, given: u64, wine: bool) -> Option<u64> {
+/// LARP_PC_8GB_STREAM_LIMIT=0 restores the previous automatic 4,000 MiB cap.
+fn small_card(bytes: u64, given: u64, wine: bool, reduced: bool) -> Option<u64> {
     const MIB: u64 = 1 << 20;
     let there = if given == 0 { bytes } else { given.min(bytes) };
     let third = there / 3;
@@ -228,6 +232,7 @@ fn small_card(bytes: u64, given: u64, wine: bool) -> Option<u64> {
         10.. => return None,
         ..7 => third,
         _ if given == 0 => third,
+        _ if reduced => (there / 2).min(3328 * MIB).max((2400 * MIB).min(given / 2)).min(given - given.div_ceil(3)),
         _ => (there * 3 / 5).min(4000 * MIB).max((2880 * MIB).min(given / 2)).min(given - given.div_ceil(3)),
     };
     Some(target & !0xFFFF)
@@ -295,10 +300,14 @@ mod tests {
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let some = |bytes: u64| Some(bytes & !0xFFFF);
+        assert_eq!(small_card(8 * GIB, 8 * GIB, false, false), some(4000 * MIB));
+        assert_eq!(small_card(8 * GIB, 6 * GIB, false, false), some(6 * GIB * 3 / 5));
+        let small_card = |bytes, given, wine| small_card(bytes, given, wine, true);
         assert_eq!([small_card(0, 8 * GIB, false), small_card(10 * GIB, 10 * GIB, false), small_card(16 * GIB, 4 * GIB, false)], [None; 3]);
         assert_eq!([small_card(6 * GIB, 6 * GIB, false), small_card(6 * GIB, 4 * GIB, false)], [some(2 * GIB), some(4 * GIB / 3)]);
-        assert_eq!([small_card(8 * GIB, 8 * GIB, false), small_card(9 * GIB, 9 * GIB, false)], [some(4000 * MIB); 2]);
-        assert_eq!([small_card(8 * GIB, 6 * GIB, false), small_card(8 * GIB, 4 * GIB, false)], [some(6 * GIB * 3 / 5), some(4 * GIB * 3 / 5)]);
+        assert_eq!([small_card(8 * GIB, 8 * GIB, false), small_card(9 * GIB, 9 * GIB, false)], [some(3328 * MIB); 2]);
+        assert_eq!([small_card(8 * GIB, 6 * GIB, false), small_card(8 * GIB, 4 * GIB, false)], [some(6 * GIB / 2), some(4 * GIB / 2)]);
+        assert!(small_card(8 * GIB, 6767 * MIB, false).unwrap() < 3977 * MIB, "must stay below Series S native pool on 8 GB cards");
         for given in (1..=8 * 4).map(|n| n * GIB / 4) {
             let target = small_card(8 * GIB, given, false).unwrap();
             assert!(target <= given - given / 3 && target >= (given / 3) & !0xFFFF, "{given:#x}: {target:#x}");

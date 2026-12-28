@@ -7,16 +7,60 @@
 //!
 //! What was put right:
 //! * the sorting of tiles for projected decals, translated: with waves of 32 a tile of two objects, one in its upper and one in its lower half,
-//!   was taken for one, and whole squares of 8 by 8 pixels lost their stains. Ours; its source is beside it in `shaders/programs`.
+//!   was taken for one, and whole squares of 8 by 8 pixels lost their stains. Ours; its source is beside it in `shaders/programs`;
+//! * what the frames before leave of the light from other surfaces: on shelves, caps and all else that is small, and wherever the view moves, it was
+//!   forgotten after a frame or two, and soft spots of shadow or light came and went there, most of all with DLSS and Ray Reconstruction. From Beer 0.15.6
+//!   (Beer-XOF, GPL-3.0-or-later), with rules against light that stays behind vehicles from Fidelity (808squigg, GPL-3.0-or-later) and of our own;
+//!   the source says what was changed. `LARP_STEADY_INDIRECT_LIGHT=1`, a switch in the launcher (off by default), enables it instead of the pack's own.
 //!
 //! Darner has seven more here: the five shadows of local lights (VODKA #2460) and their two filters (VODKA #4057). Tequila's packs have those
 //! already, in versions of its own that are faster, so they stay out.
 //!
-//! It is made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug shaders/programs/<hash>.compute.hlsl`.
+//! It is made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug shaders/programs/<hash>.compute.hlsl`,
+//! the second with `-Gis` too, as Beer makes it.
+use std::sync::OnceLock;
+
 use super::desc::Stage;
 
+/// What the frames before leave of the light from other surfaces.
+const LIGHT: u64 = 0x34fb_51b8_a031_2e82;
+
 /// Compute programs by hash, each in the forms a pack may have it in.
-static RENEWED: [(u64, &[&[u8]]); 1] = [(0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")])];
+static RENEWED: [(u64, &[&[u8]]); 2] = [
+    (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")]),
+    (LIGHT, &[include_bytes!("../../shaders/programs/34fb51b8a0312e82.dxil")]),
+];
+
+fn on(said: &str) -> bool {
+    matches!(said.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+/// Whether the pack's own [`LIGHT`] runs (default: off unless `LARP_STEADY_INDIRECT_LIGHT=1`).
+fn light_stays() -> bool {
+    static STAYS: OnceLock<bool> = OnceLock::new();
+    *STAYS.get_or_init(|| {
+        let enabled = std::env::var("LARP_STEADY_INDIRECT_LIGHT").is_ok_and(|v| on(&v));
+        if enabled {
+            tracing::info!("PC renderer: LARP_STEADY_INDIRECT_LIGHT is on: using steady indirect light program");
+        } else {
+            tracing::info!("PC renderer: LARP_STEADY_INDIRECT_LIGHT is off: light from other surfaces keeps as few frames as the title does");
+        }
+        !enabled
+    })
+}
+
+/// Another name when others of these run, as [`super::pack::ours`]: after an update, or after the player's switch, the programs are compiled before
+/// play and not in it.
+pub(super) fn named() -> super::compiled::Name {
+    named_without(light_stays().then_some(LIGHT))
+}
+
+fn named_without(stays: Option<u64>) -> super::compiled::Name {
+    use super::compiled::{NAMELESS, name};
+    RENEWED.iter().filter(|r| Some(r.0) != stays).fold(NAMELESS, |of, (hash, forms)| {
+        forms.iter().fold(name(of, &hash.to_le_bytes()), |of, code| name(of, blake3::hash(code).as_bytes()))
+    })
+}
 
 fn word(bytes: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
@@ -62,7 +106,11 @@ fn declared(code: &[u8]) -> Option<Vec<[u32; 6]>> {
 
 /// The newer code for program `hash`, of which a pack has `code`.
 pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> {
-    if stage != Stage::Compute {
+    of_with(hash, stage, code, light_stays())
+}
+
+fn of_with(hash: u64, stage: Stage, code: &[u8], stays: bool) -> Option<&'static [u8]> {
+    if stage != Stage::Compute || hash == LIGHT && stays {
         return None;
     }
     let forms = RENEWED.iter().find(|r| r.0 == hash)?.1;
@@ -70,6 +118,8 @@ pub(super) fn of(hash: u64, stage: Stage, code: &[u8]) -> Option<&'static [u8]> 
     forms.iter().copied().find(|new| declared(new).as_ref() == Some(&there) && (traces(code) || !traces(new)))
 }
 
+#[cfg(test)]
+mod light;
 #[cfg(test)]
 mod tiles;
 
@@ -84,10 +134,25 @@ mod tests {
                 assert!(form.starts_with(b"DXBC") && u32::from_le_bytes(form[24..28].try_into().unwrap()) as usize == form.len(), "{hash:016x}");
                 assert!(!declared(form).unwrap().is_empty());
                 // Each form for its own kind of pack, whatever else is in the code there.
-                assert_eq!(of(hash, Stage::Compute, form).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
+                assert_eq!(of_with(hash, Stage::Compute, form, false).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
             }
-            assert!(of(hash, Stage::Pixel, forms[0]).is_none());
+            assert!(of_with(hash, Stage::Pixel, forms[0], false).is_none());
         }
+        let light_form = RENEWED.iter().find(|r| r.0 == LIGHT).unwrap().1[0];
+        assert!(of_with(LIGHT, Stage::Compute, light_form, true).is_none());
+    }
+
+    #[test]
+    fn the_light_is_left_to_the_pack_only_where_that_is_asked_for() {
+        assert!(["1", " on ", "ON", "true", "yes"].iter().all(|said| on(said)));
+        assert!(!["", "0", "off", "false", "10"].iter().any(|said| on(said)));
+    }
+
+    #[test]
+    fn another_choice_has_another_name() {
+        let names = [None, Some(LIGHT), Some(RENEWED[0].0)].map(named_without);
+        assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
+        assert_eq!(names[0], named_without(Some(0)), "one that is not here changes nothing");
     }
 
     #[test]

@@ -18,7 +18,7 @@ use crate::config::{Config, ENGINE_NATIVE};
 pub const FOLDER: &str = "native";
 /// The game's program, as `tequila.exe` names it.
 pub const PROGRAM: &str = "tequila.exe";
-const MAKER: &str = "tequila-native.exe";
+pub const MAKER: &str = "tequila-native.exe";
 const LIBRARY: &str = "tequila_native.dll";
 /// What a release brings, from the folder of `tequila.exe`, with `/`. (Microsoft's Direct3D runtime lies where the
 /// program asks Windows to look for it.)

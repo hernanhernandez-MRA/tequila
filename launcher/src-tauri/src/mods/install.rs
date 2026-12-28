@@ -24,18 +24,18 @@ use zip::ZipArchive;
 use super::pe;
 
 #[derive(Clone, Copy)]
-struct Limits {
-    files: usize,
-    bytes: u64,
+pub(crate) struct Limits {
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
 }
 
-const LIMITS: Limits = Limits {
+pub(crate) const LIMITS: Limits = Limits {
     files: 4000,
     bytes: 2 * 1024 * 1024 * 1024,
 };
 
-const SETTINGS: &[&str] = &["ini", "json", "toml", "cfg", "txt"];
-const PROGRAMS: &[&str] = &[
+pub(crate) const SETTINGS: &[&str] = &["ini", "json", "toml", "cfg", "txt"];
+pub(crate) const PROGRAMS: &[&str] = &[
     "exe", "bat", "cmd", "com", "scr", "msi", "ps1", "vbs", "js", "reg", "lnk",
 ];
 const DOCUMENTS: &[&str] = &["md", "pdf", "url", "html", "htm", "rtf"];
@@ -59,16 +59,16 @@ pub struct Outcome {
 
 /// One file to copy; `rel` is its place in `mods\`, with `/` between folders.
 #[derive(Clone, Debug)]
-struct Item {
-    from: PathBuf,
-    rel: String,
+pub(crate) struct Item {
+    pub(crate) from: PathBuf,
+    pub(crate) rel: String,
 }
 
 #[derive(Default)]
-struct Plan {
-    mods: Vec<Item>,
-    files: Vec<Item>,
-    notes: Vec<String>,
+pub(crate) struct Plan {
+    pub(crate) mods: Vec<Item>,
+    pub(crate) files: Vec<Item>,
+    pub(crate) notes: Vec<String>,
 }
 
 pub fn install(dir: &Path, sources: &[PathBuf], overwrite: bool) -> Result<Outcome> {
@@ -287,7 +287,7 @@ fn plan(
 
 /// Sorts the files of one archive, folder or selection into mods and the files
 /// they need, starting from the folder that holds the mods.
-fn package(name: &str, files: Vec<Item>, plan: &mut Plan) -> Result<()> {
+pub(crate) fn package(name: &str, files: Vec<Item>, plan: &mut Plan) -> Result<()> {
     let mut good = Vec::new();
     let mut refused = Vec::new();
     for (index, item) in files.iter().enumerate() {
@@ -405,7 +405,7 @@ fn check_source(dir: &Path, source: &Path, name: &str) -> Result<()> {
 }
 
 /// Every file in `folder`, without following links.
-fn walk(folder: &Path, name: &str, budget: &mut Limits) -> Result<Vec<Item>> {
+pub(crate) fn walk(folder: &Path, name: &str, budget: &mut Limits) -> Result<Vec<Item>> {
     let mut found = Vec::new();
     let mut open = vec![(folder.to_owned(), String::new())];
     while let Some((folder, prefix)) = open.pop() {
@@ -435,7 +435,7 @@ fn walk(folder: &Path, name: &str, budget: &mut Limits) -> Result<Vec<Item>> {
     Ok(found)
 }
 
-fn spend(budget: &mut Limits, bytes: u64, name: &str) -> Result<()> {
+pub(crate) fn spend(budget: &mut Limits, bytes: u64, name: &str) -> Result<()> {
     ensure!(budget.files > 0, "{name} holds too many files to be a mod");
     ensure!(budget.bytes >= bytes, "{name} is too large to be a mod");
     budget.files -= 1;
@@ -447,7 +447,7 @@ fn spend(budget: &mut Limits, bytes: u64, name: &str) -> Result<()> {
 
 /// Unpacks an archive into a new temporary folder. All entries are checked
 /// before the first is written.
-fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<TempDir> {
+pub(crate) fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<TempDir> {
     let not_opened = || format!("{name} could not be opened. It may be damaged");
     let mut archive =
         ZipArchive::new(File::open(source).with_context(not_opened)?).with_context(not_opened)?;
@@ -502,7 +502,7 @@ fn unzip(source: &Path, name: &str, budget: &mut Limits) -> Result<TempDir> {
 }
 
 /// A path that stays inside its folder on Windows, with `/` between folders.
-fn safe_path(raw: &str) -> Result<String> {
+pub(crate) fn safe_path(raw: &str) -> Result<String> {
     let parts: Vec<&str> = raw.split(['/', '\\']).collect();
     for part in &parts {
         let safe = !part.is_empty()
@@ -540,7 +540,7 @@ fn is_device(name: &str) -> bool {
 
 /// `larp-modman` refuses to change a mods folder inside the game folder. This
 /// is the same check, for the files that do not go through it.
-fn check_writable(dir: &Path) -> Result<()> {
+pub(crate) fn check_writable(dir: &Path) -> Result<()> {
     for folder in [
         dir.to_owned(),
         dir.join(DISABLED_DIR),
@@ -560,7 +560,7 @@ fn check_writable(dir: &Path) -> Result<()> {
 }
 
 /// The place of `rel` in the mods folder, refused if a link is on the way.
-fn target(dir: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn target(dir: &Path, rel: &str) -> Result<PathBuf> {
     let mut path = dir.to_owned();
     for part in rel.split('/') {
         path.push(part);
@@ -575,7 +575,7 @@ fn target(dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: &mut Undo) -> Result<()> {
+pub(crate) fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: &mut Undo) -> Result<()> {
     let parent = target.parent().context("No folder to copy into")?;
     let missing: Vec<PathBuf> = parent
         .ancestors()
@@ -606,7 +606,7 @@ fn copy(dir: &Path, item: &Item, target: &Path, replace: bool, undo: &mut Undo) 
 
 /// Moves a file or folder of the mods folder to `removed\`, numbering it
 /// rather than replacing an earlier one, as `larp-modman` does for mods.
-fn move_to_removed(dir: &Path, path: &Path) -> Result<PathBuf> {
+pub(crate) fn move_to_removed(dir: &Path, path: &Path) -> Result<PathBuf> {
     let removed = dir.join(REMOVED_DIR);
     fs::create_dir_all(&removed)?;
     let name = display_name(path);
@@ -626,7 +626,7 @@ fn move_to_removed(dir: &Path, path: &Path) -> Result<PathBuf> {
     Ok(kept)
 }
 
-enum Step {
+pub(crate) enum Step {
     File(PathBuf),
     Folder(PathBuf),
     /// Where a replaced file was, and where it is now.
@@ -635,12 +635,12 @@ enum Step {
 
 /// Takes back an install that fails half way, unless `keep` is called.
 #[derive(Default)]
-struct Undo {
-    steps: Vec<Step>,
+pub(crate) struct Undo {
+    pub(crate) steps: Vec<Step>,
 }
 
 impl Undo {
-    fn keep(&mut self) {
+    pub(crate) fn keep(&mut self) {
         self.steps.clear();
     }
 }
@@ -677,7 +677,7 @@ fn same_content(a: &Path, b: &Path) -> Result<bool> {
 
 // ------------------------------------------------------------------- names --
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
@@ -692,7 +692,7 @@ fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
-fn file_part(rel: &str) -> &str {
+pub(crate) fn file_part(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
@@ -714,19 +714,19 @@ fn below<'a>(rel: &'a str, root: &str) -> Option<&'a str> {
     same(head, root).then(|| rest.strip_prefix('/')).flatten()
 }
 
-fn has_extension(name: &str, extensions: &[&str]) -> bool {
+pub(crate) fn has_extension(name: &str, extensions: &[&str]) -> bool {
     name.rsplit_once('.')
         .is_some_and(|(_, own)| extensions.iter().any(|other| same(own, other)))
 }
 
 /// Names that `docs/mods.md` gives a meaning in the mods folder.
-fn is_reserved(name: &str) -> bool {
+pub(crate) fn is_reserved(name: &str) -> bool {
     [ORDER_FILE, OFF_MARKER, DISABLED_DIR, REMOVED_DIR]
         .iter()
         .any(|reserved| same(name, reserved))
 }
 
-fn is_document(file: &str) -> bool {
+pub(crate) fn is_document(file: &str) -> bool {
     let stem = stem(file).to_ascii_lowercase();
     has_extension(file, DOCUMENTS)
         || (DOCUMENT_NAMES.iter().any(|name| stem.starts_with(name))
@@ -734,7 +734,7 @@ fn is_document(file: &str) -> bool {
 }
 
 /// Files that Windows and macOS leave in folders and archives.
-fn is_clutter(rel: &str) -> bool {
+pub(crate) fn is_clutter(rel: &str) -> bool {
     let file = file_part(rel);
     rel.split('/').any(|part| same(part, "__MACOSX"))
         || file.starts_with("._")
@@ -745,7 +745,7 @@ fn is_clutter(rel: &str) -> bool {
 
 /// Files an engine brings itself, which would clash with it as a mod. The
 /// graphics and controller proxies are not listed: Tequila loads those.
-fn is_engine_file(file: &str) -> bool {
+pub(crate) fn is_engine_file(file: &str) -> bool {
     let file = file.to_ascii_lowercase();
     [
         "sdl3.dll",

@@ -186,7 +186,7 @@ fn inputs_reach_the_present_after_their_list_and_keep_a_reset() {
     let one = || texture(&gpu.device, &plain([64, 32], DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE)).unwrap();
     let copies = Arc::new(Copies { depth: one(), vectors: one(), of: [(64, 32, 34); 2] });
     let inputs = |x: f32, reset| Inputs { copies: copies.clone(), moves: true, said: Said { reset, jitter: [x, 0.0], ..SAID }, view: None, consumed: Default::default() };
-    let mut way = Way { pending: Vec::new(), ran: None };
+    let mut way = Way { pending: Vec::new(), ran: None, dropped: false };
     let x = |i: &Option<Inputs>| i.as_ref().map(|i| (i.said.jitter[0], i.said.reset));
     way.recorded(10, inputs(1.0, true));
     way.recorded(11, inputs(2.0, false));
@@ -195,9 +195,19 @@ fn inputs_reach_the_present_after_their_list_and_keep_a_reset() {
     way.ran(10);
     assert_eq!(x(&way.ran), Some((1.0, true)));
     way.ran(11);
-    assert_eq!(x(&way.ran.take()), Some((2.0, true)), "nobody showed the first");
+    let (shown, dropped) = way.take();
+    assert_eq!((x(&shown), dropped), (Some((2.0, true)), true), "nobody showed the first");
     way.ran(11);
     assert_eq!(x(&way.ran), None);
+    for n in 12..=14 {
+        way.recorded(n, inputs(n as f32, false));
+        way.ran(n);
+        if n != 13 {
+            let (shown, dropped) = way.take();
+            assert_eq!((x(&shown), dropped), (Some((n as f32, false)), n == 14));
+        }
+    }
+    assert!(!way.take().1);
     (0..50).for_each(|n| way.recorded(n, inputs(0.0, false)));
     assert_eq!(way.pending.len(), 8);
 }

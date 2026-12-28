@@ -304,7 +304,10 @@ const fn untested(
 /// presentation decides on this host (adapter and output, the other
 /// resolutions, refresh rate, the window, triple buffering) and the HDR
 /// fields (the layer's swap chain is not an HDR one).
-const DARNERS: &[Setting] = &[
+///
+/// The rows and their choices stay as Darner has them, those this program has nothing for too: [`SETTINGS`], which the menu shows, takes the
+/// choices of `larp_game::settings` over them.
+pub(crate) const DARNERS: &[Setting] = &[
     Setting {
         key: "language",
         page: Page::Picture,

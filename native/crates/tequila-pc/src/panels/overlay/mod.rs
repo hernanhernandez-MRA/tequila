@@ -1,4 +1,4 @@
-//! How the game runs, in a corner of the picture, as Darner shows it: F3 has all of it or nothing, F9 goes through its sizes (one line, all of it,
+//! How the game runs, in a corner of the picture, as Darner shows it: F3 has all of it or nothing, F9 goes through its sizes (one thin strip, all of it,
 //! nothing). The look is that of Darner's `overlay/` (GPL-3.0-or-later).
 //!
 //! All of it happens on the panels' thread, twice a second while it is open ([`EVERY`]). A panel that says the same as before is not painted again, and
@@ -35,11 +35,16 @@ use draw::theme;
 use look::{Look, Part};
 #[allow(unused_imports, reason = "for Tequila's menu, which has these options")]
 pub(crate) use look::set;
-use small::{Pen, Said};
+use small::{Few, Pen, Said};
 use stats::{GRAPHS, HISTORY, Piece, Row, Stats, largest_first, metric, small, strong};
 
 /// How often there are new figures.
 pub(super) const EVERY: Duration = Duration::from_millis(500);
+/// How much there is of the figures after F9: nothing, the strip, all, and nothing again.
+pub(super) fn next_size(now: u8) -> u8 {
+    (now + 1) % 3
+}
+
 /// How much there is of the figures after F3 (0: nothing, 1: one line, 2: all): all if there was nothing, else nothing.
 pub(super) fn shown_or_not(now: u8) -> u8 {
     if now == 0 { 2 } else { 0 }
@@ -219,6 +224,10 @@ impl Facts {
                 let full = own[1] > 0 && own[0] as f64 > own[1] as f64 * 0.85;
                 rows.push(metric("VRAM", of(own), if full { theme::CORAL } else { theme::TEXT }));
                 rows.push(small("SHARED", of(beside), theme::MUTED));
+                let strayed = crate::render::strayed::bytes();
+                if strayed >= crate::render::strayed::WORTH_A_WORD {
+                    rows.push(small("MOVED OUT", format!("{:.1} GB", gigabytes(strayed)), theme::CORAL));
+                }
             }
             parts.push(rows);
         }
@@ -318,7 +327,18 @@ impl Overlay {
             Says::All(self.facts(numbers, picture, now, &look).stats(&look))
         } else {
             let slow = numbers.slow.filter(|_| numbers.last.len() >= ENOUGH).map(|s| s[0]);
-            Says::Little(Said::of(numbers.frame, slow, None, look.detail))
+            let celsius = if look.has(Part::Warm) { temps::celsius() } else { None };
+            let few = Few {
+                frame: numbers.frame,
+                slow,
+                shown: numbers.shown,
+                card: numbers.card,
+                processor: numbers.processor.map(|p| p[1]),
+                celsius,
+                card_memory: render::figures::memory().map(|m| m[0]),
+                memory: numbers.memory.map(|m| m[0]),
+            };
+            Says::Little(Said::of(&few, &look))
         };
         let pane = self.painted(says, look, picture, settings::panel_scale(), !settings::panel_left());
         if let (true, Some(ms)) = (all, numbers.frame) {
@@ -389,14 +409,15 @@ impl Overlay {
         {
             return Ok(pane.clone());
         }
-        let margin = (14 * height).div_ceil(941);
+        // (The strip lies at the picture's edges.)
+        let margin = if matches!(says, Says::All(_)) { (14 * height).div_ceil(941) } else { 0 };
         let (size, texels) = match &says {
             Says::Little(said) => {
                 let pen = match &mut self.pen {
                     Some(pen) => pen,
                     none => none.insert(Pen::new()?),
                 };
-                said.paint(pen, height, scale, 0.9 * look.opacity, look.colours())
+                said.paint(pen, height, scale, (1.5 * look.opacity).min(1.0), look.colours())
             }
             Says::All(stats) => {
                 let mut stats = stats.clone();

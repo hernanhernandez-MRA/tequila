@@ -1,4 +1,4 @@
-//! Ported from VODKA 1b58668 and b6eba2c (GPL-3.0-or-later).
+//! Ported from VK 1b58668 and b6eba2c (GPL-3.0-or-later).
 //! Keeps DLLs beside the launcher out of its process.
 //!
 //! The launcher often sits in a folder that also holds game mods: language

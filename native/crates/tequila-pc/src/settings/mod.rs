@@ -12,6 +12,7 @@ mod file;
 mod held;
 mod late;
 mod shape;
+pub(crate) mod sound;
 
 pub use controller::{bind_pad, keep_macro};
 #[allow(unused_imports)]
@@ -57,6 +58,9 @@ impl Opt {
 
     /// A value as the file would have it.
     fn text(&self, v: f64) -> String {
+        if sound::is(self.def) {
+            return (v as usize).checked_sub(1).and_then(sound::label).map_or_else(|| "default".into(), |(name, _)| name);
+        }
         if self.def.target == Target::MipBias && v == larp_game::settings::MIP_ZERO {
             return "0".into();
         }
@@ -105,20 +109,36 @@ fn state() -> MutexGuard<'static, Option<State>> {
 
 // ---- The file and the environment ---------------------------------------------------------------------------------------------------------
 
+/// The value of `hdr` that a word means, in the file and in `LARP_HDR` alike.
+fn hdr_mode(text: &str) -> Option<f64> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" | "no" => Some(0.0),
+        "1" | "on" | "true" | "yes" | "hdr10" => Some(1.0),
+        "2" | "renodx" => Some(2.0),
+        _ => None,
+    }
+}
+
 /// The choice of `of` with this text, or with this number; `Some(None)`: `default`; none: it has no such choice.
 fn choice(of: &Setting, text: &str) -> Option<Option<usize>> {
     if of.is_default_value(text) {
         return Some(None);
     }
+    if sound::is(of) {
+        return sound::place(of, text).map(Some);
+    }
     if of.target == Target::Ours(Ours::PadFirstPerson) {
         return tequila_input::pad_camera::Bind::parse(text).map(|bind| Some(usize::from(bind.choice())));
+    }
+    if of.target == Target::Hdr {
+        return hdr_mode(text).map(|n| Some(n as usize));
     }
     let by_text = of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(text));
     let by_number = || {
         let n = match of.target {
             Target::Warmth => part(text, -1.0, 1.0)?,
             Target::Darkening if text.parse() == Ok(-1.0) => -1.0,
-            Target::Darkening | Target::NrColorTone => part(text, 0.0, 1.0)?,
+            Target::Darkening | Target::NrColorTone | Target::NrLevel(_) => part(text, 0.0, 1.0)?,
             _ => text.parse::<f64>().ok()?,
         };
         of.choices.iter().position(|c| (c.value - n).abs() < 1e-4)
@@ -162,6 +182,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
                 _ => 0.0,
             }),
         },
+        Target::Hdr => hdr_mode(text),
         // (Any rate, not only those of the menus.)
         Target::UpscalerScale => text.parse().ok().filter(|n| (0.33..=1.0).contains(n)),
         // (A percentage may stand there without its sign.)
@@ -170,11 +191,13 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             _ => part(text, 0.75, 2.0),
         },
         Target::PanelOpacity => part(text, 0.2, 1.0),
+        Target::ColorFilter => part(text, 0.0, 1.0),
         Target::Warmth => part(text, -1.0, 1.0),
         Target::Darkening if word == "custom" || text.parse() == Ok(-1.0) => Some(-1.0),
         Target::Darkening if text.ends_with('%') || text.parse::<f64>().is_ok() => part(text, 0.0, 1.0),
         Target::HdrPaperWhite => text.parse::<f64>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(80.0, 500.0)),
         Target::Sharpening if word != "off" => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
+        Target::RayReconstruction if matches!(word.as_str(), "2" | "force") => Some(2.0),
         // (Only its own words: `raw` names another mode, which is not here.)
         Target::BeerRr => match word.as_str() {
             "0" | "off" => Some(0.0),
@@ -198,6 +221,9 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
         Target::Ours(Ours::HdrPeak) if text.parse::<f64>().is_ok_and(f64::is_finite) => text.parse().ok().map(|n: f64| if n > 0.0 { n.clamp(100.0, 10_000.0) } else { 0.0 }),
         Target::Exposure if word != "off" => text.parse().ok().filter(|v| (-2.0..=2.0).contains(v)),
         Target::HudScale => part(text, 0.5, 1.5),
+        // (Any whole percent, also without the sign.)
+        Target::Ours(Ours::AudioVolume) => text.trim_end_matches('%').trim_end().parse::<u8>().ok().filter(|&v| v <= 100).map(f64::from),
+        Target::Ours(Ours::AudioCores) if word == "auto" => Some(0.0),
         // larp-gpu's framewarp::parse_reach_env, shared by the panel and renderer.
         Target::FrameWarpReach => text.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| f64::from(v.clamp(0.5, 15.0))),
         // Tequila's larp-hle::settings::env_value: these names are not boolean switches.
@@ -231,9 +257,26 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
     }
 }
 
+/// Use the same environment name at startup and when F1 shows what fixed a row.
+fn variable_for(name: &'static str, set: impl Fn(&str) -> bool) -> &'static str {
+    let fallback = match name {
+        "LARP_DLSS_RR_PRESET" => "LARP_RR_PRESET",
+        "LARP_FOG_FILTER" => "DARNER_FOG_FILTER",
+        _ => return name,
+    };
+    if !set(name) && set(fallback) { fallback } else { name }
+}
+
+pub(crate) fn variable(name: &'static str) -> &'static str {
+    variable_for(name, |key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+}
+
 fn environment(of: &Setting) -> Option<f64> {
-    let name = of.env?;
+    let name = variable(of.env?);
     let text = std::env::var(name).ok()?;
+    if of.target == Target::PathTracing {
+        return Some(crate::render::pt::boot_profile_mode() as u8 as f64);
+    }
     let value = meant(of, &text);
     if value.is_none() {
         tracing::warn!("settings: {name}={text} is nothing {} can be; the file counts", of.key);
@@ -250,6 +293,9 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+            if e.key == sound::NAME {
+                continue;
+            }
             if anothers_key(e.key) {
                 tracing::debug!("settings: {at}: {} is another program's, and stays as it is", e.key);
             } else {
@@ -273,6 +319,10 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             }
             None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
         }
+    }
+    let last = |key| file.entries().filter(|e| e.key == key).last().map(|e| e.value);
+    if let (Some(o), Some(id), Some(name)) = (opts.iter().find(|o| sound::is(o.def)), last(sound::DEVICE), last(sound::NAME)) {
+        sound::named(o.def, id, name);
     }
     for o in &mut opts {
         o.running = o.pick;
@@ -326,6 +376,13 @@ fn write(path: &Path, before: Option<&str>, text: &str) -> std::io::Result<()> {
 fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
     let _one = one_writes();
     let pick = state().as_ref().and_then(|s| s.opts.iter().find(|o| o.def.key == of.key)?.pick);
+    if sound::is(of) {
+        let output = pick.and_then(sound::output);
+        let [id, name] = output.map_or([const { String::new() }; 2], |output| [output.id, output.name]);
+        let lines = [(of.key, if id.is_empty() { "default" } else { &id }), (sound::NAME, &name)];
+        let kept = keep_lines(path, &lines, file::section(of.page));
+        return kept.map_err(|e| format!("it counts until the game ends; it is not kept: {e}"));
+    }
     let kept = keep(path, of, pick.map_or("default", |i| of.choices[i].text));
     kept.map_err(|e| format!("it counts until the game ends; it is not kept: {e}"))
 }
@@ -334,6 +391,13 @@ fn keep_chosen(path: &Path, of: &'static Setting) -> Result<(), String> {
 fn one_writes() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The settings are there once in a program: tests that put others in their place go one after the other.
+#[cfg(test)]
+pub(crate) fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -347,9 +411,15 @@ fn keep(path: &Path, of: &Setting, value: &str) -> std::io::Result<()> {
 }
 
 fn keep_line(path: &Path, key: &str, value: &str, section: &str) -> std::io::Result<()> {
+    keep_lines(path, &[(key, value)], section)
+}
+
+fn keep_lines(path: &Path, lines: &[(&str, &str)], section: &str) -> std::io::Result<()> {
     let before = read(path)?;
     let mut file = file::File::parse(&before.clone().unwrap_or_else(file::default_text));
-    file.set(key, value, section);
+    for (key, value) in lines {
+        file.set(key, value, section);
+    }
     write(path, before.as_deref(), &file.text())
 }
 
@@ -393,6 +463,8 @@ pub(crate) fn home() -> Option<PathBuf> {
 }
 
 /// What the player should know of the file.
+// (For a menu to show: a notice and the log say it so far.)
+#[allow(dead_code)]
 pub(crate) fn trouble() -> Option<String> {
     let guard = state();
     let s = guard.as_ref()?;
@@ -451,6 +523,7 @@ fn tell(o: &Opt) {
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
         Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
         Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
+        Target::NrLevel(of) => crate::render::neural::ask_level(of, value.map(|v| v as f32)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
@@ -458,7 +531,8 @@ fn tell(o: &Opt) {
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
-        Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
+        Target::ColorFilter => engine::color_filter::set(value.map(|v| v as f32)),
+        Target::Hdr => crate::render::hdr::set(crate::render::hdr::Mode::of(value)),
         Target::HdrPaperWhite => crate::render::hdr::set_white(value.map(|v| v as f32)),
         Target::RainFix | Target::WeatherLook => tell_rain(o.def.target, value),
         Target::Reflex => crate::render::reflex::set(value),
@@ -474,7 +548,21 @@ fn tell(o: &Opt) {
         Target::DlssPreset => crate::render::dlss::ask_model(value.map(|v| v as u32)),
         Target::RrPreset => crate::render::rr::ask_model(value.map_or(0, |v| v as u32)),
         Target::Fsr4Int8 => crate::render::fsr::ask_own(value == Some(1.0)),
-        Target::RayReconstruction => crate::render::rr::ask(value == Some(1.0)),
+        Target::PathTracing => {
+            let mode = crate::render::pt::ProfileMode::from_u8(value.unwrap_or_default() as u8);
+            if let Err(why) = crate::render::pt::ask_mode(mode as u8) {
+                tracing::warn!(why, ?mode, "Path Tracing unavailable");
+            }
+        }
+        Target::StandaloneRtao => {
+            if let Err(why) = crate::render::pt::ask_rtao(value == Some(1.0)) {
+                tracing::warn!(why, "Standalone RTAO unavailable");
+            }
+        }
+        Target::RayReconstruction => {
+            crate::render::rr::ask_force(value == Some(2.0));
+            crate::render::rr::ask(value.is_some_and(|v| v != 0.0));
+        }
         Target::Sharpening => crate::render::sharpen::ask(value),
         Target::Sharpener => crate::render::sharpen::ask_kind(value.map_or(0, |v| v as u32)),
         Target::Ours(what) => tell_ours(what, value),
@@ -511,6 +599,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         Ours::SkipIntro => crate::system::skip_films(value.unwrap_or(0.0) as u8),
         Ours::SkipStart => tequila_input::answer_start_screen(value == Some(1.0)),
         Ours::SpeakerVolume => tequila_sound::set_echo(value.unwrap_or(1.0) as f32),
+        Ours::AudioDevice | Ours::AudioVolume | Ours::AudioMuteBackground | Ours::AudioSpeakers | Ours::AudioLatency | Ours::AudioRealtime => sound::tell(what, value),
         Ours::PreloadWorkers => crate::render::set_compile_threads(value.unwrap_or(0.0) as u32),
         Ours::Stretch => crate::render::canvas::set_stretch(value == Some(1.0)),
         Ours::PauseBars => crate::render::canvas::set_pause_bars(value != Some(0.0)),
@@ -520,7 +609,7 @@ fn tell_ours(what: Ours, value: Option<f64>) {
         }
         Ours::HdrBrightness => crate::render::hdr::set_brightness(value.unwrap_or(1.0) as f32),
         Ours::HdrPeak => crate::render::hdr::set_peak(value.unwrap_or(0.0) as f32),
-        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling => {}
+        Ours::ScreenshotFolder | Ours::AspectRatio | Ours::Supersampling | Ours::AudioCores => {}
     }
 }
 
@@ -590,11 +679,6 @@ pub(crate) fn panel_scale() -> f32 {
     wanted(Target::PanelScale).map_or(1.0, |v| v.clamp(0.75, 2.0) as f32)
 }
 
-/// How dense their background is.
-pub(crate) fn panel_opacity() -> f32 {
-    wanted(Target::PanelOpacity).map_or(0.8, |v| v.clamp(0.2, 1.0) as f32)
-}
-
 /// An option as a menu shows it.
 pub(crate) struct Shown {
     pub(crate) def: &'static Setting,
@@ -612,12 +696,12 @@ pub(crate) fn shown() -> Vec<Shown> {
     let output = guard.as_ref().and_then(|s| s.output);
     let there = |o: &&Opt| !(o.def.ini_only() || idle(o.def) || output.is_some_and(|size| in_vain(o.def.target, size)));
     let all = guard.iter().flat_map(|s| &s.opts).filter(there).map(|o| Shown {
-        def: o.def,
+        def: if sound::is(o.def) { sound::shown(o.def) } else { o.def },
         usual: o.def.target.layer_default().map(str::to_owned).or_else(|| o.own.map(|v| o.text(v))).unwrap_or_default(),
         // The camera can change just for this session while an F7 save is pending.
         pick: if o.def.target == Target::FirstPerson { o.running } else { o.pick },
         running: o.running,
-        fixed: o.env.map(|v| (o.text(v), o.def.env.unwrap_or_default())),
+        fixed: o.env.map(|v| (o.text(v), variable(o.def.env.unwrap_or_default()))),
     });
     all.collect()
 }
@@ -668,7 +752,7 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let s = guard.as_mut().ok_or("there are no settings")?;
     let o = s.opts.iter_mut().find(|o| o.def.key == key).ok_or("nobody knows it")?;
     if let Some(by) = o.def.env.filter(|_| o.env.is_some()) {
-        return Err(format!("{by} in the environment says it"));
+        return Err(format!("{} in the environment says it", variable(by)));
     }
     if pick.is_some_and(|i| i >= o.def.choices.len()) {
         return Err("it has no such choice".into());
@@ -676,15 +760,30 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
     let def = o.def;
     s.turned_off.take_if(|(of, _)| *of == key);
     tracing::info!("settings: {key} = {}", pick.map_or("default", |i| def.choices[i].text));
-    if !o.select(pick) {
+    let at_once = o.select(pick);
+    if at_once {
+        tell(o);
+    }
+    if matches!(def.target, Target::RayReconstruction | Target::RrPreset | Target::DlssPreset | Target::BeerRr) {
+        tracing::info!("settings: DLSS is asked for {}", dlss_state(&s.opts));
+    }
+    if !at_once {
         return Ok((s.path.clone(), def));
     }
-    tell(o);
     if def.target.in_block() || def.target == Target::Upscaler {
         s.changed.push(def.key);
         CHANGED.store(true, Release);
     }
     Ok((s.path.clone(), def))
+}
+
+/// What is asked of DLSS and Ray Reconstruction in this run, for the log: a change of one is seldom understood without the others.
+fn dlss_state(opts: &[Opt]) -> String {
+    let of = |key: &str| {
+        let text = opts.iter().find(|o| o.def.key == key).and_then(|o| Some(o.text(o.value()?)));
+        format!("{key} = {}", text.as_deref().unwrap_or("default"))
+    };
+    ["ray_reconstruction", "rr_preset", "dlss_preset", "beer_rr"].map(of).join(", ")
 }
 
 /// LMB v0.9.0 settings/store.rs (GPL-3.0-or-later). The shortcut is saved
@@ -705,24 +804,92 @@ pub(crate) fn first_person_session() {
     crate::panels::brief(if on { "First person" } else { "Third person" });
 }
 
+fn f7_pick(o: &mut Opt, on: bool) -> Result<(), &'static str> {
+    if o.env.is_some() {
+        return Err("Set by LARP_FIRST_PERSON");
+    }
+    o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
+    Ok(())
+}
+
 /// The player looks through the eyes of the person played, or does not any more; the file keeps it.
 pub fn change_first_person() {
-    let on = !engine::first_person::on();
-    engine::first_person::set(on);
+    let (path, def, on) = {
+        let mut guard = state();
+        let Some(s) = guard.as_mut() else { return };
+        let Some(o) = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson) else { return };
+        let on = !engine::first_person::on();
+        if let Err(why) = f7_pick(o, on) {
+            drop(guard);
+            return crate::panels::brief(why);
+        }
+        tell(o);
+        (s.path.clone(), o.def, on)
+    };
     crate::panels::brief(if on { "First person" } else { "Third person" });
-    let path = state().as_mut().and_then(|s| {
-        let o = s.opts.iter_mut().find(|o| o.def.target == Target::FirstPerson)?;
-        o.select(choice(o.def, if on { "on" } else { "off" }).flatten());
-        Some((s.path.clone(), o.def))
-    });
-    let Some((path, def)) = path else { return };
-    // (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
+    keep_later(path, def, on);
+}
+
+/// The file keeps what a key turned on or off. (Whoever presses the key is the thread the game runs on, and a disk may take its time.)
+fn keep_later(path: PathBuf, def: &'static Setting, on: bool) {
     let written = move || match keep_chosen(&path, def) {
         Ok(()) => tracing::info!("settings: {} = {}", def.key, if on { "on" } else { "off" }),
         Err(why) => tracing::warn!("settings: {} = {}: {why}", def.key, if on { "on" } else { "off" }),
     };
     if let Err(e) = std::thread::Builder::new().name("pc-settings".into()).spawn(written) {
         tracing::warn!("settings: what was changed is not kept: {e}");
+    }
+}
+
+/// F3: neural rendering on or off, at once; the file keeps it, as the menu's row does.
+fn change_neural_rendering() {
+    const KEY: &str = "neural_rendering";
+    let on = wanted(Target::NeuralRendering) != Some(1.0);
+    match named(KEY, if on { "on" } else { "off" }).and_then(|pick| take(KEY, pick)) {
+        Ok((path, def)) => {
+            crate::panels::brief(if on { "Neural Rendering on" } else { "Neural Rendering off" });
+            keep_later(path, def, on);
+        }
+        Err(why) => crate::panels::brief(&format!("Neural Rendering: {why}")),
+    }
+}
+
+/// A key looked at once a frame.
+struct Hotkey {
+    held: AtomicBool,
+}
+
+impl Hotkey {
+    const fn new() -> Hotkey {
+        Hotkey { held: AtomicBool::new(false) }
+    }
+
+    /// Whether it went down since the last look, and is `ours` to act on. One that went down while it was not (a menu, another window) does
+    /// nothing until it is let go.
+    fn pressed(&self, down: bool, ours: impl FnOnce() -> bool) -> bool {
+        !self.held.swap(down, Relaxed) && down && ours()
+    }
+}
+
+/// Looks at F3, once a frame. The imported menu has that key for its figures; an open menu, Alt and a control the player put on the key have it first.
+fn look_at_keys() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_MENU};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    static F3: Hotkey = Hotkey::new();
+    // SAFETY: plain questions.
+    let down = |vk: u16| unsafe { GetAsyncKeyState(vk.into()) } < 0;
+    let ours = || {
+        // SAFETY: a plain question.
+        let front = unsafe { GetForegroundWindow() } as usize;
+        crate::system::window::handle() == Some(front)
+            && !crate::panels::f1::has_f3()
+            && !crate::panels::open()
+            && !tequila_input::mnk::capturing_rebind()
+            && !down(VK_MENU)
+            && !tequila_input::mnk::bound_keys().iter().any(|(_, keys)| keys.contains(&(VK_F3 as u8)))
+    };
+    if F3.pressed(down(VK_F3), ours) {
+        change_neural_rendering();
     }
 }
 
@@ -951,6 +1118,7 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 /// would change it: a copy of what is current with the new values in it, given to its function for that. It makes them current when it is time.
 extern "system" fn asked(manager: usize) -> u64 {
     engine::finer::frame();
+    look_at_keys();
     if late::step_is() != late::Step::Done
         && let Some(m) = engine::places().ok().and_then(|places| places.settings.as_ref())
     {
@@ -1141,6 +1309,32 @@ mod tests {
     }
 
     #[test]
+    fn tracing_profiles_default_off_and_change_at_reset() {
+        use crate::render::pt::{ProfileMode, profile_vars};
+        for key in ["path_tracing", "standalone_rtao"] {
+            let def = setting(key);
+            assert_eq!(def.target.layer_default(), Some("off"));
+            assert_eq!(when_of(def), When::Reset);
+            assert!(file::default_text().contains(&format!("{key} = default")));
+            assert_eq!(named(key, "default"), Ok(None));
+        }
+        assert_eq!(profile_vars(ProfileMode::Off), None);
+        for mode in [ProfileMode::Off, ProfileMode::Lite, ProfileMode::Full] {
+            let mut all = opts(&format!("[picture]\npath_tracing = {}\nstandalone_rtao = on", mode.as_str()));
+            let value = opt(&mut all, "path_tracing").value().unwrap();
+            assert_eq!(ProfileMode::from_u8(value as u8), mode);
+            assert_eq!(opt(&mut all, "standalone_rtao").value(), Some(1.0));
+            if let Some(vars) = profile_vars(mode) {
+                let full = mode == ProfileMode::Full;
+                assert!(vars.contains(&("LARP_PT_LITE", "1")));
+                assert!(vars.contains(&("LARP_PT_ENABLE_SUN", if full { "1" } else { "0" })));
+                assert!(vars.contains(&("LARP_PT_GI_BOUNCE_STRENGTH", if full { "0.75" } else { "0" })));
+            }
+        }
+        assert!(named("path_tracing", "ultra").is_err());
+    }
+
+    #[test]
     fn native_picture_controls_round_trip_through_settings_ini() {
         let text = file::default_text();
         for (key, default) in [
@@ -1206,7 +1400,9 @@ mod tests {
         let hdr = opt(&mut all, "hdr");
         assert!(!hdr.select(choice(hdr.def, "off").unwrap()));
         assert_eq!(hdr.value(), Some(1.0));
-        assert_eq!(opt(&mut opts("hdr = off\n"), "hdr").value(), Some(0.0));
+        for (text, value) in [("off", 0.0), ("hdr10", 1.0), ("1", 1.0), ("true", 1.0), ("renodx", 2.0), ("2", 2.0)] {
+            assert_eq!(opt(&mut opts(&format!("hdr = {text}\n")), "hdr").value(), Some(value), "{text}");
+        }
     }
 
     #[test]
@@ -1242,6 +1438,7 @@ mod tests {
 
     #[test]
     fn a_saved_restart_choice_survives_a_failed_save_and_only_runs_after_reload() {
+        let _alone = alone();
         let folder = std::env::temp_dir().join(format!("tequila-restart-{}", std::process::id()));
         std::fs::create_dir(&folder).unwrap();
         let path = folder.join("settings.ini");
@@ -1317,7 +1514,12 @@ mod tests {
             ("display_mode", "fullscreen", Some(1.0)),
             ("resolution", "2560x1440", Some(size(2560, 1440))),
             ("resolution", "2560x1441", None),
+            ("hdr", "off", Some(0.0)),
             ("hdr", "true", Some(1.0)),
+            ("hdr", "hdr10", Some(1.0)),
+            ("hdr", "RenoDX", Some(2.0)),
+            ("hdr", "2", Some(2.0)),
+            ("hdr", "3", None),
             ("upscaler", "off", Some(0.0)),
             ("first_person", "1", Some(1.0)),
             ("exposure", "-0.3", Some(-0.3)),
@@ -1363,12 +1565,26 @@ mod tests {
             ("upscaler_mode", "0.5", Some(0.5)),
             ("upscaler_mode", "0.2", None),
             ("ray_reconstruction", "yes", Some(1.0)),
+            ("ray_reconstruction", "1", Some(1.0)),
+            ("ray_reconstruction", "Force on", Some(2.0)),
+            ("ray_reconstruction", "force", Some(2.0)),
             ("adapter", "#2", Some(2.0)),
             ("adapter", "0", None),
             ("pace", "auto", Some(-1.0)),
             ("pace", "8", Some(8.0)),
             ("pause_idle", "90", Some(90.0)),
             ("dsp_gain", "150%", Some(1.5)),
+            ("audio_volume", "45%", Some(45.0)),
+            ("audio_volume", "33", Some(33.0)),
+            ("audio_volume", "101", None),
+            ("audio_mute_background", "1", Some(1.0)),
+            ("audio_speakers", "5.1", Some(6.0)),
+            ("audio_speakers", "Stereo", Some(2.0)),
+            ("audio_latency", "safe", Some(2.0)),
+            ("audio_cores", "auto", Some(0.0)),
+            ("audio_cores", "all", Some(2.0)),
+            ("audio_realtime", "0", Some(0.0)),
+            ("audio_device", "Speakers", None),
             ("skip_intro", "all", Some(2.0)),
         ];
         for (key, text, want) in all {
@@ -1383,6 +1599,36 @@ mod tests {
         let mut want: Vec<&str> = vec![];
         want.sort_by_key(|k| SETTINGS.iter().position(|s| s.key == *k));
         assert_eq!(missing, want);
+    }
+
+    #[test]
+    fn the_output_is_kept_by_windows_name_for_it_and_that_of_people() {
+        let _alone = alone();
+        let folder = std::env::temp_dir().join(format!("tequila-output-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("settings.ini");
+        const ID: &str = "{0.0.0.00000000}.{5e7f0000-0000-4000-8000-000000000001}";
+        std::fs::write(&path, format!("[picture]\naudio_device = {ID}\naudio_device_name = Desk (USB)\naudio_volume = 45%\n")).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut all = opts(&text);
+        assert_eq!(opt(&mut all, "audio_volume").value(), Some(45.0));
+        let at = opt(&mut all, "audio_device").pick.unwrap();
+        assert_eq!(sound::output(at), Some(tequila_sound::Output { id: ID.into(), name: "Desk (USB)".into() }));
+        assert_eq!(sound::label(at), Some(("Desk (USB)".into(), false)), "it is not one of this PC's");
+        // The menus have it by its name, at its place.
+        let shown = sound::shown(setting("audio_device"));
+        assert!(shown.choices[at].text.starts_with("Desk (USB)") && shown.choices[at].value == at as f64 + 1.0);
+        // Another choice replaces both lines, and nothing else.
+        *state() = Some(State { path: path.clone(), unread: None, turned_off: None, opts: all, output: None, changed: Vec::new() });
+        let def = setting("audio_device");
+        keep_chosen(&path, def).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        opt(&mut state().as_mut().unwrap().opts, "audio_device").pick = None;
+        keep_chosen(&path, def).unwrap();
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(kept.contains("audio_device = default\n") && kept.contains("audio_device_name = \n") && kept.contains("audio_volume = 45%\n"), "{kept}");
+        *state() = None;
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// One file for both ways to run the game: what this program does not know stays as it is, and so does the size of the picture.
@@ -1624,6 +1870,56 @@ mod tests {
         turn(&mut s);
         assert_eq!((get("lod_scale"), get("small_cull_threshold")), (1.0, 1.0));
         assert!(s.changed.is_empty());
+    }
+
+    #[test]
+    fn f7_leaves_a_forced_camera_and_its_saved_choice_alone() {
+        let mut all = opts("first_person = on");
+        let camera = opt(&mut all, "first_person");
+        let saved = camera.pick;
+        for forced in [1.0, 0.0] {
+            camera.env = Some(forced);
+            assert_eq!(f7_pick(camera, forced == 0.0), Err("Set by LARP_FIRST_PERSON"));
+            assert_eq!((camera.pick, camera.running, camera.value()), (saved, saved, Some(forced)));
+        }
+        camera.env = None;
+        f7_pick(camera, false).unwrap();
+        assert_ne!(camera.pick, saved);
+        assert_eq!(camera.value(), Some(0.0));
+    }
+
+    #[test]
+    fn a_hotkey_acts_once_for_each_press_and_never_for_one_a_menu_had() {
+        let key = Hotkey::new();
+        let look = |down, ours| key.pressed(down, || ours);
+        assert_eq!([look(false, true), look(true, true), look(true, true), look(false, true), look(true, true)], [false, true, false, false, true]);
+        look(false, true);
+        // Pressed in a menu or another window and still held as that closes.
+        assert_eq!([look(true, false), look(true, true), look(false, true), look(true, true)], [false, false, false, true]);
+    }
+
+    #[test]
+    fn the_log_says_what_is_asked_of_dlss() {
+        let all = opts("ray_reconstruction = on\nrr_preset = f\ndlss_preset = k");
+        assert_eq!(dlss_state(&all), "ray_reconstruction = on, rr_preset = f, dlss_preset = k, beer_rr = default");
+    }
+
+    #[test]
+    fn native_fog_filter_takes_precedence_over_darner() {
+        let native = "LARP_FOG_FILTER";
+        let darner = "DARNER_FOG_FILTER";
+        assert_eq!(variable_for(native, |_| false), native);
+        assert_eq!(variable_for(native, |key| key == darner), darner);
+        assert_eq!(variable_for(native, |_| true), native);
+    }
+
+    #[test]
+    fn native_rr_override_takes_precedence_over_classic() {
+        let native = setting("rr_preset").env.unwrap();
+        let classic = "LARP_RR_PRESET";
+        assert_eq!(variable_for(native, |_| true), "LARP_DLSS_RR_PRESET");
+        assert_eq!(variable_for(native, |name| name == classic), classic);
+        assert_eq!(variable_for("LARP_DLSS_PRESET", |name| name == classic), "LARP_DLSS_PRESET");
     }
 
     #[test]

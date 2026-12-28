@@ -96,14 +96,32 @@ extern "system" fn region(at: usize, bytes: usize, kind: u32, by: u64, access: u
 
 // ---- The heap both processors use ----------------------------------------------------------------------------------------------------------
 
-/// It gets memory in pieces of this size. (The card is shown a piece as a whole, which then stays in the computer's memory.)
-const PIECE: usize = 16 << 20;
+/// Installed RAM includes the part reserved by firmware on a 16 GiB machine.
+fn physical_memory() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut kib = 0;
+    // SAFETY: both queries write to local storage of the required size.
+    unsafe {
+        if GetPhysicallyInstalledSystemMemory(&mut kib) != 0 {
+            return kib.saturating_mul(1024);
+        }
+        let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        if GlobalMemoryStatusEx(&mut all) != 0 { all.ullTotalPhys } else { 0 }
+    }
+}
+
+/// Larger pieces need fewer synchronous opens. They stay committed even after the card evicts them.
+fn piece_bytes(ram: u64, asked: Option<&str>) -> usize {
+    if ram < 16 << 30 || asked.map(str::trim) == Some("16") { 16 << 20 } else { 32 << 20 }
+}
 
 /// It has more addresses than anything the game puts there needs, and a piece of memory from the first time something in it is handed out. That
 /// stays: the card may look at it.
 struct Heap {
     at: usize,
     bytes: usize,
+    piece: usize,
     /// For each piece whether it is there.
     filled: Box<[AtomicBool]>,
     /// Somebody puts some there.
@@ -116,14 +134,23 @@ static HEAP: OnceLock<Heap> = OnceLock::new();
 
 impl Heap {
     fn new(bytes: usize, align: usize) -> Option<Heap> {
-        let at = range(bytes, align.max(PIECE), false)?;
-        Some(Heap { at, bytes, filled: (0..bytes.div_ceil(PIECE)).map(|_| AtomicBool::new(false)).collect(), filling: Mutex::new(()), across: AtomicU64::new(0) })
+        let asked = larp_core::switch::word("LARP_PC_HEAP_PIECE_MB", &["16", "32"]);
+        let piece = piece_bytes(physical_memory(), asked);
+        Self::with_piece(bytes, align, piece)
+    }
+
+    fn with_piece(bytes: usize, align: usize, piece: usize) -> Option<Heap> {
+        debug_assert!(piece.is_power_of_two());
+        let at = range(bytes, align.max(piece), false)?;
+        let filled = (0..bytes.div_ceil(piece)).map(|_| AtomicBool::new(false)).collect();
+        Some(Heap { at, bytes, piece, filled, filling: Mutex::new(()), across: AtomicU64::new(0) })
     }
 
     /// `bytes` at `at` were handed out: there is memory then.
     fn used(&self, at: usize, bytes: usize) -> bool {
         let (from, to) = (at - self.at, (at - self.at + bytes.max(1)).min(self.bytes));
-        let (first, last) = (from / PIECE, (to - 1) / PIECE);
+        let shift = self.piece.trailing_zeros();
+        let (first, last) = (from >> shift, (to - 1) >> shift);
         let there = |n: usize| self.filled[n].load(Acquire);
         if !(first..=last).all(there) {
             let _one = self.filling.lock().unwrap_or_else(PoisonError::into_inner);
@@ -132,7 +159,7 @@ impl Heap {
                 // (What is missing in a row becomes one piece: so the first block over it lies in one, whatever its size.)
                 let end = (n..=last).find(|&n| there(n)).unwrap_or(last + 1);
                 if end > n {
-                    if !pieces::fill(self.at + n * PIECE, (end * PIECE).min(self.bytes) - n * PIECE) {
+                    if !pieces::fill(self.at + n * self.piece, (end * self.piece).min(self.bytes) - n * self.piece) {
                         return false;
                     }
                     self.filled[n..end].iter().for_each(|piece| piece.store(true, Release));
@@ -148,7 +175,7 @@ impl Heap {
 
     fn line(&self) -> String {
         let pieces = self.filled.iter().filter(|piece| piece.load(Relaxed)).count();
-        format!("the heap for both processors has {} MiB, {} blocks in two pieces of it", pieces * PIECE >> 20, self.across.load(Relaxed))
+        format!("the heap for both processors has {} MiB, {} blocks in two pieces of it", pieces * self.piece >> 20, self.across.load(Relaxed))
     }
 }
 
@@ -177,8 +204,8 @@ extern "system" fn hand_out(object: usize, bytes: usize, align: usize) -> usize 
         let start = ((object + heap::AT) as *const usize).read();
         let shared = HEAP.get().filter(|shared| shared.at == start);
         lock(heap::TAKE);
-        if shared.is_some() {
-            ((object + heap::PAGES) as *mut usize).write(if bytes <= PIECE { PIECE } else { 0 });
+        if let Some(shared) = shared {
+            ((object + heap::PAGES) as *mut usize).write(if bytes <= shared.piece { shared.piece } else { 0 });
         }
         let found = find(object + heap::FREE, bytes.max(1), if align == 0 { 16 } else { align });
         lock(heap::GIVE);
@@ -440,22 +467,38 @@ mod tests {
     }
 
     #[test]
+    fn shared_heap_clamps_small_hosts_and_accepts_a_smaller_piece_on_large_hosts() {
+        for ram in [0, (16 << 30) - 1, 16 << 30, 64 << 30] {
+            let default = if ram < 16 << 30 { 16 } else { 32 };
+            for (asked, size) in [(None, default), (Some(" 16 "), 16), (Some("32"), default), (Some("64"), default), (Some("bad"), default)] {
+                assert_eq!(piece_bytes(ram, asked), size << 20);
+            }
+        }
+    }
+
+    #[test]
     fn the_shared_heap_has_memory_where_it_is_handed_out() {
+        for piece in [16 << 20, 32 << 20] {
+            check_shared_heap(piece);
+        }
+    }
+
+    fn check_shared_heap(piece: usize) {
         // (Its last piece is a short one.)
-        let bytes = 20 * PIECE + 3 * PAGE;
-        let heap = Heap::new(bytes, 2 << 20).unwrap();
+        let bytes = 20 * piece + 3 * PAGE;
+        let heap = Heap::with_piece(bytes, 2 << 20, piece).unwrap();
         let at = heap.at;
-        let there = || (0..=20).filter(|n| is_there(at + n * PIECE)).collect::<Vec<_>>();
-        assert!(at.is_multiple_of(PIECE) && there().is_empty());
-        assert!(heap.used(at + PIECE - 16, 16) && heap.used(at + PAGE, 100) && heap.used(at, 0));
+        let there = || (0..=20).filter(|n| is_there(at + n * piece)).collect::<Vec<_>>();
+        assert!(at.is_multiple_of(piece) && there().is_empty());
+        assert!(heap.used(at + piece - 16, 16) && heap.used(at + PAGE, 100) && heap.used(at, 0));
         assert_eq!((there(), heap.across.load(Relaxed)), (vec![0], 0));
         // The first block over several has them in one, the next over that one and another does not.
-        let ends = |n: usize| pieces::around(at + n * PIECE).map(|piece| ((piece.from - at) / PIECE, (piece.to - at) / PIECE));
-        assert!(heap.used(at + 3 * PIECE + 5, 2 * PIECE) && ends(4) == Some((3, 6)) && heap.across.load(Relaxed) == 0);
-        assert!(heap.used(at + 2 * PIECE + 5, 5 * PIECE) && ends(2) == Some((2, 3)) && ends(5) == Some((3, 6)) && ends(7) == Some((6, 8)));
+        let ends = |n: usize| pieces::around(at + n * piece).map(|p| ((p.from - at) / piece, (p.to - at) / piece));
+        assert!(heap.used(at + 3 * piece + 5, 2 * piece) && ends(4) == Some((3, 6)) && heap.across.load(Relaxed) == 0);
+        assert!(heap.used(at + 2 * piece + 5, 5 * piece) && ends(2) == Some((2, 3)) && ends(5) == Some((3, 6)) && ends(7) == Some((6, 8)));
         assert_eq!((there(), heap.across.load(Relaxed)), (vec![0, 2, 3, 4, 5, 6, 7], 1));
         assert!(heap.used(at + bytes - 16, 16) && is_there(at + bytes - 1) && pieces::around(at + bytes - 1).unwrap().to == at + bytes);
-        assert_eq!(heap.line(), "the heap for both processors has 128 MiB, 1 blocks in two pieces of it");
+        assert_eq!(heap.line(), format!("the heap for both processors has {} MiB, 1 blocks in two pieces of it", 8 * piece >> 20));
     }
 
     #[test]

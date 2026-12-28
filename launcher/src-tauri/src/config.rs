@@ -73,11 +73,22 @@ pub struct LaunchOptions {
     #[serde(default)]
     pub prewarm_reviewed: bool,
     pub rain_barriers: Option<String>,
+    /// Classic AMD RX 6000 (RDNA 2) foliage outline fix (`LARP_KILLS_GO_ON=all`, adapted from zadyma / mati Classic).
+    /// Off by default leaves `LARP_KILLS_GO_ON` unset so non-RX-6000 AMD cards keep 0.8's built-in default.
+    pub amd_foliage_fix: bool,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
+    pub rr_preset: String,
     pub dlss_int8: String,
     pub rt: String,
+    /// 0.8.0's own switch for what is Ray Reconstruction's "force on" now (`LARP_RR_FORCE=1`). It has no row
+    /// any more: [`settings::take_over_rr_force`] moves it into the setting.
+    #[serde(default)]
+    pub rr_force: bool,
+    /// Native's Fog and smoke filter (`LARP_FOG_FILTER`), off by itself. `default`: never switched here, so
+    /// the game's F1 menu decides; `on` and `off` go before what that menu keeps.
+    pub fog_filter: String,
     // The profile importer constructs and reads this numeric override directly.
     // Both forms share one JSON key and only one value reaches the engine.
     #[serde(skip)]
@@ -113,8 +124,20 @@ pub struct LaunchOptions {
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
+    /// Light from other surfaces keeps more of the frames before, in the native version (`LARP_STEADY_INDIRECT_LIGHT`). Off by default from 0.8.1.
+    pub steady_light: bool,
+    /// Set once Steady Indirect Light was checked against the 0.8.1 opt-in default.
+    /// Missing in older files: those are switched off once by [`review_steady_light`].
+    #[serde(default)]
+    pub steady_light_reviewed: bool,
+    /// Cars and pedestrians enter ray-traced reflections from farther away (`LARP_RT_FAR_OBJECTS`). Opt-in, native only.
+    #[serde(default)]
+    pub rt_far_objects: bool,
     /// The dynamic weather fix (`LARP_WEATHER_FIX`), on by default from 0.4.4.
     pub weather_fix: bool,
+    /// Opt-in sharp sun (CSM) and nighttime local shadows (`LARP_SHADOW_FIX=1`, Peacerabbit).
+    #[serde(default)]
+    pub sharp_shadows: bool,
     /// Set once the weather fix was checked against the 0.4.4 default.
     /// Missing in older files: those are checked once by [`review_weather_fix`].
     #[serde(default)]
@@ -128,12 +151,13 @@ pub struct LaunchOptions {
     pub ds_lightbar: String,
     pub xbox_led: String,
     pub ds_haptics: bool,
-    pub ds_speaker: bool,
+    /// What plays on the DualSense's own speaker: "off", "police" (the police radio alone) or "all".
+    #[serde(deserialize_with = "ds_speaker_choice")]
+    pub ds_speaker: String,
     /// Set once the DualSense speaker was checked against the post-0.6.0
     /// opt-in default. Missing in 0.6.0 files: checked once by [`review_ds_speaker`].
     #[serde(default)]
     pub ds_speaker_reviewed: bool,
-    pub ds_police_radio: bool,
     pub ds_ps5_feel: String,
     pub ds_haptics_gain_db: Option<i32>,
     pub ds_speaker_gain_db: Option<i32>,
@@ -230,11 +254,15 @@ impl Default for LaunchOptions {
             quad_prewarm: prewarm_for_ram(host_ram()),
             prewarm_reviewed: true,
             rain_barriers: None,
+            amd_foliage_fix: false,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
+            rr_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
+            rr_force: false,
+            fog_filter: DEFAULT.into(),
             mip_bias: None,
             mip_bias_mode: "stable".into(),
             prepare_mode: "fast".into(),
@@ -253,7 +281,11 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
+            steady_light: false,
+            steady_light_reviewed: true,
+            rt_far_objects: false,
             weather_fix: true,
+            sharp_shadows: false,
             weather_fix_reviewed: true,
             console_reviewed: true,
             ds_triggers: true,
@@ -261,9 +293,8 @@ impl Default for LaunchOptions {
             ds_lightbar: "dynamic".into(),
             xbox_led: "auto".into(),
             ds_haptics: true,
-            ds_speaker: false,
+            ds_speaker: "off".into(),
             ds_speaker_reviewed: true,
-            ds_police_radio: true,
             ds_ps5_feel: "auto".into(),
             ds_haptics_gain_db: None,
             ds_speaker_gain_db: None,
@@ -308,7 +339,7 @@ pub struct DiscordRpc {
 impl Default for DiscordRpc {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             client_id: String::new(),
             config_url: String::new(),
             show_activity: true,
@@ -413,10 +444,10 @@ impl Config {
                     );
                     dirty = true;
                 }
-                if migrate_vodka_cache_dir(&mut config.paths, base) {
+                if migrate_vk_cache_dir(&mut config.paths, base) {
                     eprintln!(
-                        "launcher: shader cache directory moved from VODKA's profile to {} \
-                         (VODKA's own cache is left untouched)",
+                        "launcher: shader cache directory moved from vk's profile to {} \
+                         (vk's own cache is left untouched)",
                         config.paths.cache_dir.display()
                     );
                     dirty = true;
@@ -452,6 +483,15 @@ impl Config {
                     if review_weather_fix(&mut config.launch) {
                         eprintln!(
                             "launcher: dynamic weather fix turned on: profiles before 0.4.4 saved it off by default,                              it is now on by default; it can be turned back off in Settings"
+                        );
+                    }
+                    dirty = true;
+                }
+                if !config.launch.steady_light_reviewed {
+                    if review_steady_light(&mut config.launch) {
+                        eprintln!(
+                            "launcher: steady indirect light turned off: profiles before 0.8.1 saved it on by default; \
+                             it is now opt-in and can be turned back on in Settings"
                         );
                     }
                     dirty = true;
@@ -518,7 +558,7 @@ impl Config {
 
     /// A file of another version, or one edited by hand, can hold values this build rejects. Each goes back to its
     /// default, so that one of them does not block every save and the Play button. Whether one did.
-    /// (From VODKA v0.9.0 d601add, GPL-3.0-or-later.)
+    /// (From VK v0.9.0 d601add, GPL-3.0-or-later.)
     pub(crate) fn repair_values(&mut self) -> bool {
         let before = self.clone();
         let defaults = LaunchOptions::default();
@@ -534,6 +574,12 @@ impl Config {
         }
         if !dlss_preset_supported(&launch.dlss_preset) {
             launch.dlss_preset = defaults.dlss_preset;
+        }
+        if !rr_preset_supported(&launch.rr_preset) {
+            launch.rr_preset = defaults.rr_preset;
+        }
+        if !fog_filter_supported(&launch.fog_filter) {
+            launch.fog_filter = defaults.fog_filter;
         }
         if !dlss_int8_supported(&launch.dlss_int8) {
             launch.dlss_int8 = defaults.dlss_int8;
@@ -579,6 +625,8 @@ impl Config {
         ensure!(console_supported(&options.console), "Choose a console");
         ensure!(resolution_supported(&options.resolution), "Choose a supported resolution");
         ensure!(dlss_preset_supported(&options.dlss_preset), "Choose a supported DLSS preset");
+        ensure!(rr_preset_supported(&options.rr_preset), "Choose a supported Ray Reconstruction preset");
+        ensure!(fog_filter_supported(&options.fog_filter), "Turn the fog and smoke filter on or off");
         ensure!(dlss_int8_supported(&options.dlss_int8), "Choose a supported DLSS INT8 mode");
         ensure!(
             matches!(options.rt.as_str(), "hardware" | "off"),
@@ -675,6 +723,14 @@ fn dlss_preset_supported(value: &str) -> bool {
     matches!(value, "default" | "O" | "N" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A")
 }
 
+fn rr_preset_supported(value: &str) -> bool {
+    matches!(value, DEFAULT | "D" | "E" | "F")
+}
+
+fn fog_filter_supported(value: &str) -> bool {
+    matches!(value, DEFAULT | "off" | "on")
+}
+
 fn dlss_int8_supported(value: &str) -> bool {
     matches!(value, "off" | "auto-precision" | "auto-performance" | "m-int8" | "m-perf" | "l-int8" | "l-perf")
 }
@@ -713,7 +769,7 @@ fn theme_color_supported(key: &str, value: &str) -> bool {
 }
 
 /// Keeps the bytes of a configuration that does not read, beside it: `launcher-config.json.bak`, then `.bak.1` and so
-/// on, never over an earlier one. (From VODKA v0.9.0 4740ce7, GPL-3.0-or-later.)
+/// on, never over an earlier one. (From VK v0.9.0 4740ce7, GPL-3.0-or-later.)
 fn backup_unreadable(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     for index in 0u64.. {
@@ -896,24 +952,24 @@ pub fn follow_matching_engine(
     true
 }
 
-/// Profiles imported from VODKA before 0.5 adopted VODKA's cache folder
+/// Profiles imported from VK before 0.5 adopted VK's cache folder
 /// (`%APPDATA%\app.skuza.vodka\cache`), so Tequila wrote its shaders into
-/// VODKA's profile and clearing one cache cleared the other. Such a path goes
+/// VK's profile and clearing one cache cleared the other. Such a path goes
 /// back to Tequila's own `<base>\cache`. Returns whether the path changed.
-pub fn migrate_vodka_cache_dir(paths: &mut Paths, base: &Path) -> bool {
-    let in_vodka_profile = paths.cache_dir.components().any(|c| {
+pub fn migrate_vk_cache_dir(paths: &mut Paths, base: &Path) -> bool {
+    let in_vk_profile = paths.cache_dir.components().any(|c| {
         c.as_os_str()
             .to_str()
-            .is_some_and(|n| n.eq_ignore_ascii_case(VODKA_PROFILE_DIR))
+            .is_some_and(|n| n.eq_ignore_ascii_case(VK_PROFILE_DIR))
     });
-    if !in_vodka_profile {
+    if !in_vk_profile {
         return false;
     }
     paths.cache_dir = base.join("cache");
     true
 }
 
-pub const VODKA_PROFILE_DIR: &str = "app.skuza.vodka";
+pub const VK_PROFILE_DIR: &str = "app.skuza.vodka";
 
 /// One-time check of profiles written before 0.3.0. Tequila 0.2.0 saved 8
 /// subrender workers by default, indistinguishable from a choice; with async
@@ -953,6 +1009,15 @@ fn review_weather_fix(launch: &mut LaunchOptions) -> bool {
     changed
 }
 
+/// Profiles before 0.8.1 defaulted Steady Indirect Light to on. Switch it off once on upgrade;
+/// a later explicit choice to turn it back on is kept.
+fn review_steady_light(launch: &mut LaunchOptions) -> bool {
+    launch.steady_light_reviewed = true;
+    let changed = launch.steady_light;
+    launch.steady_light = false;
+    changed
+}
+
 /// The console a new profile starts on: Series X from 12 GB cards, as larp-more-better does
 /// (it starts there on every card), Series S below, where its smaller texture pool fits.
 fn default_console() -> &'static str {
@@ -979,9 +1044,20 @@ fn review_console(launch: &mut LaunchOptions, vram: u64) -> bool {
 /// turn it on is kept.
 fn review_ds_speaker(launch: &mut LaunchOptions) -> bool {
     launch.ds_speaker_reviewed = true;
-    let changed = launch.ds_speaker;
-    launch.ds_speaker = false;
+    let changed = launch.ds_speaker != "off";
+    launch.ds_speaker = "off".into();
     changed
+}
+
+/// Up to 0.7.3 this was a switch, with one of its own for the police radio that did nothing while this one was off.
+fn ds_speaker_choice<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let saved = serde_json::Value::deserialize(from)?;
+    Ok(match (saved.as_bool(), saved.as_str()) {
+        (Some(true), _) | (_, Some("all")) => "all",
+        (_, Some("police")) => "police",
+        _ => "off",
+    }
+    .into())
 }
 
 #[cfg(test)]
@@ -1080,6 +1156,23 @@ mod tests {
     }
 
     #[test]
+    fn fog_filter_is_left_alone_until_switched() {
+        // A profile from before it existed.
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"vsync":true}}"#).unwrap();
+        assert_eq!(config.launch.fog_filter, DEFAULT);
+        for value in [DEFAULT, "off", "on"] {
+            config.launch.fog_filter = value.into();
+            assert!(config.validate().is_ok() && !config.repair_values());
+            let saved = serde_json::to_string(&config).unwrap();
+            assert!(saved.contains(&format!("\"fogFilter\":\"{value}\"")));
+            assert_eq!(serde_json::from_str::<Config>(&saved).unwrap(), config);
+        }
+        config.launch.fog_filter = "maybe".into();
+        assert!(config.validate().is_err() && config.repair_values());
+        assert_eq!(config.launch.fog_filter, DEFAULT);
+    }
+
+    #[test]
     fn inherited_quad_prewarm_follows_the_ram_threshold_once() {
         // A 0.4.0 profile on 32 GiB: prewarm saved on, no review marker.
         let mut old: Config =
@@ -1131,6 +1224,22 @@ mod tests {
         let reloaded: Config = serde_json::from_str(&saved).unwrap();
         assert!(reloaded.launch.weather_fix_reviewed);
         assert!(!reloaded.launch.weather_fix);
+    }
+
+    #[test]
+    fn steady_light_resets_to_opt_in_once_and_keeps_later_opt_in() {
+        let mut old: Config =
+            serde_json::from_str(r#"{"launch":{"steadyLight":true}}"#).unwrap();
+        assert!(!old.launch.steady_light_reviewed);
+        assert!(review_steady_light(&mut old.launch));
+        assert_eq!((old.launch.steady_light, old.launch.steady_light_reviewed), (false, true));
+        assert!(!old.launch.rt_far_objects);
+        // A later explicit choice to turn it back on survives save and reload.
+        old.launch.steady_light = true;
+        let saved = serde_json::to_string(&old).unwrap();
+        let reloaded: Config = serde_json::from_str(&saved).unwrap();
+        assert!(reloaded.launch.steady_light_reviewed);
+        assert!(reloaded.launch.steady_light);
     }
 
     #[test]
@@ -1206,6 +1315,24 @@ mod tests {
     }
 
     #[test]
+    fn rr_preset_defaults_and_repairs_independently_of_super_resolution() {
+        let mut cfg: Config = serde_json::from_str(r#"{"launch":{"dlssPreset":"K"}}"#).unwrap();
+        assert_eq!(cfg.launch.rr_preset, DEFAULT);
+        for value in [DEFAULT, "D", "E", "F"] {
+            cfg.launch.rr_preset = value.into();
+            cfg.validate().unwrap();
+            let json = serde_json::to_value(&cfg).unwrap();
+            assert_eq!(json["launch"]["rrPreset"], value);
+            assert_eq!(serde_json::from_value::<Config>(json).unwrap(), cfg);
+        }
+        cfg.launch.rr_preset = "M".into();
+        assert!(cfg.validate().is_err());
+        assert!(cfg.repair_values());
+        assert_eq!(cfg.launch.rr_preset, DEFAULT);
+        assert_eq!(cfg.launch.dlss_preset, "K");
+    }
+
+    #[test]
     fn dlss_int8_defaults_to_off_and_validates_modes() {
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
@@ -1244,27 +1371,43 @@ mod tests {
     #[test]
     fn ds_speaker_defaults_off_and_migrates_060_default_once() {
         let new = LaunchOptions::default();
-        assert!(!new.ds_speaker);
+        assert_eq!(new.ds_speaker, "off");
         assert!(new.ds_speaker_reviewed);
         let saved = serde_json::to_string(&Config::default()).unwrap();
-        assert!(saved.contains("\"dsSpeaker\":false"));
+        assert!(saved.contains("\"dsSpeaker\":\"off\""));
         assert!(saved.contains("\"dsSpeakerReviewed\":true"));
 
         let missing: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
-        assert!(!missing.launch.ds_speaker);
+        assert_eq!(missing.launch.ds_speaker, "off");
 
         // A 0.6.0 profile with dsSpeaker=true and no review marker turns off once.
         let mut old: Config = serde_json::from_str(r#"{"launch":{"dsSpeaker":true}}"#).unwrap();
         assert!(!old.launch.ds_speaker_reviewed);
         assert!(review_ds_speaker(&mut old.launch));
-        assert_eq!((old.launch.ds_speaker, old.launch.ds_speaker_reviewed), (false, true));
+        assert_eq!((old.launch.ds_speaker.as_str(), old.launch.ds_speaker_reviewed), ("off", true));
 
         // Enabling it later is kept across save/load.
-        old.launch.ds_speaker = true;
+        old.launch.ds_speaker = "police".into();
         let reloaded: Config =
             serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
         assert!(reloaded.launch.ds_speaker_reviewed);
-        assert!(reloaded.launch.ds_speaker);
+        assert_eq!(reloaded.launch.ds_speaker, "police");
+    }
+
+    #[test]
+    fn the_two_switches_of_the_ds_speaker_become_one_choice() {
+        for (saved, choice) in [
+            (r#"{"dsSpeaker":false,"dsPoliceRadio":true}"#, "off"),
+            (r#"{"dsSpeaker":true,"dsPoliceRadio":true}"#, "all"),
+            (r#"{"dsSpeaker":true,"dsPoliceRadio":false}"#, "all"),
+            (r#"{"dsSpeaker":"police"}"#, "police"),
+            (r#"{"dsSpeaker":"all"}"#, "all"),
+            (r#"{"dsSpeaker":"loud"}"#, "off"),
+            (r#"{"dsSpeaker":null}"#, "off"),
+        ] {
+            let config: Config = serde_json::from_str(&format!(r#"{{"launch":{saved}}}"#)).unwrap();
+            assert_eq!(config.launch.ds_speaker, choice, "{saved}");
+        }
     }
 
     #[test]
@@ -1374,12 +1517,12 @@ mod tests {
     }
 
     #[test]
-    fn moves_cache_dir_out_of_vodka_profile() {
+    fn moves_cache_dir_out_of_vk_profile() {
         let dir = tempfile::tempdir().unwrap();
-        let vodka_cache = dir.path().join("App.Skuza.Vodka").join("cache");
+        let vk_cache = dir.path().join("App.Skuza.Vodka").join("cache");
         fs::write(
             dir.path().join("launcher-config.json"),
-            serde_json::to_vec(&serde_json::json!({"paths": {"cacheDir": vodka_cache}})).unwrap(),
+            serde_json::to_vec(&serde_json::json!({"paths": {"cacheDir": vk_cache}})).unwrap(),
         )
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
@@ -1391,7 +1534,7 @@ mod tests {
             cache_dir: PathBuf::from(r"D:\shaders\tequila-cache"),
             ..Paths::default()
         };
-        assert!(!migrate_vodka_cache_dir(&mut own, dir.path()));
+        assert!(!migrate_vk_cache_dir(&mut own, dir.path()));
         assert_eq!(own.cache_dir, PathBuf::from(r"D:\shaders\tequila-cache"));
     }
 
@@ -1437,7 +1580,7 @@ mod tests {
     #[test]
     fn discord_rpc_defaults_and_validates_client_id() {
         let mut config: Config = serde_json::from_str(r#"{}"#).unwrap();
-        assert!(config.discord.enabled);
+        assert!(!config.discord.enabled);
         assert!(config.discord.show_activity);
         assert_eq!(config.discord.client_id, "");
         config.validate().unwrap();
@@ -1457,5 +1600,19 @@ mod tests {
 
         config.discord.config_url = "https://example.com/discord-rpc.json".into();
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn amd_foliage_fix_defaults_off_and_round_trips() {
+        let old: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert!(!old.launch.amd_foliage_fix);
+
+        let mut cfg = Config::default();
+        assert!(!cfg.launch.amd_foliage_fix);
+        cfg.launch.amd_foliage_fix = true;
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(json.contains(r#""amdFoliageFix":true"#), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.launch.amd_foliage_fix);
     }
 }

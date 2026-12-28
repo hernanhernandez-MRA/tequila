@@ -165,8 +165,9 @@ mod tests {
         assert_eq!(seen, [((100 << 20) + 7, 44 << 20), ((100 << 20) + 7, 40 << 20)]);
         // SAFETY: as above.
         assert_eq!(unsafe { with_more(at, || 1) }, (1, true));
-        assert_eq!(parts[1], 44 << 20);
-        parts[1] = 0;
+        assert_eq!(unsafe { at[1].read() }, 44 << 20);
+        // SAFETY: as above.
+        unsafe { at[1].write(0) };
         // SAFETY: as above.
         assert_eq!(unsafe { with_more(at, || 1) }, (1, false));
     }

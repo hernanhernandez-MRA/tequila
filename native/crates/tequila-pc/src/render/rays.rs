@@ -11,10 +11,11 @@
 //! * A structure that comes finished in one of the game's files is the console's own. The geometry it was made of comes with it, and it is
 //!   built from that.
 //! * A program that hit something reads the triangle's corners out of the console's structure. They are kept in a pool beside ours.
-use std::collections::HashMap;
+use std::cell::{Cell, LazyCell};
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -22,12 +23,50 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFac
 use windows::core::{Interface, w};
 
 use super::card::Radeon;
-use super::fast::Sum;
+use super::fast::{Map, Sum};
 use super::field::{ALIGN, Field};
 use super::mapper::Mapper;
 use super::views::Mapped;
 use crate::d3d::err;
 use crate::title::get;
+
+mod numbers;
+pub(super) mod room;
+
+pub(super) fn cpu_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RAYS_CPU_OPT"))
+}
+
+/// `LARP_PC_RT_CPU_OPT2=0` restores the previous per-frame lists, locking, dispatch order and unlimited trims of [`Field`].
+pub(super) fn cpu_opt2() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_CPU_OPT2"))
+}
+
+// The engine asks for sizes on several threads. Each lends its own lists to the next call.
+thread_local! {
+    static ASKED: Cell<Vec<Geometry>> = const { Cell::new(Vec::new()) };
+    static DESCRIBED: Cell<Vec<D3D12_RAYTRACING_GEOMETRY_DESC>> = const { Cell::new(Vec::new()) };
+}
+/// Entries a lent list may keep room for.
+const LENT: usize = 256;
+
+fn lend<T, R>(from: &'static std::thread::LocalKey<Cell<Vec<T>>>, reuse: bool, with: impl FnOnce(&mut Vec<T>) -> R) -> R {
+    let mut list = if reuse { from.take() } else { Vec::new() };
+    let answer = with(&mut list);
+    if reuse && list.capacity() <= LENT {
+        list.clear();
+        from.set(list);
+    }
+    answer
+}
+
+/// Reserve matching process addresses and distinguish live structures from gaps in the field.
+fn separate_addresses() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RT_ADDRESSES"))
+}
 
 /// Addresses for structures; and for what is kept beside them, which programs reach by 32 bits.
 const SPAN: u64 = 2 << 30;
@@ -108,14 +147,24 @@ impl Inputs {
     ///
     /// # Safety
     /// The engine's own, alive for the call.
+    #[cfg(test)]
     pub(super) unsafe fn geometries(&self) -> Vec<Geometry> {
+        let mut out = Vec::new();
+        // SAFETY: the caller's.
+        unsafe { self.geometries_into(&mut out) };
+        out
+    }
+
+    /// As for geometries(), reusing caller-owned memory between jobs.
+    pub(super) unsafe fn geometries_into(&self, out: &mut Vec<Geometry>) {
+        out.clear();
         if self.kind == TOP || self.at == 0 {
-            return Vec::new();
+            return;
         }
         // SAFETY: the caller's: so many descriptions, or addresses of them, of seven words each.
-        (0..self.count as usize)
-            .map(|i| unsafe { Geometry(if self.layout == 0 { get(self.at as usize + 56 * i) } else { get(get::<usize>(self.at as usize + 8 * i)) }) })
-            .collect()
+        out.extend((0..self.count as usize).map(|i| unsafe {
+            Geometry(if self.layout == 0 { get(self.at as usize + 56 * i) } else { get(get::<usize>(self.at as usize + 8 * i)) })
+        }));
     }
 
     /// A number for all that must be the same for a structure to be brought up to date and not built anew.
@@ -266,6 +315,8 @@ struct Taken {
     /// It lies in the stretch the engine deals out by itself.
     dealt: bool,
     built: Option<Built>,
+    /// The lookup table publishes a geometry offset here (instances publish NOWHERE).
+    geometry: bool,
     /// What is kept beside it, in the pool: where, and how much.
     beside: Option<(u64, u64)>,
 }
@@ -286,6 +337,32 @@ const CODE: [&[u8]; 4] = [
     include_bytes!("../../shaders/rays_instances.dxil"),
 ];
 
+// Select once at pipeline creation. The original binaries remain the reference for GPU comparisons.
+const VECTOR_CODE: [(&str, &[u8]); 4] = [
+    ("LARP_PC_RT_TRIANGLES", include_bytes!("../../shaders/rays_triangles_vector.dxil")),
+    ("LARP_PC_RT_CORNERS", include_bytes!("../../shaders/rays_corners_vector.dxil")),
+    ("LARP_PC_RT_POSITIONS", include_bytes!("../../shaders/rays_positions_vector.dxil")),
+    ("LARP_PC_RT_INSTANCES", include_bytes!("../../shaders/rays_instances_vector.dxil")),
+];
+
+pub(super) fn enabled(value: &str) -> bool {
+    ["1", "on", "true", "yes"].iter().any(|on| value.trim().eq_ignore_ascii_case(on))
+}
+
+fn pipeline(device: &ID3D12Device, signature: &ID3D12RootSignature, code: &[u8]) -> Result<ID3D12PipelineState, String> {
+    let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+        ..Default::default()
+    };
+    // SAFETY: code and signature live through creation. Drop our extra reference on both paths.
+    unsafe {
+        let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
+        std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+        made.map_err(err("a program for builds"))
+    }
+}
+
 /// Since the start.
 #[derive(Default)]
 pub(crate) struct Counts {
@@ -304,6 +381,12 @@ pub(crate) struct Counts {
     pub(super) apart: AtomicU64,
     pub(super) in_line: AtomicU64,
     pub(super) copied: AtomicU64,
+    /// Recorder calls by route. Several eligible calls can share a list, or be drained inline before it closes.
+    pub(super) eligible: AtomicU64,
+    pub(super) on_compute: AtomicU64,
+    pub(super) disabled: AtomicU64,
+    pub(super) listed: AtomicU64,
+    pub(super) no_queue: AtomicU64,
     /// Sizes the engine asked for; memory it took and gave back; what there was none for.
     asked: AtomicU64,
     taken: AtomicU64,
@@ -311,18 +394,64 @@ pub(crate) struct Counts {
     refused: AtomicU64,
     /// Programs that were given one that has memory, but was never built: they get the one with nothing in it.
     pub(super) early: AtomicU64,
+    /// The engine's room for the corners of moving objects.
+    pub(super) corners: room::Fill,
+}
+
+/// Batches that wait behind the one being freed, at the most.
+const DROPS_WAITING: usize = 4;
+
+/// Frees what no list uses any more on a thread of its own: Windows can take long to take a big buffer's memory back.
+struct Drops<T> {
+    send: SyncSender<Vec<T>>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl<T: Send + 'static> Drops<T> {
+    fn new() -> Option<Self> {
+        let (send, receive) = sync_channel::<Vec<T>>(DROPS_WAITING);
+        match std::thread::Builder::new().name("pc-rays-drop".into()).spawn(move || receive.into_iter().for_each(drop)) {
+            Ok(worker) => Some(Self { send, worker }),
+            Err(why) => {
+                tracing::warn!("PC renderer: cannot free buffers of builds in the background: {why}");
+                None
+            }
+        }
+    }
+
+    /// Never waits, and never keeps more than the queue has room for: what does not fit is freed here.
+    fn release(&self, batch: Vec<T>) {
+        match self.send.try_send(batch) {
+            Ok(()) => {}
+            Err(TrySendError::Full(batch)) => drop(batch),
+            Err(TrySendError::Disconnected(batch)) => {
+                tracing::warn!("PC renderer: the thread that frees buffers of builds has stopped, freeing them here");
+                drop(batch);
+            }
+        }
+    }
+
+    /// Everything handed over is freed when this returns.
+    fn finish(self) {
+        drop(self.send);
+        if self.worker.join().is_err() {
+            tracing::warn!("PC renderer: the thread that frees buffers of builds panicked");
+        }
+    }
 }
 
 /// See the module.
 pub(crate) struct Rays {
     device: ID3D12Device5,
     structures: Field,
+    _numbers: Option<numbers::Numbers>,
     /// Where the triangles of a structure's geometry are kept, and for one of instances where each instance's are.
     pool: Field,
     /// For every [`ALIGN`] bytes of the structures' memory: where in the pool the triangles of the one that begins there are.
     places: Mapped,
     /// By their places. Each belongs to whoever took it, until it is given back.
-    taken: Mutex<HashMap<u64, Taken>>,
+    taken: RwLock<Map<u64, Taken>>,
+    shared_reads: bool,
     /// The stretch the engine deals out by itself.
     dealt: Mutex<Vec<(u64, u64)>>,
     pub(super) signature: ID3D12RootSignature,
@@ -341,7 +470,10 @@ pub(crate) struct Rays {
     /// One of AMD's cards: see [`Self::may_be_updated`] and [`Self::at_once`].
     radeon: Option<Radeon>,
     frame: AtomicU64,
+    /// Buffers given up, and in which frame: lists in flight may still use them.
     old: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// `None`: they are freed where the frame ends (`LARP_PC_RAYS_ASYNC_DROP=0`).
+    drops: Option<Drops<ID3D12Resource>>,
     /// What became of each structure, if somebody looks at them ([`super::listing::follows_rays`]): when, what, its address, and a number.
     past: Mutex<Vec<(u64, &'static str, u64, u64)>>,
     pub(super) counts: Counts,
@@ -352,7 +484,70 @@ unsafe impl Send for Rays {}
 // SAFETY: as above.
 unsafe impl Sync for Rays {}
 
-/// What reads and writes structures, and what builds them, waits for what did before.
+impl Drop for Rays {
+    fn drop(&mut self) {
+        // This runs before any field goes, the device among them: no buffer is left to the thread after it.
+        if let Some(drops) = self.drops.take() {
+            drops.finish();
+        }
+        self.old.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// The dependency at each point in a batch. Geometry and instance descriptions are ordinary
+/// buffers (SRV at build time), scratch and postbuild sizes are UAVs, and only the AS itself
+/// uses AS access. Inline ray queries can come from graphics shaders on a direct list.
+#[derive(Clone, Copy)]
+pub(super) enum Edge {
+    Unpacked { dispatch: bool, copy: bool },
+    BeforeBuild,
+    Built,
+    Compacted,
+    SizesCopied,
+}
+
+fn scoped(edge: Edge, compute: bool) -> D3D12_GLOBAL_BARRIER {
+    let shader = if compute { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL_SHADING };
+    let compute = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+    let copy = D3D12_BARRIER_SYNC_COPY;
+    let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    let compact = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
+    let structures = D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
+    let buffers = D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    let copies = D3D12_BARRIER_ACCESS_COPY_SOURCE | D3D12_BARRIER_ACCESS_COPY_DEST;
+    // BUILD alone doesn't cover SRV/UAV access. Include compute on both sides of a build
+    // and COPY for ordinary buffer copies, distinct from CopyRaytracingAccelerationStructure.
+    let ((before, from), (after, to)) = match edge {
+        Edge::Unpacked { dispatch, copy: taken } => {
+            let writes = match (dispatch, taken) {
+                (true, true) => (compute | copy, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_COPY_DEST),
+                (true, false) => (compute, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+                (false, true) => (copy, D3D12_BARRIER_ACCESS_COPY_DEST),
+                (false, false) => unreachable!("nothing to unpack"),
+            };
+            (writes, (compute | build, buffers | structures))
+        }
+        // A BLAS can be an update, or input to a TLAS. Wait for earlier inline queries too.
+        Edge::BeforeBuild => ((shader | build | compact | copy, structures | buffers | copies), (build | compute, structures | buffers)),
+        // The next group can reuse the bench or copy compacted sizes out of it.
+        Edge::Built => ((build | compute, structures | buffers), (shader | build | compact | copy, structures | buffers | copies)),
+        Edge::Compacted => ((compact, structures), (shader | build | compact, structures)),
+        Edge::SizesCopied => ((copy, copies), (compute | build | copy, buffers | structures | copies)),
+    };
+    D3D12_GLOBAL_BARRIER { SyncBefore: before, SyncAfter: after, AccessBefore: from, AccessAfter: to }
+}
+
+/// `compute` describes the list itself, including builds deferred from a graphics recorder.
+pub(super) fn build_barrier(list: &ID3D12GraphicsCommandList7, edge: Edge, compute: bool) {
+    static SCOPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SCOPED.get_or_init(|| super::dlss_inputs::says("LARP_PC_RAYS_SCOPED_BARRIER")) {
+        emit(list, &[scoped(edge, compute)]);
+    } else {
+        barrier(list);
+    }
+}
+
+/// The general wait is also used for overlap copies and late readback, outside the build sequence.
 pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
     let structures = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
@@ -366,7 +561,10 @@ pub(super) fn barrier(list: &ID3D12GraphicsCommandList7) {
         AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
-    let all = [memory, structures];
+    emit(list, &[memory, structures]);
+}
+
+fn emit(list: &ID3D12GraphicsCommandList7, all: &[D3D12_GLOBAL_BARRIER]) {
     let group = D3D12_BARRIER_GROUP {
         Type: D3D12_BARRIER_TYPE_GLOBAL,
         NumBarriers: all.len() as u32,
@@ -428,11 +626,11 @@ pub(super) fn own_buffer(device: &ID3D12Device, bytes: u64) -> Result<ID3D12Reso
 impl Rays {
     /// `mapper`: who puts memory behind the structures' addresses.
     pub(crate) fn new(device: &ID3D12Device, mapper: &Arc<Mapper>) -> Result<Rays, String> {
-        Rays::on_a_card(device, mapper, super::card::rays_of(device), super::card::radeon())
+        Rays::on_a_card(device, mapper, super::card::rays_of(device), super::card::radeon(), super::dlss_inputs::says("LARP_PC_RAYS_ASYNC_DROP"))
     }
 
-    /// `tier`: how much of ray tracing the card has. Below 1.1 rays hit nothing, below 1.0 nothing is ever built.
-    fn on_a_card(device: &ID3D12Device, mapper: &Arc<Mapper>, tier: i32, radeon: Option<Radeon>) -> Result<Rays, String> {
+    /// `tier`: how much of ray tracing the card has. Below 1.1 rays hit nothing, below 1.0 nothing is ever built. `async_drop`: see [`Drops`].
+    fn on_a_card(device: &ID3D12Device, mapper: &Arc<Mapper>, tier: i32, radeon: Option<Radeon>, async_drop: bool) -> Result<Rays, String> {
         let builds = tier >= D3D12_RAYTRACING_TIER_1_0.0;
         let own: ID3D12Device5 = device.cast().map_err(err("the device's ray tracing"))?;
         // SAFETY: plain creations; programs of ours, whose root signature stands in each of them.
@@ -441,19 +639,33 @@ impl Rays {
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
                 .map_err(err("the structures' queue"))?;
             let signature: ID3D12RootSignature = device.CreateRootSignature(0, CODE[0]).map_err(err("the builds' root signature"))?;
-            let make = |code: &[u8]| {
-                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::ManuallyDrop::new(Some(signature.clone())),
-                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
-                    ..Default::default()
+            let make = |i: usize| {
+                let (name, vector) = VECTOR_CODE[i];
+                // Index 1 (`rays_corners.dxil`) already runs the faster 4-corner kernel by default; keep `LARP_PC_RT_CORNERS` opt-in.
+                let use_vector = if i == 1 {
+                    std::env::var(name).is_ok_and(|v| enabled(&v))
+                } else {
+                    super::dlss_inputs::says(name)
                 };
-                let made = device.CreateComputePipelineState::<ID3D12PipelineState>(&desc);
-                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
-                made.map_err(err("a program for builds"))
+                let code = if use_vector {
+                    if i == 1 {
+                        tracing::info!("PC renderer: {name}=1");
+                    }
+                    vector
+                } else {
+                    CODE[i]
+                };
+                pipeline(device, &signature, code)
             };
-            (queue, signature.clone(), [make(CODE[0])?, make(CODE[1])?, make(CODE[2])?, make(CODE[3])?])
+            let programs = [make(0)?, make(1)?, make(2)?, make(3)?];
+            (queue, signature, programs)
         };
-        let structures = Field::new(device, mapper, SPAN, builds)?;
+        let make = || Field::new(device, mapper, SPAN, builds);
+        let (structures, reserved) = if separate_addresses() {
+            numbers::apart(SPAN, make, |field| field.va)?
+        } else {
+            (make()?, None)
+        };
         let pool = Field::new(device, mapper, POOL, false)?;
         let places = Mapped::new(device, SPAN / ALIGN * 4)?;
         // SAFETY: the whole mapping, which is ours.
@@ -474,12 +686,15 @@ impl Rays {
             structures,
             pool,
             places,
-            taken: Mutex::default(),
+            _numbers: reserved,
+            taken: RwLock::default(),
+            shared_reads: super::dlss_inputs::says("LARP_PC_RT_SHARED_READS"),
             dealt: Mutex::default(),
             signature,
             programs,
             frame: AtomicU64::new(0),
             old: Mutex::default(),
+            drops: if async_drop { Drops::new() } else { None },
             past: Mutex::default(),
             counts: Counts::default(),
         })
@@ -512,8 +727,17 @@ impl Rays {
         &self.programs[which as usize]
     }
 
-    fn taken(&self) -> MutexGuard<'_, HashMap<u64, Taken>> {
-        self.taken.lock().unwrap_or_else(|e| e.into_inner())
+    fn taken(&self) -> RwLockWriteGuard<'_, Map<u64, Taken>> {
+        self.taken.write().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Nerr / beef-71 0950df6 (GPL-3.0-or-later). No guard escapes the lookup, including in the exclusive fallback.
+    fn inspect<T>(&self, read: impl FnOnce(&Map<u64, Taken>) -> T) -> T {
+        if self.shared_reads {
+            read(&self.taken.read().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            read(&self.taken())
+        }
     }
 
     /// The card's address of the pool, and what programs that look instances up in it want to know of the structures' memory.
@@ -541,8 +765,10 @@ impl Rays {
         }
         // (The builder looks whether an address is there, not where it is.)
         let there = |address: u64| if address != 0 { ALIGN } else { 0 };
-        let all: Vec<_> = geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])).collect();
-        ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, &all))
+        lend(&DESCRIBED, cpu_opt2(), |all| {
+            all.extend(geometries.iter().map(|g| g.for_card([there(g.transform()), if g.counts().0 != 0 { ALIGN } else { 0 }, ALIGN])));
+            ask(&self.device, &inputs(of.kind, of.wanted(), if of.kind == TOP { of.count } else { all.len() as u32 }, ALIGN, all))
+        })
     }
 
     /// The same for a description of the engine's. Where none are built those of geometry take nothing: that is the engine's own word for none, and it
@@ -557,7 +783,10 @@ impl Rays {
             if !self.on && of.kind != TOP {
                 return [0; 3];
             }
-            self.sizes(&of, &of.geometries())
+            lend(&ASKED, cpu_opt2(), |geometries| {
+                of.geometries_into(geometries);
+                self.sizes(&of, geometries)
+            })
         }
     }
 
@@ -676,12 +905,53 @@ impl Rays {
     // What the recorder does.
     // -----------------------------------------------------------------------
 
+    /// A streamed file can have the same numerical address as unused space inside the field.
+    pub(super) fn known(&self, address: u64) -> bool {
+        if separate_addresses() { self.at(address).is_some() } else { self.holds(address) }
+    }
+
     /// How much memory a structure's address has, and what was built there.
     pub(super) fn at(&self, address: u64) -> Option<(u64, Option<Built>)> {
         if !self.holds(address) {
             return None;
         }
-        self.taken().get(&(address - self.structures.va)).map(|t| (t.len, t.built))
+        self.inspect(|taken| taken.get(&(address - self.structures.va)).map(|t| (t.len, t.built)))
+    }
+
+    /// For diagnostics: what lies at an address where no structure's memory begins.
+    pub(super) fn whereabouts(&self, address: u64) -> String {
+        if !self.holds(address) {
+            return format!("{address:#x}, not among the structures");
+        }
+        let at = address - self.structures.va;
+        if let Some((from, len)) = self.inspect(|taken| taken.iter().map(|(from, t)| (*from, t.len)).find(|&(from, len)| (from..from + len).contains(&at))) {
+            return format!("{address:#x}, {} bytes into one of {len}", at - from);
+        }
+        let dealt = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(from, len)| (from..from + len).contains(&at));
+        format!("{address:#x}, {}", if dealt { "in a stretch of the engine's, dealt out to nobody" } else { "given back or never dealt out" })
+    }
+
+    /// Get both ends under one guard. A compaction must see the built source and the destination together.
+    pub(super) fn compaction(&self, from: u64, to: u64) -> Option<(Built, u64)> {
+        let base = self.structures.va;
+        self.inspect(|taken| Some((taken.get(&from.checked_sub(base)?)?.built?, taken.get(&to.checked_sub(base)?)?.len)))
+    }
+
+    /// An in-place BLAS update with unchanged metadata needs neither a new allocation
+    /// nor a write to the mapped offset table. Check both under the same guard.
+    pub(super) fn updated(&self, address: u64, built: Built, beside: u64) -> u32 {
+        let at = address.wrapping_sub(self.structures.va);
+        let place = self.inspect(|taken| {
+            let t = taken.get(&at)?;
+            let (place, bytes) = t.beside?;
+            (t.geometry && t.built == Some(built) && serves(bytes, beside)).then_some(place as u32)
+        });
+        if let Some(place) = place {
+            self.notes("built", at, built.flags.into());
+            return place;
+        }
+        // Re-lookup under the writer lock, including on a previous allocation failure.
+        self.built(address, built, beside, false)
     }
 
     /// A structure is built at an address from here on. `beside`: the bytes that are kept beside it, `varies`: next time it may be some more, for it is one of
@@ -691,18 +961,35 @@ impl Rays {
         let at = address.wrapping_sub(self.structures.va);
         let now = self.frame.load(Relaxed);
         self.notes("built", at, built.flags.into());
+        let room = if varies { beside + beside / 4 } else { beside };
         let mut taken = self.taken();
-        let Some(t) = taken.get_mut(&at) else { return NOWHERE };
-        let serves = |have: u64| have >= beside && have <= 2 * beside.next_multiple_of(4096);
-        if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| beside == 0 || !serves(bytes)) {
+        // The pool may have to create heaps for it. Nobody who only looks a structure up should stand still for that.
+        let mut fresh = None;
+        if cpu_opt2() && beside != 0 && taken.get(&at).is_some_and(|t| !t.beside.is_some_and(|(_, bytes)| serves(bytes, beside))) {
+            drop(taken);
+            fresh = Some(self.pool.take(room).ok().map(|place| (place, room)));
+            taken = self.taken();
+        }
+        let Some(t) = taken.get_mut(&at) else {
+            // (Given back meanwhile.)
+            if let Some((place, bytes)) = fresh.flatten() {
+                self.pool.leave(place, bytes, now);
+            }
+            return NOWHERE;
+        };
+        if let Some((place, bytes)) = t.beside.filter(|&(_, bytes)| !serves(bytes, beside)) {
             self.pool.leave(place, bytes, now);
             t.beside = None;
         }
         if t.beside.is_none() && beside != 0 {
-            let bytes = if varies { beside + beside / 4 } else { beside };
-            t.beside = self.pool.take(bytes).ok().map(|place| (place, bytes));
+            t.beside = fresh.take().unwrap_or_else(|| self.pool.take(room).ok().map(|place| (place, room)));
+        }
+        // (Somebody else built there meanwhile, and that place serves.)
+        if let Some((place, bytes)) = fresh.flatten() {
+            self.pool.leave(place, bytes, now);
         }
         t.built = Some(built);
+        t.geometry = !varies;
         let place = t.beside.map(|(place, _)| place as u32);
         // (One of instances may lie where one of geometry was that an old instance still names. To such a list it is no structure: a builder that was
         // given it, or the very one it builds, has every ray miss everything.)
@@ -726,6 +1013,7 @@ impl Rays {
             if let Some((place, bytes)) = t.beside.take() {
                 self.pool.leave(place, bytes, self.frame.load(Relaxed));
             }
+            t.geometry = source.geometry;
             (t.built, t.beside) = (source.built.map(|b| Built { small: true, ..b }), source.beside);
         }
         self.places.put((to / ALIGN) as u32, source.beside.map_or(UNKEPT, |(place, _)| place as u32));
@@ -733,7 +1021,7 @@ impl Rays {
 
     /// For a structure of instances: where in the pool it is said where each one's triangles are.
     pub(super) fn beside(&self, address: u64) -> Option<u64> {
-        self.taken().get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place)
+        self.inspect(|taken| taken.get(&address.wrapping_sub(self.structures.va))?.beside.map(|(place, _)| place))
     }
 
     /// A buffer the lists recorded so far still use.
@@ -743,9 +1031,19 @@ impl Rays {
 
     pub(super) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
-        self.structures.frame(now);
-        self.pool.frame(now);
-        self.old.lock().unwrap_or_else(|e| e.into_inner()).retain(|(since, _)| since + super::field::FRAMES > now);
+        // Windows is asked at most once a frame, and only if one of them has memory to give back.
+        let tight = LazyCell::new(super::field::pressure_trim);
+        self.structures.collect(now, || *tight);
+        self.pool.collect(now, || *tight);
+        // (The lock goes at the end of the statement. Recorders that give a buffer up do not wait until others are freed.)
+        let done: Vec<_> = self.old.lock().unwrap_or_else(|e| e.into_inner()).extract_if(.., |(since, _)| *since + super::field::FRAMES <= now).map(|(_, buffer)| buffer).collect();
+        if done.is_empty() {
+            return;
+        }
+        match &self.drops {
+            Some(drops) => drops.release(done),
+            None => drop(done),
+        }
     }
 
     /// The buffers programs look a hit's triangle up in, for files: what their names end in, and the bytes that are used.
@@ -755,7 +1053,7 @@ impl Rays {
 
     /// Every structure in a line: its address, how much memory it has, what it was built as, and what is kept beside it.
     pub(super) fn text(&self) -> String {
-        let mut lines: Vec<(u64, Taken)> = self.taken().iter().map(|(&at, &t)| (at, t)).collect();
+        let mut lines: Vec<(u64, Taken)> = self.inspect(|taken| taken.iter().map(|(&at, &t)| (at, t)).collect());
         lines.sort_unstable_by_key(|(at, _)| *at);
         let mut text = format!("from {:#x}\n", self.structures.va);
         for (at, t) in lines {
@@ -776,17 +1074,20 @@ impl Rays {
         let c = &self.counts;
         let n = |v: &AtomicU64| v.load(Relaxed);
         let (mut alive, mut pieces, mut built) = (0u64, 0u64, 0u64);
-        for t in self.taken().values() {
-            alive += 1;
-            pieces += if t.dealt { t.len } else { 0 };
-            built += u64::from(t.built.is_some());
-        }
+        self.inspect(|taken| {
+            for t in taken.values() {
+                alive += 1;
+                pieces += if t.dealt { t.len } else { 0 };
+                built += u64::from(t.built.is_some());
+            }
+        });
         let stretch: u64 = self.dealt.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|s| s.1).sum();
         let ((taken, memory), (kept, pool)) = (self.structures.bytes(), self.pool.bytes());
         format!(
             "structures: {} built ({} of the game's files, {} in place of an update), {} brought up to date, {} of instances ({} instances), {} made smaller; {} buffers unpacked, \
              {} triangles kept; {} lists of builds beside the graphics queue with {} KiB copied for them, {} times in its order; {alive} there ({built} built), {} MiB in pieces of the engine's {} MiB, {} MiB in all with {} MiB of memory, triangles beside them {} of {} MiB; \
-             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built",
+             {} sizes asked, {} taken, {} given back, {} without memory; {} times one was named before it was built; \
+             build calls: {} compute context, {} graphics with async off, {} captured, {} without a compute queue, {} eligible for async{}",
             n(&c.built),
             n(&c.of_files),
             n(&c.anew),
@@ -809,9 +1110,50 @@ impl Rays {
             n(&c.taken),
             n(&c.given_back),
             n(&c.refused),
-            n(&c.early)
+            n(&c.early),
+            n(&c.on_compute),
+            n(&c.disabled),
+            n(&c.listed),
+            n(&c.no_queue),
+            n(&c.eligible),
+            c.corners.line(),
         )
     }
+}
+
+fn serves(have: u64, beside: u64) -> bool {
+    beside != 0 && have >= beside && have <= 2 * beside.next_multiple_of(4096)
+}
+
+#[test]
+fn recording_workers_share_the_same_built_structure_and_compaction_room() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    let mapper = Mapper::new(&gpu.device).unwrap();
+    let r = Rays::new(&gpu.device, &mapper).unwrap();
+    let (a, b) = (r.take(4096).unwrap(), r.take(2048).unwrap());
+    assert_eq!(r.known(a + ALIGN), !separate_addresses());
+    assert!(r.known(a) && r.compaction(a, b).is_none());
+    let built = Built { flags: ALLOW_COMPACTION, sum: 42, small: false };
+    let beside = r.built(a, built, 1024, false);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..256 {
+                    assert_eq!(r.updated(a, built, 1024), beside);
+                    assert_eq!(r.compaction(a, b), Some((built, 2048)));
+                    assert_eq!(r.beside(a), Some(u64::from(beside)));
+                }
+            });
+        }
+    });
+    let changed = Built { sum: 43, ..built };
+    assert_eq!(r.updated(a, changed, 512), beside);
+    assert_eq!(r.at(a), Some((4096, Some(changed))));
+    assert_ne!(r.updated(a, changed, 8192), beside);
+    assert!(r.given_back(a, "test"));
+    assert!(r.compaction(a, b).is_none());
+    assert!(r.given_back(b, "test"));
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
 }
 
 /// Whether the card is one of NVIDIA's. (Its driver may stop for good where a structure that can be made smaller is brought up to date as one.)
@@ -857,3 +1199,173 @@ fn empty(device: &ID3D12Device, own: &ID3D12Device5, queue: &ID3D12CommandQueue,
 #[cfg(test)]
 #[path = "rays_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod vector_tests {
+    use super::*;
+    use crate::render::testgpu::{Gpu, committed};
+
+    /// Run the two embedded programs on the same SRVs, with disjoint, identically initialized
+    /// outputs. Compare all bytes, including untouched pool headers, padding and the second UAV.
+    fn compare(gpu: &Gpu, which: Program) -> impl Fn(&[u32], &[u32], &[u32], u32, usize, usize) {
+        let i = which as usize;
+        // SAFETY: the original binary contains the shared root signature.
+        let signature = unsafe { gpu.device.CreateRootSignature(0, CODE[0]) }.unwrap();
+        let programs = [CODE[i], VECTOR_CODE[i].1].map(|bytes| pipeline(&gpu.device, &signature, bytes).unwrap());
+        move |source, other, constants, threads, out, beside| {
+            let second = source.len().next_multiple_of(4);
+            let mut input = source.to_vec();
+            input.resize(second, 0);
+            input.extend_from_slice(other);
+            let bytes: Vec<_> = input.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let from = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, bytes.len() as u64, D3D12_RESOURCE_FLAG_NONE);
+            gpu.write_buffer(&from, 0, &bytes);
+            let offset = 4 * out.next_multiple_of(4) + 16;
+            let size = offset + 4 * beside.next_multiple_of(4) + 16;
+            let to = own_buffer(&gpu.device, 2 * size as u64).unwrap();
+            gpu.write_buffer(&to, 0, &vec![0xcd; 2 * size]);
+            // SAFETY: all root addresses are aligned, inputs live through execution, and the UAV regions are disjoint.
+            gpu.run(|list| unsafe {
+                list.SetComputeRootSignature(&signature);
+                list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, from.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(2, from.GetGPUVirtualAddress() + 4 * second as u64);
+                for (i, program) in programs.iter().enumerate() {
+                    let base = to.GetGPUVirtualAddress() + (i * size) as u64;
+                    list.SetPipelineState(program);
+                    list.SetComputeRootUnorderedAccessView(3, base);
+                    list.SetComputeRootUnorderedAccessView(4, base + offset as u64);
+                    list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
+                }
+            });
+            let bytes = gpu.read_buffer(&to, 0, 2 * size as u64);
+            let (original, vector) = bytes.split_at(size);
+            if let Some(n) = original.iter().zip(vector).position(|(a, b)| a != b) {
+                panic!("{which:?} {constants:x?} byte {n}: original {:02x}, vector {:02x}", original[n], vector[n]);
+            }
+            let said = gpu.complaints();
+            assert!(said.is_empty(), "{}", said.join(" | "));
+        }
+    }
+
+    fn gpu() -> Option<Gpu> {
+        let gpu = Gpu::get();
+        if std::env::var("TEQUILA_REQUIRE_TEST_GPU").as_deref() == Ok("1") {
+            assert!(gpu.is_some(), "D3D12 GPU required");
+        }
+        let gpu = gpu?;
+        if std::env::var("TEQUILA_D3D_DEBUG").as_deref() == Ok("1") {
+            gpu.device.cast::<ID3D12InfoQueue>().expect("D3D12 debug layer required");
+        }
+        Some(gpu)
+    }
+
+    #[test]
+    fn packed_geometry_matches_the_original_bytes() {
+        let Some(gpu) = gpu() else { return };
+        let triangles = compare(&gpu, Program::Triangles);
+        let corners = compare(&gpu, Program::Corners);
+        for shift in 0..4 {
+            let at = 4 * shift;
+            // One block starts above 65535. Include an invalid block, missing halves, odd counts and a short last wave.
+            let mut input = vec![0; shift as usize];
+            input.extend([2, 259, 0, 0, 1, 0, 0, 1 << 14, 3, 0, 0]);
+            input.extend((0..259).map(|i| ((i % 3) << 21) | ((i * 7919) & 0x1fffff)));
+            let numbers = 4 * input.len() as u32;
+            input.extend((0..32834u32).map(|i| i.wrapping_mul(0x8731_7a45)));
+            for end in [at, at + 4, numbers - 4, numbers, numbers + 8, 4 * input.len() as u32] {
+                for count in [127u32, 263] {
+                    let threads = count.div_ceil(2);
+                    triangles(&input, &[0], &[count, at, end, 60000, shift & 1], threads, 3 * threads as usize, 0);
+                }
+            }
+            let stride = 8 + 4 * shift;
+            let mut input = vec![0; shift as usize];
+            input.extend([-1.125f32, 3.7, 0.01].map(f32::to_bits));
+            input.push(shift);
+            input.extend([0.037f32, -0.003, 1.23, 0.0].map(f32::to_bits));
+            input.extend((0..131 * stride / 4).map(|i| i.wrapping_mul(0xf31a_b28d)));
+            let full = 4 * input.len() as u32;
+            for end in [at, at + 12, at + 24, at + 28, at + 36, full - stride + 4, full] {
+                corners(&input, &[0], &[131, at, end, stride, 0], 131, 3 * 131, 0);
+            }
+            input[shift as usize] = f32::NAN.to_bits();
+            corners(&input, &[0], &[131, at, full, stride, 0], 131, 3 * 131, 0);
+        }
+    }
+
+    #[test]
+    fn position_pool_matches_for_all_formats_and_index_widths() {
+        let Some(gpu) = gpu() else { return };
+        let positions = compare(&gpu, Program::Positions);
+        let input: Vec<_> = (0..1024u32).map(|i| i.wrapping_mul(0xb127_faa3)).collect();
+        let indices: Vec<_> = (0..256u32).map(|i| (i * 113) % 211).collect();
+        let halves: Vec<_> = indices.chunks_exact(2).map(|w| w[0] | w[1] << 16).collect();
+        for (format, stride, offset) in [
+            (6, 12, 4), (6, 16, 0), (10, 8, 2), (11, 8, 0), (13, 8, 6), (13, 8, 1), (34, 4, 2), (35, 4, 4), (37, 4, 0),
+            (24, 4, 8), (28, 4, 3), (28, 4, 1), (31, 4, 0), (31, 4, 2), (49, 2, 1), (51, 2, 0),
+        ] {
+            for (width, at, numbers) in [(0, 0, &indices), (2, 0, &halves), (2, 2, &halves), (4, 12, &indices)] {
+                let mut words = [0.7f32, -1.1, 1.3, 0.9, 3.5, 0.33, -0.8, 5.0, 2.3, 9.8, 4.0, -0.2].map(f32::to_bits).to_vec();
+                // Nontrivial transform, out-of-range indices, and a nonzero pool offset.
+                words.extend([67, 3, 1, 2, format, stride, offset, 193, width, at, 16, 70]);
+                positions(&input, numbers, &words, 67, 8 + 9 * 70, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn instance_descriptions_and_answers_match_across_a_32_bit_carry() {
+        let Some(gpu) = gpu() else { return };
+        let instances = compare(&gpu, Program::Instances);
+        let base = 0x71_ffff_fc00u64;
+        let table = [NOWHERE, UNKEPT, 0, 0x100, 0x500, 0x600, 0x800, 0x900];
+        let mut input = vec![0; 3];
+        for i in 0..145u32 {
+            let address = match i % 12 {
+                8 => base - 256,
+                9 => base + 8 * 256,
+                10 => base + 4,
+                11 => base + (1 << 32) + 512,
+                n => base + 256 * u64::from(n),
+            };
+            let mut row = [i.wrapping_mul(0x832e_ac97); 16];
+            if i % 5 == 0 {
+                row[i as usize % 12] = [0x7fc00001, 0xff800000, 0x7f800000, 0xff800001][i as usize % 4];
+            }
+            row[14] = address as u32;
+            row[15] = (address >> 32) as u32;
+            input.extend(row);
+        }
+        for answers in [16, NOWHERE] {
+            for entries in [0, table.len() as u32] {
+                instances(&input, &table, &[145, 12, answers, base as u32, (base >> 32) as u32, entries], 145, 4 + 145, 16 * 145);
+            }
+        }
+    }
+}
+
+#[test]
+fn build_barriers_close_on_both_kinds_of_list() {
+    let Some(gpu) = super::testgpu::Gpu::get() else { return };
+    println!("ray barrier validation, debug layer active: {}", gpu.device.cast::<ID3D12InfoQueue>().is_ok());
+    for compute in [false, true] {
+        let kind = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+        // SAFETY: a fresh list of the given kind with its own allocator, never submitted.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList7 = gpu.device.CreateCommandList(0, kind, &allocator, None).unwrap();
+            for edge in [
+                Edge::Unpacked { dispatch: true, copy: false },
+                Edge::Unpacked { dispatch: false, copy: true },
+                Edge::Unpacked { dispatch: true, copy: true },
+                Edge::BeforeBuild, Edge::Built, Edge::Compacted, Edge::SizesCopied,
+            ] {
+                emit(&list, &[scoped(edge, compute)]);
+            }
+            let closed = list.Close();
+            let said = gpu.complaints();
+            assert!(closed.is_ok() && said.is_empty(), "{closed:?} {said:?}");
+        }
+    }
+}

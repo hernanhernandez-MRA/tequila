@@ -42,7 +42,7 @@ unsafe extern "system" {
     fn SetLastError(error: u32);
     fn CloseHandle(handle: *mut c_void) -> i32;
     fn GetLargePageMinimum() -> usize;
-    fn VirtualAlloc(address: *mut c_void, size: usize, flags: u32, protection: u32) -> *mut c_void;
+    fn VirtualAlloc(address: *const c_void, size: usize, flags: u32, protection: u32) -> *mut c_void;
     fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32;
 }
 #[link(name = "advapi32")]
@@ -91,7 +91,7 @@ pub unsafe fn init(register: Register) -> Option<usize> {
         if !wanted(std::env::var_os(ENV).as_deref()) || GetLargePageMinimum() != PAGE || !may_lock() {
             return None;
         }
-        let memory = NonNull::new(VirtualAlloc(null_mut(), SIZE, RESERVE_AND_COMMIT | TOP_DOWN | LARGE, READ_WRITE))?;
+        let memory = NonNull::new(VirtualAlloc(null(), SIZE, RESERVE_AND_COMMIT | TOP_DOWN | LARGE, READ_WRITE))?;
         if register(memory.as_ptr(), SIZE, true, true, true, -1) {
             return Some(SIZE);
         }

@@ -16,6 +16,101 @@ use super::super::testgpu::Gpu;
 use super::super::textures::{DEPTH, TARGET, UNORDERED};
 use super::*;
 
+/// Observe only this thread and require exactly the expected warning.
+pub(in crate::render) fn assert_warns(expected: &str, record: impl FnOnce()) {
+    use tracing::{Event, Level, Metadata, Subscriber, span, subscriber};
+
+    #[derive(Default)]
+    struct Warnings(Arc<Mutex<Vec<String>>>);
+
+    impl Subscriber for Warnings {
+        fn register_callsite(&self, _: &'static Metadata<'static>) -> subscriber::Interest {
+            subscriber::Interest::sometimes()
+        }
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            *meta.level() == Level::WARN
+        }
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                if field.name() == "message" {
+                    self.0.lock().unwrap().push(format!("{value:?}"));
+                }
+            });
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id { span::Id::from_u64(1) }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    let warnings = Warnings::default();
+    let messages = warnings.0.clone();
+    subscriber::with_default(warnings, record);
+    let messages = messages.lock().unwrap();
+    assert!(matches!(&messages[..], [message] if message.contains(expected)), "expected {expected:?}, got {messages:?}");
+}
+
+#[test]
+fn missing_commands_warn_and_leave_the_binding_dirty() {
+    let mut set = Set::default();
+    assert_warns("without an open list", || {
+        set.set(|| commands(&None, None), 0, 2, Kind::Constants, 256, true);
+    });
+    assert_eq!((set.bound_mask, set.cbv_mask), (0, 0));
+    assert!(set.changed(2, 256), "the next list still needs the setter");
+}
+
+#[test]
+fn a_run_without_tracking_warns_and_does_not_leak_into_the_next_run() {
+    let Some(mut d) = Desk::new("lost-run-tracking", &[], &[]) else { return };
+    let shape = Shape { dimension: 3, width: 8, height: 8, depth: 1, mips: 1, format: 28, samples: 1, flags: TARGET };
+    let tex = Arc::new(d.r.textures.make(shape).unwrap());
+    let known = overlap::Known::for_test(&d.gpu.device, &tex, Default::default());
+    let twin = known.twin(tex.id, overlap::RAYS).unwrap();
+    let replacement = || overlap::Instead {
+        tex: tex.clone(), twin: twin.clone(), program: overlap::RAYS, at: Default::default(), words: [0; 10],
+    };
+    assert_warns("without an open list", || assert!(d.rec.copy_bytes(RESULTS, HIGH, 4).is_err()));
+    // SAFETY: this desk owns the context and records on this thread.
+    unsafe { assert!(d.rec.begin()) };
+    d.rec.open.as_mut().unwrap().touch = None;
+    d.rec.run_copies.push((0, replacement()));
+    assert_warns("lost its overlap tracking", || d.rec.finish_run_copies(0));
+    assert!(d.rec.run_copies.is_empty());
+    assert_eq!(Arc::strong_count(twin), 1);
+
+    d.rec.open.as_mut().unwrap().touch = Some(Box::default());
+    d.rec.run_copies.push((1, replacement()));
+    d.rec.finish_run_copies(2);
+    let touch = d.rec.open.as_ref().unwrap().touch.as_ref().unwrap();
+    assert_eq!(touch.instead.len(), 1);
+    assert_eq!(touch.instead[0].at, d.r.views.place(3));
+    assert!(Arc::ptr_eq(&touch.instead[0].twin, twin));
+    d.rec.end();
+    assert_eq!(Arc::strong_count(twin), 1);
+    assert_eq!(d.gpu.complaints(), Vec::<String>::new());
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+}
+
+thread_local! {
+    static STATE_CALLS: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn emitted(method: &'static str) {
+    STATE_CALLS.with_borrow_mut(|calls| {
+        if let Some(calls) = calls {
+            calls.push(method);
+        }
+    });
+}
+
+fn setters(record: impl FnOnce()) -> Vec<&'static str> {
+    STATE_CALLS.set(Some(Vec::new()));
+    record();
+    STATE_CALLS.take().unwrap()
+}
+
 const CONTEXT: usize = 0x4_8000;
 /// Where the tests' buffers lie in the title's space.
 const HIGH: u64 = 0x5_0000_0000;
@@ -174,6 +269,9 @@ struct Desk {
     /// The engine's persistent records.
     records: usize,
     rec: Recorder,
+    // The listing, proof switches and device info queue are process-wide. A
+    // second fixture must not record into (or drain) another test's capture.
+    _exclusive: std::sync::MutexGuard<'static, ()>,
 }
 
 /// An API object of the engine's: the programs and the parts of its description.
@@ -203,6 +301,15 @@ fn words(w: &[u32]) -> Vec<u8> {
 
 impl Desk {
     fn new(name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object]) -> Option<Desk> {
+        Self::with_textures(name, programs, objects, Textures::new)
+    }
+
+    fn with_textures(
+        name: &str, programs: &[(u64, u8, u8, Vec<u8>, Vec<u8>)], objects: &[Object],
+        make: impl FnOnce(&ID3D12Device) -> Result<Textures, String>,
+    ) -> Option<Desk> {
+        static ONE_DESK: Mutex<()> = Mutex::new(());
+        let exclusive = ONE_DESK.lock().unwrap_or_else(|e| e.into_inner());
         let gpu = Arc::new(Gpu::get()?);
         let mut m = Memory(Vec::new());
         // (As large as the engine's: what lies in it is told from what is made for a draw by its address.)
@@ -236,7 +343,7 @@ impl Desk {
         for address in [HIGH, RESULTS] {
             space.hold(address, 1 << 16).expect("memory");
         }
-        let textures = Arc::new(Textures::new(&gpu.device).expect("textures"));
+        let textures = Arc::new(make(&gpu.device).expect("textures"));
         let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("the tables' buffer"));
         let files = Files::new(&gpu.device).expect("the books");
         let views = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
@@ -257,7 +364,7 @@ impl Desk {
         put(ctx + at::STATUS, m.take(4));
         put(ctx + at::QUAD_MASK, u64::MAX);
         let rec = Recorder::new(r.clone(), ctx, false, Arc::default()).expect("the recorder");
-        Some(Desk { gpu, r, ran, m, ctx, arena, records, rec })
+        Some(Desk { gpu, r, ran, m, ctx, arena, records, rec, _exclusive: exclusive })
     }
 
     fn set<T>(&self, at: usize, value: T) {
@@ -329,10 +436,14 @@ impl Desk {
     }
 
     fn quiet(&self) {
-        let mut said = self.gpu.complaints();
-        // (A remark on speed: the engine says what it clears a texture to when it does.)
-        said.retain(|s| !s.contains("did not pass any clear value"));
-        assert!(said.is_empty(), "{}", said.join(" | "));
+        use std::io::Write;
+        let said = self.gpu.complaints();
+        // Older fixtures create targets without an optimized clear value. Keep
+        // their existing exception visible even when libtest captures output.
+        for message in &said {
+            writeln!(std::io::stderr(), "D3D12: {message}").unwrap();
+        }
+        assert!(said.iter().all(|s| s.contains("did not pass any clear value")), "{}", said.join(" | "));
         assert!(self.r.whys.lock().unwrap().is_empty(), "{}", self.r.line());
     }
 }
@@ -744,6 +855,267 @@ fn drawing(topology: u32, pixel: u64, writes: bool) -> Object {
     }
 }
 
+/// Two graphics PSOs share a signature. A third adds a descriptor after
+/// the existing parameters, so unchanged words and handles must be rebound.
+fn state_fixture() -> Option<(Desk, [usize; 3], [usize; 2])> {
+    let vs = compiled("vs_6_0", PLACES)?;
+    let ps = compiled("ps_6_0", "
+        Buffer<float4> src : register(t0, space2);
+        float4 main(float4 at : SV_Position, float4 colour : TEXCOORD0) : SV_Target { return colour + src[0]; }")?;
+    let cs = compiled("cs_6_0", "
+        cbuffer W : register(b0) { uint step; };
+        Buffer<float4> src : register(t0, space2);
+        RWByteAddressBuffer o : register(u4, space1);
+        [numthreads(1,1,1)] void main() { o.InterlockedAdd(0, step + uint(src[0].x)); }")?;
+    let words = vec![[0, u32::from(CONSTANTS), FROM_CONSTANTS, 0]];
+    let mut programs = vec![(0x51, 1, 0, Data { words: words.clone(), ..Data::of(VERTEX) }.written(), vs)];
+    for i in 0..2 {
+        let srvs: Vec<_> = (0..=i).map(|n| [n, u32::from(TABLE_A), n, 10]).collect();
+        let pixel = Data { srvs: srvs.clone(), ..Data::of(PIXEL) };
+        let compute = Data { words: words.clone(), srvs, roots: [vec![], vec![], vec![ROOT_UAV]], ..Data::of(COMPUTE) };
+        programs.push((0x52 + u64::from(i), 2, 0, pixel.written(), ps.clone()));
+        programs.push((0x54 + u64::from(i), 3, 0, compute.written(), cs.clone()));
+    }
+    let objects = [
+        drawing(3, 0x52, true), drawing(3, 0x52, false), drawing(3, 0x53, true),
+        Object { programs: vec![(5, 0x54)], parts: vec![] }, Object { programs: vec![(5, 0x55)], parts: vec![] },
+    ];
+    // SAFETY: no engine TLS here. Both clears use the production zero fallback.
+    let mut d = Desk::with_textures("state", &programs, &objects, |device| unsafe { Textures::with_trackers(device, 0) })?;
+    let table = d.layout(2, &[(2, 0), (4, 1)], &[], &[]);
+    let layout = d.m.take(0x90);
+    put(layout + 0x30, table);
+    put(layout + 0x50, [TABLE_A, 0xff, 0xff, 0xff]);
+    put(layout + 0x56, [CONSTANTS, 1]);
+    d.set(at::LAYOUT, layout);
+    let graphics = [1usize, 2, 3].map(|object| {
+        let p = d.m.take(0x40);
+        put(p + 0x1d, 0x80u8);
+        put(p + 0x38, object);
+        p
+    });
+    let compute = [4usize, 5].map(|object| {
+        let p = d.m.take(0x130);
+        put(p + 0xe8, table);
+        put(p + 0x108, [TABLE_A, 0xff, 0xff, 0xff]);
+        put(p + 0x10e, [CONSTANTS, 1]);
+        put(p + 0x112, [ROOT_UAV, 1]);
+        put(p + 0x120, object);
+        p
+    });
+    persistent(&d);
+    d.bind(0, 2, d.record(9));
+    d.bind(0, 4, d.record(10));
+    d.write(HIGH + 0x300, &[1f32.to_bits(), 0, 0, 0]);
+    d.write(HIGH + 0x400, &[2f32.to_bits(), 0, 0, 0]);
+    d.write(RESULTS, &[0]);
+    d.set(Pipe::Compute.values().1, 3u32);
+    d.set(Pipe::Compute.values().3, RESULTS);
+    d.set(at::PROGRAM, compute[0]);
+    d.set(at::PIPELINE, graphics[0]);
+    let (colour, target, _) = d.texture(28, TARGET, 1, false, 0);
+    let (depth, z, _) = d.texture(40, DEPTH, 1, false, 0);
+    let onto = d.onto(colour, target, false, None);
+    let deep = d.onto(depth, z, true, None);
+    d.set(at::TARGETS, onto);
+    d.set(at::TARGET_COUNT, 1u32);
+    d.set(at::DEPTH, deep);
+    let tracker = d.m.take(0x200);
+    put(d.r.engine.trackers, d.m.of([tracker]));
+    d.set(at::VIEWPORT, [0f32, 0.0, 8.0, 8.0, 0.0, 1.0]);
+    d.set(at::SCISSOR, [0i32, 0, 8, 8]);
+    d.set(at::TOPOLOGY, 4u8);
+    let positions = d.bytes_object(HIGH, 3, 8);
+    let colours = d.bytes_object(HIGH + 0x100, 4, 16);
+    let indices = d.bytes_object(HIGH + 0x200, 3, 2);
+    d.write(HIGH + 16, &[-1f32, 1.0, -1.0, -1.0, 1.0, 1.0].map(f32::to_bits));
+    d.write(HIGH + 0x110, &[0; 16]);
+    d.write(HIGH + 0x210, &[1 << 16, 2]);
+    d.set(at::VERTEX, [positions, colours]);
+    d.set(at::VERTEX_COUNT, 2u32);
+    d.set(at::VERTEX_PLACE, [8u64, 16]);
+    d.set(at::INDEX, indices);
+    Some((d, graphics, compute))
+}
+
+const DRAW_STATE: &[&str] = &[
+    "OMSetRenderTargets", "RSSetViewports", "RSSetScissorRects", "OMSetBlendFactor", "OMSetStencilRef", "OMSetDepthBounds",
+    "IASetVertexBuffers", "IASetPrimitiveTopology", "IASetIndexBuffer", "SetPipelineState", "SetGraphicsRootSignature",
+    "SetGraphicsRoot32BitConstants", "SetGraphicsRootDescriptorTable",
+];
+const DISPATCH_STATE: &[&str] = &[
+    "SetPipelineState", "SetComputeRootSignature", "SetComputeRootUnorderedAccessView", "SetComputeRootDescriptorTable", "SetComputeRoot32BitConstants",
+];
+
+fn draw_state(d: &mut Desk) -> Vec<&'static str> {
+    // SAFETY: the fixture owns all resources and the context on this thread.
+    setters(|| unsafe { d.rec.draw(Work::Indices { count: 3, instances: 1, first: 0, base: 0 }) })
+}
+
+fn dispatch_state(d: &mut Desk) -> Vec<&'static str> {
+    // SAFETY: the fixture owns all resources and the context on this thread.
+    setters(|| unsafe { d.rec.dispatch([1; 3], None) })
+}
+
+#[test]
+fn signature_reset_invalidates_every_root_slot_without_a_sentinel_value() {
+    let mut set = Set::default();
+    for signature in [1, 2, 1] {
+        set.anew(signature);
+        assert_eq!((set.bound_mask, set.src_mask, set.cbv_mask), (0, 0, 0));
+        for param in 0..64 {
+            let value = if param == 63 { u64::MAX } else { u64::from(param) << 8 };
+            assert!(set.changed(param, value));
+            assert!(!set.changed(param, value));
+            set.remember(param, 5, param, 16, 0);
+        }
+        assert_eq!((set.bound_mask, set.src_mask), (u64::MAX, u64::MAX));
+        assert_eq!(set.block(0, &[0, 0x8000_0000]), Some((0, false)));
+        assert_eq!(set.block(0, &[0, 0x8000_0000]), Some((0, true)));
+    }
+}
+
+/// What the engine draws and computes is named in front of it with its program, once where the same follows itself, whichever way it is recorded
+/// ([`trail`]).
+#[test]
+fn draws_and_dispatches_are_named_for_the_end_of_the_log() {
+    use super::super::smooth::tests::available;
+    let Some((mut d, graphics, compute)) = available(state_fixture()) else { return };
+    trail::start(&d.gpu.device);
+    d.rec.dedup = true;
+    for opt2 in [true, false] {
+        d.rec.opt2 = opt2;
+        let told = trail::tests::pieces(|| {
+            draw_state(&mut d);
+            draw_state(&mut d);
+            dispatch_state(&mut d);
+            dispatch_state(&mut d);
+            d.set(at::PROGRAM, compute[1]);
+            dispatch_state(&mut d);
+            // (The same pipeline as before is still set: named all the same.)
+            draw_state(&mut d);
+            d.set(at::PIPELINE, graphics[2]);
+            draw_state(&mut d);
+            d.rec.end();
+        });
+        let work: Vec<&str> = told.iter().map(String::as_str).filter(|p| p.starts_with("draw") || p.starts_with("dispatch")).collect();
+        assert_eq!(
+            work,
+            ["draw 0000000000000052", "dispatch 0000000000000054", "dispatch 0000000000000055", "draw 0000000000000052", "draw 0000000000000053"],
+            "{told:?}"
+        );
+        assert_eq!(told.last().map(String::as_str), Some("back to the layouts between lists"));
+        d.set(at::PROGRAM, compute[0]);
+        d.set(at::PIPELINE, graphics[0]);
+    }
+    d.quiet();
+}
+
+#[test]
+fn state_dedup_tracks_live_values_signatures_and_list_boundaries() {
+    use super::super::smooth::tests::{available, clean};
+    let Some((mut d, graphics, compute)) = available(state_fixture()) else { return };
+    d.rec.dedup = true;
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    assert!(draw_state(&mut d).is_empty());
+    d.set(at::PIPELINE, graphics[1]);
+    assert_eq!(draw_state(&mut d), ["SetPipelineState"]);
+    d.set(at::PIPELINE, graphics[2]);
+    assert_eq!(draw_state(&mut d), [
+        "SetPipelineState", "SetGraphicsRootSignature", "SetGraphicsRoot32BitConstants",
+        "SetGraphicsRootDescriptorTable", "SetGraphicsRootDescriptorTable",
+    ]);
+    d.set(at::PIPELINE, graphics[0]);
+    assert_eq!(draw_state(&mut d), &DRAW_STATE[9..]);
+    // Equal as floats, different bits. The effective scissor is still the same.
+    d.set(at::VIEWPORT, -0.0f32);
+    d.set(at::SCISSOR, [0i32, 0, 32, 32]);
+    d.set(at::BLEND_FACTOR, -0.0f32);
+    d.set(at::STENCIL, 7u32);
+    d.set(Pipe::Graphics.values().1, -0.0f32);
+    assert_eq!(draw_state(&mut d), ["RSSetViewports", "OMSetBlendFactor", "OMSetStencilRef", "SetGraphicsRoot32BitConstants"]);
+    d.set(at::STENCIL, 0x107u32);
+    d.set(at::SCISSOR, [0i32, 0, 4, 4]);
+    d.set(at::VERTEX_PLACE + 8, (16u64 << 32) | 16);
+    d.set(at::TOPOLOGY, 5u8);
+    let index = ctx!(d.rec, at::INDEX, usize);
+    put(index + 8, 4u32);
+    assert_eq!(draw_state(&mut d), ["RSSetScissorRects", "IASetVertexBuffers", "IASetPrimitiveTopology", "IASetIndexBuffer"]);
+    assert!(draw_state(&mut d).is_empty());
+    d.set(at::DEPTH_STATE, 1u16);
+    d.set(at::DEPTH_BOUNDS, [0.25f32, 1.0]);
+    assert_eq!(draw_state(&mut d), ["OMSetDepthBounds"]);
+    d.bind(0, 2, d.record(10));
+    d.raise(engine::table_bits(0));
+    assert_eq!(draw_state(&mut d), ["SetGraphicsRootDescriptorTable"]);
+    assert_eq!(dispatch_state(&mut d), DISPATCH_STATE);
+    assert!(dispatch_state(&mut d).is_empty());
+    d.set(Pipe::Compute.values().1, 4u32);
+    assert_eq!(dispatch_state(&mut d), ["SetComputeRoot32BitConstants"]);
+    d.set(at::PROGRAM, compute[1]);
+    assert_eq!(dispatch_state(&mut d), [
+        "SetPipelineState", "SetComputeRootSignature", "SetComputeRootUnorderedAccessView",
+        "SetComputeRootDescriptorTable", "SetComputeRootDescriptorTable", "SetComputeRoot32BitConstants",
+    ]);
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    d.rec.split();
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    let readback = super::super::testgpu::committed(&d.gpu.device, D3D12_HEAP_TYPE_READBACK, 4, D3D12_RESOURCE_FLAG_NONE);
+    let (buffer, offset) = d.r.space.place(RESULTS).unwrap();
+    // SAFETY: an isolated external pass can replace the heaps on its own list.
+    // Both buffers live until AtOnce completes the four-byte copy.
+    assert!(unsafe {
+        d.rec.aside(&[], |list| {
+            list.SetDescriptorHeaps(&[]);
+            list.CopyBufferRegion(&readback, 0, buffer, offset, 4);
+        })
+    });
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    // The callback can consume its own bit. Its presence before the call
+    // still invalidates every shadow on this list.
+    extern "system" fn consume(ctx: usize, bits: u64, data: usize) {
+        put(ctx + at::DRAW_BITS, bits & !engine::CALL_BACK);
+        put(data, true);
+    }
+    let called = d.m.of(false);
+    d.set(at::CALLBACK, consume as *const () as usize);
+    d.set(at::CALLBACK_DATA, called);
+    d.raise(engine::CALL_BACK);
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    assert!(peek::<bool>(called));
+    d.set(at::CALLBACK, 0usize);
+    // SAFETY: both targets have a live zero clear tracker.
+    unsafe { d.rec.clear(1, true, false) };
+    // Another clear also needs current descriptors before any intervening draw.
+    assert_eq!(setters(|| unsafe { d.rec.clear(1, false, false) }), ["OMSetRenderTargets"]);
+    assert_eq!(draw_state(&mut d), DRAW_STATE);
+    assert_eq!(d.results(1), [5 + 5 + 6 + 6]);
+    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.dispatches), d.count(|c| &c.left_out)), (15, 4, 0));
+    clean(&d.gpu);
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+}
+
+#[test]
+fn state_dedup_zero_replays_every_setter_and_keeps_every_call() {
+    use super::super::smooth::tests::{available, clean};
+    let Some((mut d, _, _)) = available(state_fixture()) else { return };
+    let option = std::env::var("LARP_PC_RECORDER_STATE_DEDUP").ok();
+    assert_eq!(d.rec.dedup, super::super::dlss_inputs::unless_off(option.as_deref()));
+    assert!(super::super::dlss_inputs::unless_off(None));
+    // Exercise the same parser without mutating the process environment of other tests.
+    d.rec.dedup = super::super::dlss_inputs::unless_off(Some("0"));
+    for _ in 0..3 {
+        assert_eq!(draw_state(&mut d), DRAW_STATE);
+    }
+    for _ in 0..3 {
+        assert_eq!(dispatch_state(&mut d), DISPATCH_STATE);
+    }
+    assert_eq!(d.results(1), [12]);
+    assert_eq!((d.count(|c| &c.draws), d.count(|c| &c.dispatches), d.count(|c| &c.left_out)), (3, 3, 0));
+    clean(&d.gpu);
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+}
+
 /// Draws of every kind into one picture, read by a dispatch after a barrier of the engine's.
 #[test]
 fn draws_of_every_kind_make_the_picture_they_should() {
@@ -1058,6 +1430,59 @@ impl Desk {
     }
 }
 
+#[test]
+fn buffer_shadows_are_invalidated_by_recorded_copies_and_timestamps() {
+    let Some(mut d) = Desk::new("shadow-invalidation", &[], &[]) else { return };
+    let len = 32 << 10;
+    let address = d.m.take(len) as u64;
+    let object = d.m.take(0x48);
+    put(object + 8, len as u32);
+    put(object + 0xc, 1u16);
+    put(object + 0xe, 0x10u16);
+    put(object + 0x10, 0x8du16);
+    put(object + 0x18, address);
+    let lock = d.m.take(64);
+    put(lock, address);
+    put(lock + 0x30, object);
+    put(lock + 0x3c, 2u8);
+    let q = d.m.take(0x68);
+    put(q + 0x58, address);
+    let buffers = d.r.buffers.clone();
+    let space = d.r.space.clone();
+    let written = || space.counts.written.load(Relaxed);
+    // SAFETY: live simulated engine objects and an exclusive recorder. Desk
+    // submits synchronously before the next CPU unlock of the same bytes.
+    unsafe {
+        buffers.created(object);
+        d.write(HIGH, &[0x12345678]);
+        for clock in [false, true] {
+            buffers.unlocked(lock);
+            buffers.unlocked(lock);
+            let before = written();
+            buffers.unlocked(lock);
+            let enabled = super::super::dlss_inputs::says("LARP_PC_BUFFER_DIFF");
+            assert_eq!(written() - before, if enabled { 0 } else { len as u64 });
+            let stamp = space.stamp(address, len as u64);
+            if clock {
+                d.rec.end_time(q, 0);
+                assert_ne!(d.memory(address, 2), [0, 0]);
+            } else {
+                assert!(d.rec.begin());
+                d.rec.copy_bytes(address + 4, HIGH, 4).unwrap();
+                assert_eq!(d.memory(address, 2), [0, 0x12345678]);
+            }
+            assert_eq!(space.stamp(address, len as u64), stamp);
+            let before = written();
+            buffers.unlocked(lock);
+            assert_eq!(written() - before, len as u64);
+            assert_eq!(d.memory(address, 2), [0, 0]);
+        }
+    }
+    buffers.released(object);
+    assert!(d.r.whys.lock().unwrap().is_empty(), "{}", d.r.line());
+    assert_eq!(d.gpu.complaints(), Vec::<String>::new());
+}
+
 /// Clears, copies of every kind and queries.
 #[test]
 fn clears_copies_and_queries_do_what_the_engine_asks() {
@@ -1297,7 +1722,7 @@ fn a_copy_into_a_texture_at_home_waits_for_its_readers() {
     let to = d.end(0, texture, [0; 2], [0, 0, 0, 8, 8, 1], 0);
     // SAFETY: the context's thread. Consume any initial wait as for the draw that reads the texture.
     unsafe { assert!(d.rec.begin()) };
-    d.rec.tracker.emit_said(&d.rec.list());
+    d.rec.tracker.emit_said(&d.rec.list().expect("open copy list"));
     let before = d.rec.tracker.counts.emitted;
     d.rec.inbox.put([Said::Texture {
         sync: [0x10, 0x200], access: [0x80, 0x400], layouts: [6, 8], object, sub: [u32::MAX, 0, 0, 0, 0, 0],
@@ -1675,6 +2100,9 @@ mod structures;
 
 #[path = "estimate_tests.rs"]
 mod estimate;
+
+#[path = "smooth_hook_tests.rs"]
+mod smooth;
 
 #[path = "prove_tests.rs"]
 mod prove;

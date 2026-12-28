@@ -2,13 +2,11 @@
 //!
 //! NVIDIA's driver and Windows each keep something of every pipeline, in files that belong to the path of the program ([`files`]).
 //!
-//! Windows' has the finished code of the card ([`Place`]). Nothing else has it: neither what the driver gives us to keep nor a library of Direct3D's. A pipeline
-//! that is there takes the driver a thousandth of a second or two; one that is not up to 700, although we have kept what it gave us, and threads of its own
-//! compile on behind for a quarter of a second ([`behind`]). So that file is as good as a part of the game, and stays.
+//! Windows can keep the finished code of the card ([`Place`]). A pipeline there takes the driver a millisecond or two. Without a cache of finished code
+//! it can take up to 700 ms, even with the blob the driver gave us, and the driver's threads compile on behind ([`behind`]).
 //!
-//! The driver's own is of no use to us: without it everything goes as fast. It opens it at the first pipeline it has to compile, and reads it whole. With
-//! the one of all of the game's pipelines the game stood still for two seconds, and had 3.6 GB less memory from then on. So whoever has had them compiled
-//! deletes it ([`forget`]), and what there is of it the driver has to open while the game starts, for a program nobody needs ([`wake`]).
+//! With Windows' cache active, reading the driver's own file cost two seconds and 3.6 GB without speeding up pipeline loads. Where Windows keeps
+//! nothing, the driver's file may be the only cache of finished code. Keep it in that case, both when compiling and when playing.
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::os::windows::fs::MetadataExt;
@@ -18,20 +16,120 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{CloseHandle, FILETIME};
+use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory4};
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
 use windows::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessAffinityMask, GetThreadTimes, OpenThread, SetThreadAffinityMask, THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION,
     THREAD_SET_INFORMATION,
 };
-use windows::core::Interface;
+use windows::core::{IUnknown, Interface};
 
 use crate::d3d::err;
 
 const WAKE: &[u8] = include_bytes!("../../shaders/wake.dxil");
+const WINDOWS: &str = r"D3DSCache\";
+const NVIDIA: &str = r"NVIDIA\DXCache\";
 /// Where such files are, below the user's `AppData\Local`.
-const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", r"AMD\DxcCache\", r"Intel\ShaderCache\"];
+/// The profile's redirected cache is for diagnostics only. Only [`of_program`] identifies files for deletion.
+const FOLDERS: [&str; 6] = [NVIDIA, WINDOWS, r"AMD\DxCache\", r"AMD\DxcCache\", r"Intel\ShaderCache\", r"larp\dxcache\"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CachePolicy {
+    Auto,
+    Keep,
+    Disable,
+}
+
+impl CachePolicy {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true" | "yes" | "keep") => Self::Keep,
+            Some("0" | "off" | "false" | "no" | "disable") => Self::Disable,
+            _ => Self::Auto,
+        }
+    }
+}
+
+pub(super) fn cache_policy() -> CachePolicy {
+    CachePolicy::parse(std::env::var("LARP_PC_DRIVER_CACHE").ok().as_deref())
+}
+
+fn should_disable(policy: CachePolicy, windows_cache: bool) -> bool {
+    match policy {
+        CachePolicy::Auto => windows_cache,
+        CachePolicy::Keep => false,
+        CachePolicy::Disable => true,
+    }
+}
+
+/// Only discard the compiler's cache when the game would also switch it off.
+pub(super) fn should_forget(policy: CachePolicy, has_place: bool) -> bool {
+    should_disable(policy, has_place)
+}
+
+/// D3D12CreateDevice returns the process singleton for this LUID. Waking that
+/// device would open the driver's file before the compiler could disable it.
+fn probe_device(compiler: &ID3D12Device) -> Result<ID3D12Device, String> {
+    let mut factory: Option<ID3D12DeviceFactory> = None;
+    let mut probe: Option<ID3D12Device> = None;
+    // SAFETY: live compiler and adapter, local COM out parameters. Inherit the
+    // debug layer and other global settings without changing the singleton.
+    unsafe {
+        let luid = compiler.GetAdapterLuid();
+        let dxgi: IDXGIFactory4 = CreateDXGIFactory1().map_err(err("listing adapters for the cache probe"))?;
+        let adapter: IDXGIAdapter1 = dxgi.EnumAdapterByLuid(luid).map_err(err("the compiler's adapter"))?;
+        D3D12GetInterface(&CLSID_D3D12DeviceFactory, &mut factory).map_err(err("a device factory for the cache probe"))?;
+        let factory = factory.ok_or("no device factory for the cache probe")?;
+        factory.InitializeFromGlobalState().map_err(err("the compiler's device settings"))?;
+        factory.SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON).map_err(err("an independent cache probe"))?;
+        factory.CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut probe).map_err(err("a device for the cache probe"))?;
+        let probe = probe.ok_or("no device for the cache probe")?;
+        let identity = |d: &ID3D12Device| d.cast::<IUnknown>().map_err(err("cache probe device identity"));
+        if probe.GetAdapterLuid() != luid || identity(&probe)? == identity(compiler)? {
+            return Err("the cache probe requires a separate device on the compiler's adapter".into());
+        }
+        Ok(probe)
+    }
+}
+
+/// Only auto needs evidence before the first sampler PSO. Without a separate
+/// device (including rollback), keep the driver's cache to protect #116.
+pub(super) fn probe_cache(compiler: &ID3D12Device) -> bool {
+    probe_if(cache_policy(), super::dlss_inputs::says("LARP_PC_PREPARE_PROBE_DEV"), || {
+        let probe = probe_device(compiler)?;
+        wake(&probe)?;
+        Ok(Place::among(&files()).is_some())
+    })
+}
+
+fn probe_if(policy: CachePolicy, enabled: bool, probe: impl FnOnce() -> Result<bool, String>) -> bool {
+    policy == CachePolicy::Auto && enabled && probe().unwrap_or_else(|why| {
+        tracing::warn!(why, "PC renderer: cannot probe Windows' shader cache, keeping the driver's cache");
+        false
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    // Record identities without extending either device's lifetime.
+    pub(super) static CACHE_EVENTS: std::cell::RefCell<Vec<(&'static str, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(super) fn configure_cache(device: &ID3D12Device, windows_cache: bool) -> &'static str {
+    let policy = cache_policy();
+    #[cfg(test)]
+    CACHE_EVENTS.with_borrow_mut(|events| events.push((if should_disable(policy, windows_cache) { "disable" } else { "keep" }, device.as_raw() as usize)));
+    if should_disable(policy, windows_cache) {
+        without_its_own(device)
+    } else if policy == CachePolicy::Keep {
+        "kept (LARP_PC_DRIVER_CACHE=1)"
+    } else {
+        "kept (no Windows D3DSCache active)"
+    }
+}
 
 /// Windows lets a program switch the driver's own file off where the PC is set up for developers. What came of it, for the log.
 ///
@@ -89,6 +187,8 @@ fn now() -> u32 {
 
 /// Has the driver compile something it never saw, and says how long that took.
 pub(super) fn wake(device: &ID3D12Device) -> Result<Duration, String> {
+    #[cfg(test)]
+    CACHE_EVENTS.with_borrow_mut(|events| events.push(("wake", device.as_raw() as usize)));
     compile(device, now())
 }
 
@@ -152,11 +252,20 @@ fn compile(device: &ID3D12Device, number: u32) -> Result<Duration, String> {
     }
 }
 
+fn find_ascii(text: &[u8], part: &[u8]) -> Option<usize> {
+    text.windows(part.len()).position(|s| s.eq_ignore_ascii_case(part))
+}
+
+fn strip_prefix_ascii<'a>(name: &'a str, prefix: &str) -> Option<&'a str> {
+    let (start, rest) = name.split_at_checked(prefix.len())?;
+    start.eq_ignore_ascii_case(prefix).then_some(rest)
+}
+
 /// The part of a file's name below `AppData\Local`, if it is one of those the driver or Windows keep shaders in.
 fn of_shaders(file: &str) -> Option<&str> {
-    const LOCAL: &str = r"\AppData\Local\";
-    let name = &file[file.find(LOCAL)? + LOCAL.len()..];
-    FOLDERS.iter().any(|f| name.starts_with(f)).then_some(name)
+    const LOCAL: &[u8] = br"\AppData\Local\";
+    let name = &file[find_ascii(file.as_bytes(), LOCAL)? + LOCAL.len()..];
+    FOLDERS.iter().any(|f| strip_prefix_ascii(name, f).is_some()).then_some(name)
 }
 
 /// The files the driver and Windows keep this process' shaders in, as far as they are open now, below the user's `AppData\Local`.
@@ -185,8 +294,6 @@ pub(super) fn files() -> Vec<String> {
     all.into_iter().collect()
 }
 
-const WINDOWS: &str = r"D3DSCache\";
-
 fn number(n: &str) -> bool {
     (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -213,14 +320,22 @@ impl Place {
     }
 
     fn among_in(local: &Path, names: &[String]) -> Option<Place> {
-        let folder = names.iter().find_map(|name| name.strip_prefix(WINDOWS)?.split_once('\\')?.0.into()).filter(|name: &&str| number(name))?;
-        Self::now(local, folder)
+        names.iter().find_map(|name| {
+            let (folder, _) = strip_prefix_ascii(name, WINDOWS)?.split_once('\\')?;
+            if !number(folder) {
+                return None;
+            }
+            Self::now(local, folder)
+        })
     }
 
     fn now(local: &Path, folder: &str) -> Option<Place> {
         let all = std::fs::read_dir(local.join(WINDOWS).join(folder)).ok()?.flatten().map(|file| file.path());
         // (There is one more for Direct3D's own. Both begin with the same length.)
-        let of_card = |path: &PathBuf| path.extension().is_some_and(|e| e == "dxcache") && path.to_string_lossy().contains("_VEN_");
+        let of_card = |path: &PathBuf| {
+            path.extension().is_some_and(|e| e.as_encoded_bytes().eq_ignore_ascii_case(b"dxcache"))
+                && path.file_name().is_some_and(|name| find_ascii(name.as_encoded_bytes(), b"_VEN_").is_some())
+        };
         let file = all.filter(of_card).filter_map(|path| std::fs::metadata(path).ok()).max_by_key(std::fs::Metadata::len)?;
         Some(Place { name: folder.to_owned(), made: file.creation_time(), bytes: file.len() })
     }
@@ -330,7 +445,8 @@ pub(super) fn quiet(look: &mut dyn FnMut(Duration) -> bool) {
 
 /// What belongs to one program among the driver's own files. (Of the other makers' nobody has looked at that yet.)
 fn of_program(name: &str) -> Option<&str> {
-    name.strip_prefix(r"NVIDIA\DXCache\")?.strip_suffix(".nvph").is_some_and(number).then_some(name)
+    let (stem, extension) = strip_prefix_ascii(name, NVIDIA)?.split_once('.')?;
+    (number(stem) && extension.eq_ignore_ascii_case("nvph")).then_some(name)
 }
 
 /// Deletes what the driver kept by itself for a program that compiled everything and has ended: `names` as [`files`] said them there. How many
@@ -358,6 +474,76 @@ mod tests {
     use crate::render::testgpu::Gpu;
 
     #[test]
+    fn driver_cache_policy_defaults_to_auto_and_recognizes_overrides() {
+        assert_eq!(CachePolicy::parse(None), CachePolicy::Auto);
+        for value in ["", "auto", " AUTO ", "unknown", "2"] {
+            assert_eq!(CachePolicy::parse(Some(value)), CachePolicy::Auto, "{value:?}");
+        }
+        for value in ["1", "on", "true", "yes", "keep", " YeS ", "KEEP"] {
+            assert_eq!(CachePolicy::parse(Some(value)), CachePolicy::Keep, "{value:?}");
+        }
+        for value in ["0", "off", "false", "no", "disable", " FaLsE ", "DISABLE"] {
+            assert_eq!(CachePolicy::parse(Some(value)), CachePolicy::Disable, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn driver_cache_control_and_cleanup_agree_with_and_without_windows() {
+        use CachePolicy::{Auto, Disable, Keep};
+        for (policy, windows, expected) in [
+            (Auto, false, false),
+            (Auto, true, true),
+            (Keep, false, false),
+            (Keep, true, false),
+            (Disable, false, true),
+            (Disable, true, true),
+        ] {
+            assert_eq!(should_disable(policy, windows), expected, "{policy:?}, windows={windows}");
+            assert_eq!(should_forget(policy, windows), expected, "{policy:?}, windows={windows}");
+        }
+    }
+
+    #[test]
+    fn auto_needs_a_positive_probe_and_overrides_never_wake_the_driver() {
+        use CachePolicy::{Auto, Disable, Keep};
+        for result in [Ok(true), Ok(false), Err("independent devices unavailable".into())] {
+            let confirmed = result == Ok(true);
+            let windows = probe_if(Auto, true, || result);
+            assert_eq!(should_disable(Auto, windows), confirmed);
+            assert_eq!(should_forget(Auto, windows), confirmed);
+        }
+        for (policy, enabled) in [(Auto, false), (Keep, false), (Keep, true), (Disable, false), (Disable, true)] {
+            let windows = probe_if(policy, enabled, || panic!("unexpected probe for {policy:?}"));
+            assert_eq!(should_disable(policy, windows), policy == Disable);
+        }
+    }
+
+    #[test]
+    fn cache_probe_is_independent_on_the_compilers_adapter_with_the_same_debug_layer() {
+        // InitializeFromGlobalState must not race another test enabling the
+        // debug layer on the process singleton. Production also probes alone.
+        const CHILD: &str = "TEQUILA_TEST_PROBE_DEVICE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "render::driver::tests::cache_probe_is_independent_on_the_compilers_adapter_with_the_same_debug_layer";
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--test-threads=2"]).env(CHILD, "1").output().unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"), "{result:?}");
+            return;
+        }
+        let Some(gpu) = Gpu::get() else { return };
+        let probe = probe_device(&gpu.device).expect("independent D3D12 device");
+        // SAFETY: plain queries on two live devices.
+        assert_eq!(unsafe { probe.GetAdapterLuid() }, unsafe { gpu.device.GetAdapterLuid() });
+        assert_ne!(probe.cast::<IUnknown>().unwrap(), gpu.device.cast::<IUnknown>().unwrap());
+        assert_eq!(probe.cast::<ID3D12InfoQueue>().is_ok(), gpu.device.cast::<ID3D12InfoQueue>().is_ok());
+        wake(&probe).unwrap();
+        let _ = Place::among(&files());
+        assert_eq!(crate::d3d::tests::complaints(&probe), Vec::<String>::new());
+        drop(probe);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
     fn what_the_driver_kept_for_one_program_goes_and_nothing_else() {
         let local = crate::render::compiled::tests::folder("forget");
         let file = |name: &str| {
@@ -365,7 +551,8 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, [7; 100]).unwrap();
         };
-        let ours = [r"NVIDIA\DXCache\0002a91ab3aa6b95.nvph", r"NVIDIA\DXCache\7c2aa91a6a9d96db.nvph"];
+        let ours = [r"NVIDIA\DXCache\0002a91ab3aa6b95.nvph", r"nViDiA\dxcache\7c2aa91a6a9d96db.NvPh"];
+        let redirected = r"larp\dxcache\0002a91ab3aa6b95.nvph";
         let others = [
             r"D3DSCache\c20a976f3ebf293a\6F75932F-7DFC.dxcache-shm",
             r"NVIDIA\DXCache\7c2aa91ab3aa6b95.nvph",
@@ -374,12 +561,13 @@ mod tests {
             r"D3DSCache\loose.txt",
             r"AMD\DxCache\1234.bin",
             r"Else\1234\5.bin",
+            redirected,
         ];
         ours.iter().chain(&others).for_each(|f| file(f));
         let mut names: Vec<String> = ours.iter().chain(&others[..1]).map(|n| (*n).to_owned()).collect();
         // (Names that nobody says, and that nothing may come of.)
         names.extend([r"NVIDIA\DXCache\settings.txt", r"NVIDIA\DXCache\..\..\Else\1234", r"D3DSCache\loose.txt", r"D3DSCache\..\Else", ""].map(str::to_owned));
-        names.extend([others[5].to_owned(), others[6].to_owned(), r"D3DSCache\ffff\gone.bin".to_owned()]);
+        names.extend([others[5].to_owned(), others[6].to_owned(), r"D3DSCache\ffff\gone.bin".to_owned(), redirected.to_owned()]);
         assert_eq!(forget_in(&local, &names), 200);
         assert!(ours.iter().all(|name| !local.join(name).exists()));
         for name in others {
@@ -436,18 +624,20 @@ mod tests {
         let folder = local.join(r"D3DSCache\5b2c7ac7e4c6900b");
         std::fs::create_dir_all(&folder).unwrap();
         let file = |name: &str, bytes: usize| std::fs::write(folder.join(name), vec![1; bytes]).unwrap();
-        let names = [r"NVIDIA\DXCache\0002a91a6a9d96db.nvph", r"D3DSCache\5b2c7ac7e4c6900b\6F75_VEN_10DE&DEV_2F04.dxcache-shm"].map(str::to_owned);
+        let names = [r"NVIDIA\DXCache\0002a91a6a9d96db.nvph", r"d3dscache\5b2c7ac7e4c6900b\6F75_VEN_10DE&DEV_2F04.dxcache-shm"].map(str::to_owned);
         assert_eq!(Place::among_in(&local, &names), None, "nothing is in it");
         file("F4EB.dxcache", 4000);
         assert_eq!(Place::among_in(&local, &names), None, "the other one");
-        file("6F75_VEN_10DE&DEV_2F04.dxcache", 1000);
+        let card = "6F75_ven_10DE&DEV_2F04.DxCache";
+        file(card, 1000);
         file("6F75_VEN_10DE&DEV_2F04.dxcache-wal", 5000);
         let place = Place::among_in(&local, &names).unwrap();
+        assert_eq!(Place::among_in(&local, &[names[1].to_ascii_uppercase()]).unwrap().bytes, 1000);
         assert_eq!((&*place.name, place.bytes), ("5b2c7ac7e4c6900b", 1000));
         assert!(place.is_in(&local));
-        file("6F75_VEN_10DE&DEV_2F04.dxcache", 1200);
+        file(card, 1200);
         assert!(place.is_in(&local), "it grew");
-        file("6F75_VEN_10DE&DEV_2F04.dxcache", 900);
+        file(card, 900);
         assert!(!place.is_in(&local));
         // (Made anew, Windows gives it the time of the one before if that is only just gone.)
         let other = Place { made: place.made - 1, bytes: 900, ..place.clone() };
@@ -467,8 +657,25 @@ mod tests {
         let at = |rest: &str| format!(r"\Device\HarddiskVolume3\Users\Somebody\AppData\Local\{rest}");
         assert_eq!(of_shaders(&at(r"NVIDIA\DXCache\0002a91ab9e2d87c.nvph")), Some(r"NVIDIA\DXCache\0002a91ab9e2d87c.nvph"));
         assert_eq!(of_shaders(&at(r"D3DSCache\61e0fc577efe3f6\A.dxcache-shm")), Some(r"D3DSCache\61e0fc577efe3f6\A.dxcache-shm"));
+        assert_eq!(of_shaders(r"C:\Users\Renée\appdata\local\d3dscache\abc\A.DXCACHE"), Some(r"d3dscache\abc\A.DXCACHE"));
+        for rest in [r"nViDiA\dxCACHE\a.NVPH", r"amd\dxcache\a", r"AMD\DXCCACHE\a", r"intel\shadercache\a"] {
+            assert_eq!(of_shaders(&at(rest)), Some(rest));
+        }
         for other in [at(r"NVIDIA\Other\a.bin"), at("game.pack"), r"\Device\HarddiskVolume2\NVIDIA\DXCache\a.nvph".to_owned(), String::new()] {
             assert_eq!(of_shaders(&other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn redirected_driver_cache_is_only_reported() {
+        let standard = r"nVIDIA\DxCache\01aB.NVPH";
+        assert_eq!(of_program(standard), Some(standard));
+        for name in [r"larp\dxcache\01aB.nvph", r"LARP\DXCache\01aB.NVPH"] {
+            assert_eq!(of_shaders(&format!(r"C:\Users\Somebody\AppData\Local\{name}")), Some(name));
+            assert_eq!(of_program(name), None);
+        }
+        for name in [r"NVIDIA\DXCache\..\..\larp\dxcache\01aB.nvph", r"NVIDIA\DXCache\01aB.nvph.bak", r"NVIDIA\DXCache\xyz.nvph"] {
+            assert_eq!(of_program(name), None, "{name}");
         }
     }
 

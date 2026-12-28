@@ -21,20 +21,27 @@ macro_rules! once {
     }};
 }
 
+mod choice;
 mod counts;
 mod crew;
 mod endpoint;
 mod imports;
+mod level;
 mod memory;
 mod opus;
+mod outputs;
 mod program;
+mod proxy;
 mod record;
 mod reverb;
 mod scheduling;
 mod xma;
 
+pub use choice::{Latency, Output, Speakers, set_latency, set_mute_in_background, set_output, set_realtime, set_speakers, set_volume};
 pub use imports::imports;
+pub use level::loudness;
 pub use memory::stays;
+pub use outputs::outputs;
 
 pub use reverb::set_echo;
 
@@ -115,6 +122,8 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     // SAFETY: by contract.
     let count = unsafe { program::install(base) }?;
     tracing::info!("sound: {count} places of the game's program are ours");
+    // (So that a menu has them when it is opened.)
+    outputs();
     Ok(())
 }
 

@@ -1,5 +1,5 @@
-//! Rows of the menu's own file that another part of this program answers at once: [`crate::rows`]' ("Memory" and "Advanced"), how the F3 panel looks,
-//! and which pads are read. The menu's file keeps them, and they are said again when the program begins ([`begins`]).
+//! Live menu settings cover [`crate::rows`], the F3 panel and controller input.
+//! [`begins`] restores their saved values at startup.
 use std::collections::BTreeMap;
 
 use tequila_input::{mnk, pads, ways};
@@ -74,7 +74,7 @@ pub(crate) fn set(row: &str, value: &str) -> bool {
 /// When the program begins: what the menu's file keeps, unless a variable says otherwise.
 pub(crate) fn begins(kept: &BTreeMap<String, String>) {
     for o in super::super::extra::STARTS.iter().filter(|o| is(o.key) && !of_the_mouse(o.key)) {
-        let outside = variable(o.key).or(o.first).and_then(|name| std::env::var(name).ok()).filter(|v| !v.is_empty());
+        let outside = variable(o.key).or(o.first).map(crate::settings::variable).and_then(|name| std::env::var(name).ok()).filter(|v| !v.is_empty());
         let said = outside.is_some();
         if let Some(value) = outside.filter(|_| ways::is(o.key)) {
             ways::say(o.key, &value);
@@ -89,6 +89,36 @@ pub(crate) fn begins(kept: &BTreeMap<String, String>) {
 mod tests {
     use super::super::super::extra::STARTS;
     use super::*;
+
+    #[test]
+    fn fog_filter_is_live_and_kept_in_the_menu() {
+        use crate::panels::f1::{State, extra, file, menu, menu_path, menu_values};
+        use crate::render::smooth::tests::ONE;
+
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let key = "fog_filter";
+        let index = extra::start(key).unwrap();
+        assert_eq!(STARTS[index].first, Some("LARP_FOG_FILTER"));
+        assert!(extra::live_row(key) && super::super::ready::start(key));
+        assert_eq!(now(key), Some("0"));
+        assert!(!set(key, "2"));
+
+        let dir = std::env::temp_dir().join(format!("tequila-fog-menu-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut s = State { path: dir.join("settings.ini"), file: file::File::parse(""), opts: vec![], menu: menu::Menu::default(), live: true };
+        extra::set(&mut s, index, 1);
+        assert_eq!(now(key), Some("1"));
+        let kept = menu_values(&s.path);
+        assert_eq!(kept.get(key).map(String::as_str), Some("1"));
+        assert!(set(key, "0"));
+        begins(&kept);
+        assert_eq!(now(key), Some(if extra::fixed(index) { "0" } else { "1" }));
+        extra::set(&mut s, index, 0);
+        assert_eq!(now(key), Some("0"));
+        assert!(!menu_values(&s.path).contains_key(key));
+        std::fs::remove_file(menu_path(&s.path)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn every_value_of_such_a_row_is_one_of_its_part() {

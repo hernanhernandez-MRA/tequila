@@ -170,8 +170,9 @@ fn parse(data: &[u8]) -> Result<(Vec<Record>, usize)> {
 struct Biases {
     slopes: [f32; 4],
     clamps: [f32; 4],
-    /// The sizes of the shadow maps: the one the values are meant for, then that of each shadow quality.
-    sizes: [u32; 5],
+    /// The sizes of the shadow maps: the one the values are meant for, then that of each shadow quality, then that of Sharp Sun & Night
+    /// Shadows.
+    sizes: [u32; 6],
 }
 
 impl Biases {
@@ -200,7 +201,7 @@ impl Biases {
         let all = Biases {
             slopes: words(Self::SLOPES)?.map(f32::from_bits),
             clamps: words(Self::CLAMPS)?.map(f32::from_bits),
-            sizes: [usual as u32, a, b, c, d],
+            sizes: [usual as u32, a, b, c, d, 3072],
         };
         let sound = all.slopes.iter().chain(&all.clamps).all(|v| v.is_finite() && *v > 0.0) && all.sizes.iter().all(|s| (256..=16384).contains(s));
         if !sound {
@@ -389,7 +390,7 @@ pub(crate) fn run(out: &Path, from: Vec<PathBuf>, game: Option<PathBuf>, against
 mod tests {
     use super::*;
 
-    const BIASES: Biases = Biases { slopes: [1.0, 2.0, 3.0, 3.0], clamps: [0.5, 0.25, 0.5, 0.75], sizes: [1024, 1536, 1280, 2048, 4096] };
+    const BIASES: Biases = Biases { slopes: [1.0, 2.0, 3.0, 3.0], clamps: [0.5, 0.25, 0.5, 0.75], sizes: [1024, 1536, 1280, 2048, 4096, 3072] };
 
     /// A vertex pipeline with a blend state of `tail` bytes behind it, all padding filled with `pad`.
     fn words(hash: u64, bias: [u32; 2], pad: u8, tail: usize) -> Vec<u8> {
@@ -448,7 +449,7 @@ mod tests {
         assert_eq!(BIASES.of(1, 3), [0.125f32, 1.0].map(f32::to_bits));
         let new = other_sizes(&all, &BIASES);
         let biases: Vec<_> = new.iter().map(|r| r.bias().unwrap().1).collect();
-        assert_eq!(biases, [0, 1, 2, 4].map(|size| BIASES.of(1, size)));
+        assert_eq!(biases, [0, 1, 2, 4, 5].map(|size| BIASES.of(1, size)));
         assert!(new.iter().all(|r| r.programs() == all[0].programs()));
     }
 
@@ -496,10 +497,14 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// (And has those met since the list was made, `more.pipelines`: `build.rs` puts them in.)
     #[test]
     fn the_list_this_build_carries_is_clean() {
+        let more = clean(include_bytes!("more.pipelines")).unwrap();
+        assert!(more.len() > 600);
         if let Some(given) = crate::native::given_list().unwrap() {
-            assert!(!clean(&given).unwrap().is_empty());
+            let given: HashSet<Record> = clean(&given).unwrap().into_iter().collect();
+            assert!(given.len() > more.len() && more.iter().all(|record| given.contains(record)));
         }
     }
 

@@ -26,25 +26,35 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[path = "panel.rs"]
 mod panel_tests;
 
-/// The panel's size: off, simple (FPS, frame time, 1% low), or full.
+/// The panel's size: off, mini (the thin [`super::minibar`]), simple (the small card), or full.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
-    Simple = 1,
-    Full = 2,
+    Mini = 1,
+    Simple = 2,
+    Full = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
-            1 => Size::Simple,
-            2 => Size::Full,
-            _ => Size::Off,
+        if super::minibar::wanted() && !super::legacy_menu_forced() {
+            match n % 4 {
+                1 => Size::Mini,
+                2 => Size::Simple,
+                3 => Size::Full,
+                _ => Size::Off,
+            }
+        } else {
+            match n % 3 {
+                1 => Size::Simple,
+                2 => Size::Full,
+                _ => Size::Off,
+            }
         }
     }
 }
 
-/// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Simple -> Full -> Off);
+/// Presses of F9 so far (`Size::of(TOGGLES)` cycles Off -> Mini -> Simple -> Full -> Off);
 /// [`UNREAD`] until the environment was read.
 static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
@@ -55,31 +65,38 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
-        "mini" | "small" | "simple" => Size::Simple,
-        _ => Size::Full,
+    let has_mini = super::minibar::wanted() && !super::legacy_menu_forced();
+    let start: u32 = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "off" => 0,
+        "mini" => 1,
+        "small" | "simple" => if has_mini { 2 } else { 1 },
+        _ => if has_mini { 3 } else { 2 },
     };
-    let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
+    let _ = TOGGLES.compare_exchange(UNREAD, start, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
 
-/// Whether the panel shows (simple or full).
+/// Whether what shows at `size` is the thin strip.
+fn is_mini(size: Size) -> bool {
+    size == Size::Mini && super::minibar::wanted() && !super::legacy_menu_forced()
+}
+
+/// Whether the panel shows (mini, simple or full).
 pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
 
 /// Whether the panel as it shows now names `d`: problems, the simple one only
-/// those of memory.
+/// those of memory. The strip has no room for words: the advisor's own alert says them.
 pub(super) fn names(d: &super::advisor::Diagnosis) -> bool {
     match Size::of(toggles()) {
-        Size::Off => false,
+        Size::Off | Size::Mini => false,
         Size::Simple => d.is_memory(),
         Size::Full => d.is_problem(),
     }
 }
 
-/// Cycles the performance overlay: Off -> Simple -> Full -> Off.
+/// Cycles the performance overlay: Off -> mini bar -> small card -> Full -> Off.
 pub fn toggle() {
     toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
@@ -94,8 +111,8 @@ pub fn toggle() {
             LATEST_RATE.store(0, Ordering::Relaxed);
             super::hide_corner();
         }
-        Size::Simple | Size::Full => {
-            // Preserve collected frame history when switching Simple -> Full
+        Size::Mini | Size::Simple | Size::Full => {
+            // Preserve collected frame history when switching Mini -> Simple -> Full
             // and force an immediate redraw on the next frame.
             if let Some(s) = held.as_mut() {
                 s.switch_session(next);
@@ -204,10 +221,177 @@ fn thread_sample_matches_the_process_id_and_stays_within_its_record() {
 
 type CpuPercentages = (f32, f32, Option<f32>);
 
+/// Applies a PDH `% Processor Utility` reading to the raw `GetSystemTimes`
+/// `(raw_own, raw_pc)` percentages. Falls back to `(raw_own, raw_pc)` when PDH
+/// is unavailable or non-finite, clamps `pc` to `0.0..=100.0`, and scales `own`
+/// by the same utility ratio when `raw_pc > 1.0` (clamped `<= pc`).
+fn apply_cpu_utility(raw_own: f32, raw_pc: f32, pdh_utility: Option<f32>) -> (f32, f32) {
+    let Some(util) = pdh_utility.filter(|v| v.is_finite()) else {
+        return (raw_own.clamp(0.0, 100.0), raw_pc.clamp(0.0, 100.0));
+    };
+    let pc = util.clamp(0.0, 100.0);
+    let own = if raw_pc > 1.0 {
+        (raw_own * (pc / raw_pc)).clamp(0.0, pc)
+    } else {
+        raw_own.clamp(0.0, pc)
+    };
+    (own, pc)
+}
+
+#[cfg(test)]
+#[test]
+fn apply_cpu_utility_scales_and_clamps_correctly() {
+    // Fallback when PDH unavailable or NaN.
+    assert_eq!(apply_cpu_utility(20.0, 40.0, None), (20.0, 40.0));
+    assert_eq!(apply_cpu_utility(20.0, 40.0, Some(f32::NAN)), (20.0, 40.0));
+    // Normal scaling with utility > raw_pc (e.g., turbo boost).
+    assert_eq!(apply_cpu_utility(20.0, 40.0, Some(50.0)), (25.0, 50.0));
+    // Utility clamped at 100%.
+    assert_eq!(apply_cpu_utility(40.0, 50.0, Some(125.0)), (80.0, 100.0));
+    // Negative utility clamped to 0%.
+    assert_eq!(apply_cpu_utility(10.0, 20.0, Some(-5.0)), (0.0, 0.0));
+    // Small raw_pc (<= 1.0) avoids ratio blow-up while clamping own <= pc.
+    assert_eq!(apply_cpu_utility(0.4, 0.5, Some(0.8)), (0.4, 0.8));
+    assert_eq!(apply_cpu_utility(0.8, 0.5, Some(0.2)), (0.2, 0.2));
+}
+
+/// The live counter, where this PC has it: a finite percentage in range.
+/// A PC without the counter is no failure ([`apply_cpu_utility`] falls back).
+#[cfg(all(test, windows))]
+#[test]
+fn pdh_utility_samples_stay_in_range() {
+    let Some(mut utility) = pdh::PdhUtility::open() else {
+        println!("no processor utility counter on this PC");
+        return;
+    };
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let sample = utility.sample();
+    println!("processor utility: {sample:?}");
+    assert!(sample.is_none_or(|v| v.is_finite() && (0.0..=100.0).contains(&v)));
+}
+
+/// `% Processor Utility`, the counter Task Manager shows. `pdh.dll` is
+/// loaded when first needed, so a PC without it only loses this figure.
+#[cfg(windows)]
+mod pdh {
+    use std::ffi::c_void;
+
+    type Proc = unsafe extern "system" fn() -> isize;
+
+    // Declared here as the native overlay crate, which compiles this file
+    // too, does not enable `windows-sys`'s `Win32_System_LibraryLoader`.
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> Option<Proc>;
+    }
+
+    const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+    const PDH_CSTATUS_VALID_DATA: u32 = 0x0000_0000;
+    const PDH_CSTATUS_NEW_DATA: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct PdhFmtCounterValueDouble {
+        c_status: u32,
+        double_value: f64,
+    }
+
+    type PdhOpenQueryW = unsafe extern "system" fn(*const u16, usize, *mut *mut c_void) -> i32;
+    type PdhAddEnglishCounterW = unsafe extern "system" fn(*mut c_void, *const u16, usize, *mut *mut c_void) -> i32;
+    type PdhCollectQueryData = unsafe extern "system" fn(*mut c_void) -> i32;
+    type PdhGetFormattedCounterValue =
+        unsafe extern "system" fn(*mut c_void, u32, *mut u32, *mut PdhFmtCounterValueDouble) -> i32;
+    type PdhCloseQuery = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    pub(super) struct PdhUtility {
+        query: *mut c_void,
+        counter: *mut c_void,
+        collect: PdhCollectQueryData,
+        get_value: PdhGetFormattedCounterValue,
+        close: PdhCloseQuery,
+    }
+
+    // SAFETY: PDH handles are not tied to a thread, and `cpu_percent` only
+    // reaches them behind its `PDH` mutex.
+    unsafe impl Send for PdhUtility {}
+
+    impl Drop for PdhUtility {
+        fn drop(&mut self) {
+            if !self.query.is_null() {
+                // SAFETY: `self.query` was created by `PdhOpenQueryW` and has not been closed.
+                unsafe { (self.close)(self.query) };
+            }
+        }
+    }
+
+    impl PdhUtility {
+        pub(super) fn open() -> Option<Self> {
+            fn wide(s: &str) -> Vec<u16> {
+                s.encode_utf16().chain(std::iter::once(0)).collect()
+            }
+            let dll = wide("pdh.dll");
+            let path = wide(r"\Processor Information(_Total)\% Processor Utility");
+            // SAFETY: dynamic lookup of standard PDH entry points in `pdh.dll`.
+            unsafe {
+                let module = LoadLibraryW(dll.as_ptr());
+                if module.is_null() {
+                    return None;
+                }
+                let open_query: PdhOpenQueryW =
+                    std::mem::transmute::<Proc, PdhOpenQueryW>(GetProcAddress(module, c"PdhOpenQueryW".as_ptr().cast())?);
+                let add_counter: PdhAddEnglishCounterW =
+                    std::mem::transmute::<Proc, PdhAddEnglishCounterW>(GetProcAddress(module, c"PdhAddEnglishCounterW".as_ptr().cast())?);
+                let collect: PdhCollectQueryData =
+                    std::mem::transmute::<Proc, PdhCollectQueryData>(GetProcAddress(module, c"PdhCollectQueryData".as_ptr().cast())?);
+                let get_value: PdhGetFormattedCounterValue =
+                    std::mem::transmute::<Proc, PdhGetFormattedCounterValue>(GetProcAddress(module, c"PdhGetFormattedCounterValue".as_ptr().cast())?);
+                let close: PdhCloseQuery =
+                    std::mem::transmute::<Proc, PdhCloseQuery>(GetProcAddress(module, c"PdhCloseQuery".as_ptr().cast())?);
+
+                let mut query: *mut c_void = std::ptr::null_mut();
+                if open_query(std::ptr::null(), 0, &mut query) != 0 || query.is_null() {
+                    return None;
+                }
+                let mut counter: *mut c_void = std::ptr::null_mut();
+                if add_counter(query, path.as_ptr(), 0, &mut counter) != 0 || counter.is_null() {
+                    close(query);
+                    return None;
+                }
+                // Prime the query so the next 1-second tick yields a valid rate.
+                if collect(query) != 0 {
+                    close(query);
+                    return None;
+                }
+                Some(Self { query, counter, collect, get_value, close })
+            }
+        }
+
+        pub(super) fn sample(&mut self) -> Option<f32> {
+            // SAFETY: valid query and counter handles owned by `self`.
+            unsafe {
+                if (self.collect)(self.query) != 0 {
+                    return None;
+                }
+                let mut val = PdhFmtCounterValueDouble { c_status: 0, double_value: 0.0 };
+                if (self.get_value)(self.counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut val) != 0 {
+                    return None;
+                }
+                if !matches!(val.c_status, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA)
+                    || !val.double_value.is_finite()
+                {
+                    return None;
+                }
+                Some((val.double_value as f32).clamp(0.0, 100.0))
+            }
+        }
+    }
+}
+
 /// CPU use over the last second or more: this process's and the whole PC's,
 /// in percent of all the PC's logical processors, and the busiest thread of
 /// this process, in percent of one processor (near 100% that thread is what
-/// holds the frame rate back). `None` until two readings a second apart.
+/// holds the frame rate back). The first two are scaled to the processor
+/// utility Task Manager shows, where the PC says it. `None` until two readings a second apart.
 /// The thread percentage needs at least one thread common to both readings.
 fn cpu_percent() -> Option<CpuPercentages> {
     use std::sync::Mutex;
@@ -225,6 +409,8 @@ fn cpu_percent() -> Option<CpuPercentages> {
     /// The last reading, the figures of the last full second, and each
     /// thread's kernel + user time at the last reading.
     static LAST: Mutex<(Option<Reading>, Option<CpuPercentages>, Vec<(u32, u64)>)> = Mutex::new((None, None, Vec::new()));
+    #[cfg(windows)]
+    static PDH: Mutex<Option<Option<pdh::PdhUtility>>> = Mutex::new(None);
 
     /// Each thread of this process: its id and kernel + user time (100 ns units).
     /// Uses `NtQuerySystemInformation(SystemProcessInformation)` directly instead
@@ -311,27 +497,41 @@ fn cpu_percent() -> Option<CpuPercentages> {
 
     let mut last = LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = read()?;
+    #[cfg(windows)]
+    let sample_pdh = || {
+        let mut guard = PDH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.get_or_insert_with(pdh::PdhUtility::open).as_mut().and_then(pdh::PdhUtility::sample)
+    };
+    #[cfg(not(windows))]
+    let sample_pdh = || None;
     match last.0 {
         Some(before) if now.at.duration_since(before.at).as_secs_f32() >= 1.0 => {
             let total = now.total.saturating_sub(before.total);
             let wall = now.at.duration_since(before.at).as_secs_f64() * 1e7;
             let threads = threads();
+            let pdh_utility = sample_pdh();
             if total > 0 {
                 let busy = total.saturating_sub(now.idle.saturating_sub(before.idle));
                 let process = now.process.saturating_sub(before.process);
                 let pct = |part: u64| (part as f64 * 100.0 / total as f64).clamp(0.0, 100.0) as f32;
+                let (own, pc) = apply_cpu_utility(pct(process), pct(busy), pdh_utility);
                 let busiest = threads
                     .iter()
                     .filter_map(|&(id, t)| last.2.iter().find(|p| p.0 == id).map(|p| t.saturating_sub(p.1)))
                     .max();
                 let one_core = busiest.map(|t| (t as f64 * 100.0 / wall).clamp(0.0, 100.0) as f32);
-                last.1 = Some((pct(process), pct(busy), one_core));
+                last.1 = Some((own, pc, one_core));
             }
             last.0 = Some(now);
             last.2 = threads;
         }
         Some(_) => {}
         None => {
+            #[cfg(windows)]
+            {
+                let mut guard = PDH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.get_or_insert_with(pdh::PdhUtility::open);
+            }
             last.0 = Some(now);
             last.2 = threads();
         }
@@ -436,7 +636,7 @@ mod sampler {
     };
     use super::super::{
         Band, CornerOutput, Panel, Place as OverlayPlace, Prepared, Row, Span, Tone,
-        legacy_menu_forced, mark_shown, prepare_corner, prepare_corner_tequila,
+        legacy_menu_forced, mark_shown, minibar, prepare_corner, prepare_corner_tequila,
     };
     use crate::console::Console;
     use crate::hostmem::{self, NoPoolHint, Place, Pool};
@@ -645,6 +845,8 @@ mod sampler {
     fn draw_panels() {
         let mut legacy_panel: Option<(u32, Panel)> = None;
         let mut tequila_snap: Option<(u32, PerfSnapshot)> = None;
+        // What the strip that is up says, and for which output.
+        let mut strip: Option<(u32, CornerOutput, minibar::Key)> = None;
         loop {
             let (session, output, figures) = {
                 let work = WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -673,6 +875,14 @@ mod sampler {
                     if *made_for != session {
                         return None;
                     }
+                    let says = (snap.mode == HudMode::Mini).then(|| (session, out, minibar::key(snap)));
+                    if says.is_some() && says == strip {
+                        let up = WORK.lock().unwrap_or_else(|e| e.into_inner()).drawn.clone();
+                        if up.is_some() {
+                            return up;
+                        }
+                    }
+                    strip = says;
                     prepare_corner_tequila(snap, out)
                 }
             }));
@@ -1022,7 +1232,7 @@ mod sampler {
                 rows.push(line("Render", format!("{rw}x{rh} > {ow}x{oh}"), Tone::Value));
             }
             let limiter = super::super::advisor::panel_diagnosis();
-            if Size::of(self.toggles) == Size::Simple {
+            if matches!(Size::of(self.toggles), Size::Mini | Size::Simple) {
                 if let Some([one, _, _]) = super::frame_lows(self.lows.iter().copied()) {
                     rows.push(line("1% low", rate_and_time(one), Tone::Value));
                 } else {
@@ -1131,6 +1341,7 @@ mod sampler {
         fn snapshot(&self) -> PerfSnapshot {
             let mode = match Size::of(self.toggles) {
                 Size::Full => HudMode::Full,
+                size if super::is_mini(size) => HudMode::Mini,
                 _ => HudMode::Simple,
             };
 
@@ -1241,7 +1452,7 @@ mod sampler {
             };
 
             // RAM & VRAM.
-            let (ram_used_gb, ram_free_gb) = if mode == HudMode::Full {
+            let (ram_used_gb, ram_free_gb) = if mode != HudMode::Simple {
                 (
                     Some(gb(crate::host::private_resident()) as f32),
                     crate::host::available_physical_ram().map(|b| gb(b) as f32),
@@ -1622,6 +1833,14 @@ mod sampler {
         }
 
         #[test]
+        fn f9_goes_from_nothing_to_the_strip_to_small_to_all_and_back() {
+            let cycle: Vec<_> = (0..9).map(Size::of).collect();
+            use Size::{Full, Mini, Off, Simple};
+            assert_eq!(cycle, [Off, Mini, Simple, Full, Off, Mini, Simple, Full, Off]);
+            assert_eq!([Off, Mini, Simple, Full].map(super::super::is_mini), [false, true, false, false]);
+        }
+
+        #[test]
         fn tequila_snapshot_captures_headline_rate_lows_jitter_and_mode() {
             let t0 = Instant::now();
             let mut s = Sampler::new(Size::Full as u32, t0);
@@ -1643,11 +1862,16 @@ mod sampler {
             assert!(snap.low_1pct_ms.unwrap() >= 20.0);
             assert_eq!(snap.frame_times_ms.len(), 150);
 
+            s.switch_session(Size::Mini as u32);
+            let mini = s.snapshot();
+            assert_eq!(mini.mode, HudMode::Mini);
+            assert!(mini.framewarp.is_none());
+            assert!(mini.ram_used_gb.is_some());
+
             s.switch_session(Size::Simple as u32);
             let simple = s.snapshot();
             assert_eq!(simple.mode, HudMode::Simple);
             assert!(simple.framewarp.is_none());
-            assert!(simple.ram_used_gb.is_none());
         }
     }
 }

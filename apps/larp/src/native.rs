@@ -238,6 +238,16 @@ const PROGRAMS: u64 = 512 << 20;
 const SPARE: u64 = 4 << 30;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Puts Microsoft's Direct3D runtime beside `tequila.exe` where it is missing ([`parts::own_runtime`]). What goes wrong is said, and Windows decides.
+pub(crate) fn own_runtime() {
+    let beside = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+    match beside.as_deref().map(parts::own_runtime) {
+        Some(Ok(true)) => tracing::info!("Direct3D: D3D12\\D3D12Core.dll was missing beside tequila.exe, or another version, and is there now"),
+        Some(Err(why)) => tracing::warn!("Direct3D: D3D12\\D3D12Core.dll beside tequila.exe: {why:#}"),
+        _ => {}
+    }
+}
+
 /// What `tequila run` was given.
 pub(crate) struct Run<'a> {
     pub(crate) game: &'a Path,
@@ -605,6 +615,9 @@ impl Native<'_> {
         tether.tie(&mut run);
         let mut running = run.spawn().with_context(|| format!("starting {}", program.display()))?;
         println!("native         {} (its log: {})", program.display(), log.display());
+        if self.beside.join("dxgi.dll").is_file() && !self.folder.join("dxgi.dll").is_file() {
+            println!("native         For Native mode, install ReShade or other DXGI overlays directly to {} (DirectX 12).", program.display());
+        }
         let code = match watch(&mut running, &log)? {
             Watched::Runs => tether.follow(running, program)?,
             Watched::Over => 0,
@@ -774,13 +787,31 @@ fn runs(program: &Path) -> bool {
     std::fs::OpenOptions::new().write(true).open(program).is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
+/// The classic version's switch for its own translations. In the environment of a player's Windows it reached the maker of the pack too, which then
+/// left out our own versions of programs without a word, and with them a form Max Ray Tracing cannot do without.
+const CLASSICS_SWITCH: &str = "LARP_PROMOTE_BINDINGS";
+
+/// The pack is made, and named, as if that were not set. (So one that was made with it is made again.)
+fn without_classics_switch() -> bool {
+    let set = std::env::var_os(CLASSICS_SWITCH).is_some();
+    if set {
+        // SAFETY: only this thread runs yet that reads or writes the environment.
+        unsafe { std::env::remove_var(CLASSICS_SWITCH) };
+    }
+    set
+}
+
 /// What a start has done in a process of its own (`tequila native-...`, not for players): its exit code. `None`: this process is something else.
 pub(crate) fn helper() -> Option<i32> {
     let mut given = std::env::args_os().skip(1);
     let what = given.next()?;
     let what = what.to_str().filter(|what| what.starts_with("native-"))?.to_owned();
     let given: Vec<PathBuf> = given.map(PathBuf::from).collect();
+    let dropped = matches!(&*what, "native-by" | "native-make") && without_classics_switch();
     larp_core::logging::init();
+    if dropped {
+        tracing::info!("{CLASSICS_SWITCH} is for the classic version: the native version's shaders are made without it");
+    }
     let came = match (&*what, &given[..]) {
         ("native-card", []) => {
             println!("{}", preflight::look());

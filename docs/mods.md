@@ -89,6 +89,11 @@ mods that are not currently installed or enabled are kept.
 One exception: in a folder that holds a plugin host (`vicehook.dll`), the `.asi` files are
 handled after the other mods, whatever the order says. If the host loads, they are left to it.
 
+Another, with the native PC renderer: Homestead (`homestead.dll` with its `Homestead\` folder)
+loads first, whatever the order says, and the other mods wait until its log says that it has
+found the game, 3 seconds at most. `load-order.txt` is not changed. `TEQUILA_HOMESTEAD_START=0`
+turns this off. Without Homestead, or with only part of VISE installed, nothing changes.
+
 ## Command line
 
 ```

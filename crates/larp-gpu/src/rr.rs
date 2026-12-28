@@ -76,9 +76,12 @@ pub fn ask(on: Option<bool>) {
         Some(false) => 1,
         Some(true) => 2,
     };
-    ASKED_OVERRIDE.store(code, Relaxed);
+    let prev = ASKED_OVERRIDE.swap(code, Relaxed);
     if !asked() {
         release_guides();
+    }
+    if prev != code {
+        crate::dlss::log_state("rr_ask");
     }
 }
 
@@ -112,11 +115,45 @@ static VRAM_DEFERRALS: AtomicU64 = AtomicU64::new(0);
 static VRAM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 static VRAM_HELD_MS: AtomicU64 = AtomicU64::new(0);
 
-/// `LARP_RR_FORCE=1`: keep Ray Reconstruction on small cards under frame
-/// generation or recovery.
-fn forced() -> bool {
+fn is_truthy_env(v: &str) -> bool {
+    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+fn forced_from(rr_force: Option<&str>, force_rt: Option<&str>) -> bool {
+    rr_force.is_some_and(is_truthy_env) || force_rt.is_some_and(is_truthy_env)
+}
+
+/// The player chose Ray Reconstruction's "force on".
+static FORCE_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// "force on" (`true`), or one of the other choices. Counts from the next frame.
+pub fn ask_force(on: bool) {
+    if FORCE_ASKED.swap(on, Relaxed) != on {
+        crate::dlss::log_state("rr_ask_force");
+    }
+}
+
+pub fn force_asked() -> bool {
+    FORCE_ASKED.load(Relaxed)
+}
+
+/// The choice "force on", `LARP_RR_FORCE=1` or its alias `LARP_FORCE_RT=1`: keep Ray Reconstruction on
+/// small cards under frame generation or recovery.
+pub(crate) fn forced() -> bool {
+    force_asked() || forced_by_environment()
+}
+
+fn forced_by_environment() -> bool {
     static FORCE: OnceLock<bool> = OnceLock::new();
-    *FORCE.get_or_init(|| env_flag("LARP_RR_FORCE").unwrap_or(false))
+    *FORCE.get_or_init(|| {
+        let rr = std::env::var("LARP_RR_FORCE").ok();
+        let rt = std::env::var("LARP_FORCE_RT").ok();
+        forced_from(rr.as_deref(), rt.as_deref())
+    })
+}
+
+pub(crate) fn is_vram_deferred() -> bool {
+    VRAM_DEFERRED.load(Relaxed)
 }
 
 /// Whether a card with this budget defers Ray Reconstruction now. A zero
@@ -143,6 +180,11 @@ fn defer_step(deferred: bool, cond: bool, now_ms: u64, last_held_ms: u64) -> (bo
 /// frame; lock-free, as [`ready`] runs under `cardmem`'s look lock.
 fn vram_deferred() -> bool {
     if forced() {
+        // (Chosen while it was deferred: it is back at once.)
+        if VRAM_DEFERRED.swap(false, Relaxed) {
+            tracing::info!("rr: forced on; Ray Reconstruction resumes");
+            crate::dlss::log_state("rr_vram_resumed");
+        }
         return false;
     }
     let frame = crate::frame::current();
@@ -165,13 +207,14 @@ fn vram_deferred() -> bool {
             VRAM_DEFERRALS.fetch_add(1, Relaxed);
             tracing::info!(
                 "rr: VRAM budget {} MiB < 9.5 GiB with {}; deferring Ray Reconstruction to DLSS SR + the spatial \
-                 denoiser (LARP_RR_FORCE=1 overrides)",
+                 denoiser (Ray Reconstruction: force on overrides)",
                 budget >> 20,
                 if fg { "frame generation active" } else { "the card recovering from a spill" }
             );
         } else {
             tracing::info!("rr: VRAM pressure eased for {} s; Ray Reconstruction resumes", RR_DEFER_HOLD_MS / 1000);
         }
+        crate::dlss::log_state(if now { "rr_vram_deferred" } else { "rr_vram_resumed" });
     }
     now
 }
@@ -189,7 +232,7 @@ pub fn status() -> String {
     if VRAM_DEFERRED.load(Relaxed) {
         return format!(
             "Deferred: VRAM budget under 9.5 GiB with frame generation or recovery; DLSS SR + spatial denoiser \
-             ({} deferrals, LARP_RR_FORCE=1 overrides).",
+             ({} deferrals, \"force on\" overrides).",
             VRAM_DEFERRALS.load(Relaxed)
         );
     }
@@ -964,6 +1007,28 @@ fn gather_guides(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forced_accepts_larp_rr_force_and_larp_force_rt_aliases() {
+        assert!(!forced_from(None, None));
+        assert!(!forced_from(Some("0"), Some("false")));
+        assert!(!forced_from(Some("off"), Some("no")));
+        for truthy in ["1", " 1 ", "on", "ON", "true", "True", "yes", "YES"] {
+            assert!(forced_from(Some(truthy), None), "LARP_RR_FORCE={truthy:?}");
+            assert!(forced_from(None, Some(truthy)), "LARP_FORCE_RT={truthy:?}");
+        }
+        assert!(forced_from(Some("0"), Some("1")));
+    }
+
+    #[test]
+    fn force_on_brings_a_deferred_one_back_at_once() {
+        assert!(!forced_by_environment(), "the test needs an environment without it");
+        VRAM_DEFERRED.store(true, Relaxed);
+        ask_force(true);
+        assert!(forced() && !vram_deferred() && !is_vram_deferred());
+        ask_force(false);
+        assert!(!forced());
+    }
 
     #[test]
     fn vram_guard_defers_only_small_cards_under_fg_or_recovery() {

@@ -181,7 +181,7 @@ pub(super) fn padlights_color() -> Option<Rgb> {
 }
 
 fn publish(bus: &AtomicU32, frame: u32, accent: bool) -> bool {
-    bus.fetch_update(Relaxed, Relaxed, |last| {
+    bus.try_update(Relaxed, Relaxed, |last| {
         if (accent && last & SOURCE == TITLE) || (last & !GENERATION) == frame {
             return None;
         }

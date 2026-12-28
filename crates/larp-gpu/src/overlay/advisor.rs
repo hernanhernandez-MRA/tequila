@@ -1350,6 +1350,9 @@ mod tests {
         assert_eq!(diagnose(&AdvisorSample { fps: Some(92.0), ..cpu }), Diagnosis::Fine { busy: 54.0 });
         let capped = AdvisorSample { cap: Some(60), fps: Some(59.4), gpu_busy: Some(40.0), ..s };
         assert_eq!(diagnose(&capped), Diagnosis::FrameCap { cap: 60 });
+        let capped_25 = AdvisorSample { cap: Some(25), fps: Some(25.0), ..capped };
+        assert!(!impaired(&capped_25));
+        assert_eq!(diagnose(&capped_25), Diagnosis::FrameCap { cap: 25 });
         let under_cap = AdvisorSample { cap: Some(60), fps: Some(50.0), ..s };
         assert!(matches!(diagnose(&under_cap), Diagnosis::GpuBound { .. }));
         // Ten pipelines are the limiter even at the cap; four only below it.
@@ -1991,7 +1994,7 @@ mod tests {
             cases.push(Diagnosis::LowMemory { left: bytes, shared: true });
         }
         cases.extend([1, 42, 99_999, u64::MAX].map(|left| Diagnosis::CompilingShaders { left }));
-        cases.extend([20, 30, 40, 60, 240].map(|cap| Diagnosis::FrameCap { cap }));
+        cases.extend([20, 25, 30, 40, 60, 240].map(|cap| Diagnosis::FrameCap { cap }));
         cases.push(diagnose(&s));
         for d in cases {
             let summary = d.summary();

@@ -982,14 +982,48 @@ fn preset_name(preset: u32) -> String {
 
 /// The preset of the Super Resolution feature made last (0: none yet).
 static SR_PRESET: AtomicU32 = AtomicU32::new(0);
+/// Publish the kind and accepted preset together. SR preset 0 is a valid
+/// request, distinct from no evaluation and from a standby SR creation.
+static ACTIVE_PRESET: AtomicU64 = AtomicU64::new(0);
+const ACTIVE_SR: u64 = 1 << 32;
+const ACTIVE_RR: u64 = 2 << 32;
+
+fn resolve_active_preset(active: u64, sr: u32, configured: u32) -> u32 {
+    if active != 0 {
+        active as u32
+    } else if sr != 0 {
+        sr
+    } else {
+        configured
+    }
+}
 
 pub(crate) fn active_preset() -> Option<String> {
     NGX.get().filter(|_| upscaler() == DLSS).map(|ngx| {
-        preset_name(match SR_PRESET.load(Relaxed) {
-            0 => ngx.preset,
-            made => made,
-        })
+        preset_name(resolve_active_preset(ACTIVE_PRESET.load(Relaxed), SR_PRESET.load(Relaxed), ngx.preset))
     })
+}
+
+pub(crate) fn log_state(reason: &str) {
+    // A settings change may precede device selection. Don't probe or cache
+    // the adapter just to report an as-yet undecided SR default.
+    let sr = NGX.get().map(|ngx| ngx.preset).or_else(|| parse_preset(std::env::var("LARP_DLSS_PRESET").ok().as_deref()));
+    let active = ACTIVE_PRESET.load(Relaxed);
+    tracing::info!(
+        target: "dlss_state",
+        reason,
+        rt_mode = %std::env::var("LARP_RT").unwrap_or_else(|_| "unset".to_owned()),
+        rr_asked = crate::rr::asked(),
+        rr_available = rr_available(),
+        rr_vram_deferred = crate::rr::is_vram_deferred(),
+        rr_forced = crate::rr::forced(),
+        firefly_bias_fix = bias_mask::firefly_fix(),
+        sr_preset = %sr.map_or_else(|| "auto".to_owned(), preset_name),
+        rr_preset = %preset_name(crate::rr::preset()),
+        active_preset = %preset_name(resolve_active_preset(active, SR_PRESET.load(Relaxed), sr.unwrap_or_default())),
+        active_rr = active & ACTIVE_RR != 0,
+        "dlss/rr state"
+    );
 }
 
 /// NGX searches the executable and the optional model directory. An
@@ -1140,6 +1174,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
         rr_available,
     });
+    log_state("init");
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, RR {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
@@ -1175,8 +1210,19 @@ struct Feature {
     auto_exposure: bool,
     /// None for Super Resolution, or whether RR packs roughness with normals.
     packed: Option<bool>,
+    /// Preset accepted when this feature was created (SR or RR).
+    preset: u32,
     last_evaluated: AtomicU64,
     idle_release: AtomicBool,
+}
+
+impl Feature {
+    fn evaluated(&self) {
+        let active = u64::from(self.preset) | if self.packed.is_some() { ACTIVE_RR } else { ACTIVE_SR };
+        if ACTIVE_PRESET.swap(active, Relaxed) != active {
+            log_state("eval_switch");
+        }
+    }
 }
 
 impl Drop for Feature {
@@ -2028,6 +2074,7 @@ fn make_feature(
         quality,
         auto_exposure,
         packed,
+        preset: preset_val,
         last_evaluated: AtomicU64::new(0),
         idle_release: AtomicBool::new(false),
     })
@@ -3259,8 +3306,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         } else {
             let (gathered, left) = with_rr_clean(to_fold.take(), || {
                 crate::rr::gbuffer::gather_with_gap(|| {
-                    with_rr_masks(masks.unwrap_or_default(), || {
-                        crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), rr_depth)
+                    let (masks, bias_color) = bias_mask::rr_inputs(masks.unwrap_or_default(), color_res.as_ref());
+                    with_rr_masks(masks, || {
+                        crate::rr::gather(list, render, ctx.flags, bias_color, rr_depth)
                     })
                 })
             });
@@ -3340,7 +3388,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             map.set_pointer(c"ViewToClipMatrix", vtc.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
                             // SAFETY: open host list, live RR feature, guide textures and parameter map.
                             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
-                        })
+                        }).inspect(|_| feature.evaluated())
                     };
                     state.after_foreign(list);
                     hold_feature_on_list(list, feature);
@@ -3494,7 +3542,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", sr_reactive.unwrap_or(std::ptr::null_mut()));
                     // SAFETY: an open host list, a live feature and its map.
                     unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
-                })
+                }).inspect(|_| feature.evaluated())
             };
             state.after_foreign(list);
             hold_feature_on_list(list, feature);
@@ -4157,6 +4205,7 @@ mod tests {
             quality: 2,
             auto_exposure: false,
             packed: None,
+            preset: 0,
             last_evaluated: super::AtomicU64::new(0),
             idle_release: super::AtomicBool::new(false),
         }
@@ -4559,6 +4608,18 @@ mod tests {
         assert_eq!(sr_presets(PRESET_M, true), vec![PRESET_M]);
         assert_eq!(sr_presets(PRESET_K, true), vec![PRESET_K]);
         assert_eq!(sr_presets(6, false), vec![6]);
+    }
+
+    #[test]
+    fn active_preset_prefers_last_evaluated_over_sr_preset() {
+        use super::{ACTIVE_RR, ACTIVE_SR, PRESET_K, PRESET_M, RR_PRESET_E, RR_PRESET_F, preset_name, resolve_active_preset};
+        let last = |kind, preset| preset_name(resolve_active_preset(kind | u64::from(preset), PRESET_M, PRESET_K));
+        assert_eq!(last(ACTIVE_RR, RR_PRESET_E), "E");
+        assert_eq!(last(ACTIVE_RR, RR_PRESET_F), "F");
+        assert_eq!(last(ACTIVE_SR, PRESET_K), "K");
+        assert_eq!(last(ACTIVE_SR, 0), "default");
+        assert_eq!(preset_name(resolve_active_preset(0, PRESET_M, PRESET_K)), "M");
+        assert_eq!(preset_name(resolve_active_preset(0, 0, PRESET_K)), "K");
     }
 
     #[test]

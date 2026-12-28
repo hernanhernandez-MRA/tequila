@@ -174,13 +174,41 @@ mod imp {
             [wm::SM_CXICON, wm::SM_CXSMICON].map(|which| GetSystemMetricsForDpi(which, dpi).max(16) as u32)
         };
         let [large, little] = icons(game, [big, small])?;
-        // SAFETY: icons that are never destroyed. Posted, not sent: the engine's thread has the window and may be at work.
-        unsafe {
-            wm::PostMessageW(window, wm::WM_SETICON, wm::ICON_BIG as WPARAM, large);
-            wm::PostMessageW(window, wm::WM_SETICON, wm::ICON_SMALL as WPARAM, little);
+        if apply(window, [large, little]) {
+            tracing::info!("window: it has the game's own icon, {big} and {small} pixels wide");
         }
-        tracing::info!("window: it has the game's own icon, {big} and {small} pixels wide");
         Ok(())
+    }
+
+    /// Sets both class and window icons so the taskbar sees them even if the engine thread is busy.
+    /// Returns `false` if `window` is no longer valid.
+    pub(super) fn apply(window: HWND, [large, little]: [isize; 2]) -> bool {
+        // SAFETY: icons that are never destroyed. Setting the class icons works immediately without
+        // waiting on the owning thread; SendMessageTimeoutW avoids deadlocking if the engine thread is busy.
+        unsafe {
+            if wm::IsWindow(window) == 0 {
+                return false;
+            }
+            wm::SetClassLongPtrW(window, wm::GCLP_HICON, large);
+            wm::SetClassLongPtrW(window, wm::GCLP_HICONSM, little);
+            for (which, icon) in [(wm::ICON_BIG, large), (wm::ICON_SMALL, little)] {
+                let mut ignored = 0usize;
+                let sent = wm::SendMessageTimeoutW(
+                    window,
+                    wm::WM_SETICON,
+                    which as WPARAM,
+                    icon,
+                    wm::SMTO_ABORTIFHUNG,
+                    1000,
+                    &mut ignored,
+                );
+                if sent == 0 {
+                    // Fall back to the queue if the engine thread did not answer in time.
+                    wm::PostMessageW(window, wm::WM_SETICON, which as WPARAM, icon);
+                }
+            }
+        }
+        true
     }
 
     pub(super) fn icons(game: &Path, sizes: [u32; 2]) -> Result<[isize; 2], String> {
@@ -242,10 +270,19 @@ mod imp {
         }
     }
 
-    /// A 32-bit colour DIB section and an empty mask, as one icon.
-    fn make_icon(bgra: &[u8], size: u32) -> Result<isize, String> {
+    /// A 32-bit colour DIB section and an all-zero 1-bpp AND mask, as one icon.
+    pub(super) fn make_icon(bgra: &[u8], size: u32) -> Result<isize, String> {
+        let expected = (size as usize)
+            .checked_mul(size as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("icon size overflows")?;
+        if size == 0 || bgra.len() != expected {
+            return Err("unexpected icon pixel buffer size".into());
+        }
         // SAFETY: GDI calls with a header we fill in; `bits` is written by the
-        // system and holds `size * size * 4` bytes, as many as we copy.
+        // system and holds `expected` bytes, as many as we copy. Each row of the
+        // 1-bpp AND mask is padded to a 16-bit WORD boundary and zeroed so alpha
+        // comes solely from the 32-bit colour bitmap.
         unsafe {
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader.biSize = std::mem::size_of_val(&info.bmiHeader) as u32;
@@ -259,10 +296,19 @@ mod imp {
             let colour = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
             ReleaseDC(std::ptr::null_mut(), dc);
             if colour.is_null() || bits.is_null() {
+                if !colour.is_null() {
+                    DeleteObject(colour);
+                }
                 return Err("no DIB section".into());
             }
             std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits.cast::<u8>(), bgra.len());
-            let mask = CreateBitmap(size as i32, size as i32, 1, 1, std::ptr::null());
+            let mask_stride = (size as usize).div_ceil(16) * 2;
+            let mask_bits = vec![0u8; mask_stride * size as usize];
+            let mask = CreateBitmap(size as i32, size as i32, 1, 1, mask_bits.as_ptr().cast());
+            if mask.is_null() {
+                DeleteObject(colour);
+                return Err("no mask bitmap".into());
+            }
             let icon_info = wm::ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: colour };
             let icon = wm::CreateIconIndirect(&icon_info);
             // The icon holds its own copies.
@@ -330,6 +376,77 @@ mod tests {
         assert_eq!(pick_source(&s, 200), Some(2));
         assert_eq!(pick_source(&s, 900), Some(2));
         assert_eq!(pick_source(&[], 32), None);
+    }
+
+    #[test]
+    fn make_icon_uses_zeroed_mask_and_applies_to_window() {
+        use windows_sys::Win32::Graphics::Gdi::{DeleteObject, GetBitmapBits};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let size = 32u32;
+        let pixels = vec![0xFFu8; (size * size * 4) as usize];
+        let big = imp::make_icon(&pixels, size).unwrap();
+        let small = imp::make_icon(&vec![0x80u8; (16 * 16 * 4) as usize], 16).unwrap();
+        assert_ne!(big, 0);
+        assert_ne!(small, 0);
+
+        // SAFETY: inspecting the test icon's own bitmaps and registering a private test window class.
+        unsafe {
+            let mut info: wm::ICONINFO = std::mem::zeroed();
+            assert_ne!(wm::GetIconInfo(big as wm::HICON, &mut info), 0);
+            assert_eq!(info.fIcon, 1);
+            assert!(!info.hbmColor.is_null());
+            assert!(!info.hbmMask.is_null());
+            let mask_bytes = (size as usize).div_ceil(16) * 2 * size as usize;
+            let mut mask = vec![0xAAu8; mask_bytes];
+            assert_eq!(GetBitmapBits(info.hbmMask, mask.len() as i32, mask.as_mut_ptr().cast()) as usize, mask.len());
+            assert!(mask.iter().all(|&b| b == 0), "AND mask must be all zeros");
+            DeleteObject(info.hbmColor);
+            DeleteObject(info.hbmMask);
+
+            let class_name: Vec<u16> = format!("tequila-pc-icon-test-{}\0", std::process::id()).encode_utf16().collect();
+            let title: Vec<u16> = "test\0".encode_utf16().collect();
+            let instance = GetModuleHandleW(std::ptr::null());
+            let class = wm::WNDCLASSEXW {
+                cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wm::DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: class_name.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            assert_ne!(wm::RegisterClassExW(&class), 0);
+            let hwnd = wm::CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                wm::WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                instance,
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            assert!(imp::apply(hwnd, [big, small]));
+            assert_eq!(wm::SendMessageW(hwnd, wm::WM_GETICON, wm::ICON_BIG as usize, 0), big);
+            assert_eq!(wm::SendMessageW(hwnd, wm::WM_GETICON, wm::ICON_SMALL as usize, 0), small);
+            assert_eq!(wm::GetClassLongPtrW(hwnd, wm::GCLP_HICON), big as usize);
+            assert_eq!(wm::GetClassLongPtrW(hwnd, wm::GCLP_HICONSM), small as usize);
+            wm::DestroyWindow(hwnd);
+            wm::UnregisterClassW(class_name.as_ptr(), instance);
+            wm::DestroyIcon(big as wm::HICON);
+            wm::DestroyIcon(small as wm::HICON);
+        }
+    }
+
+    #[test]
+    fn make_icon_rejects_bad_buffer_size() {
+        assert!(imp::make_icon(&[], 0).is_err());
+        assert!(imp::make_icon(&[0u8; 4], 16).is_err());
     }
 
     /// With the game's folder in `LARP_GAME_DIR`: both sizes can be made from what is there.

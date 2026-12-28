@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_void};
 use std::path::Path;
 use std::sync::OnceLock;
 
-use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
+use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, S_OK};
 use windows::core::HRESULT;
 
 use super::imports::Ours;
@@ -146,10 +146,14 @@ pub(super) fn imports() -> Vec<Ours> {
 
 // ---- The disk ----------------------------------------------------------------------------------------------------------------------------
 
-/// The folder for what the game keeps besides its saves, with a separator at its end.
+/// The gallery (+28D0E19) has 256 bytes for the root, then builds its own paths from it. R: goes straight to the local file device
+/// (+968616). Keep the player's Windows path out of those buffers, including when their data lives on a drive the engine calls G: or T:.
 pub(super) extern "system" fn folder(size: usize, buffer: *mut u8, used: *mut usize) -> HRESULT {
-    let folder = game().storage.to_string_lossy().replace('/', "\\");
-    put_text(&format!("{}\\", folder.trim_end_matches('\\')), size, buffer, used)
+    let root = super::files::STORAGE;
+    if size <= root.len() {
+        return E_FAIL;
+    }
+    put_text(root, size, buffer, used)
 }
 
 #[repr(C)]
@@ -297,14 +301,23 @@ mod tests {
         assert_eq!((package(0x21, room.as_mut_ptr()), said(&room)), (S_OK, "1234ABCD".into()));
         assert!(package(8, room.as_mut_ptr()).is_err());
         assert_eq!(folder(room.len(), room.as_mut_ptr(), std::ptr::null_mut()), S_OK);
-        assert_eq!(Path::new(&said(&room)), game().storage);
-        assert!(said(&room).ends_with('\\') && !said(&room).ends_with("\\\\"));
+        assert_eq!(said(&room), r"R:\");
         assert_eq!(size_of::<Machine>(), 0x90);
         let mut made = Machine { system: [0; 4], beneath: [0; 4], family: [1; 64], model: [1; 64] };
         let at = &raw mut made;
         assert_eq!(machine(at), at);
         assert_eq!((said(&made.family), said(&made.model), made.system), ("Xbox".into(), "A PC".into(), [10, 0, 22000, 0]));
         assert!(has(10) && !has(1));
+    }
+
+    #[test]
+    fn the_gallery_gets_a_drive_root_including_its_end() {
+        let mut bytes = [0xFF; 5];
+        let mut used = 99;
+        assert_eq!(folder(3, bytes.as_mut_ptr(), &mut used), E_FAIL);
+        assert_eq!((bytes, used), ([0xFF; 5], 99));
+        assert_eq!(folder(4, bytes.as_mut_ptr(), &mut used), S_OK);
+        assert_eq!((&bytes, used), (b"R:\\\0\xff", 4));
     }
 
     #[test]

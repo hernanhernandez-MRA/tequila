@@ -113,6 +113,17 @@ pub(crate) fn open() -> bool {
     std::thread::Builder::new().name("pc-waiting".into()).spawn(lives).is_ok() && there.recv() == Ok(true)
 }
 
+/// Shows it once more, for something else: the same window, if it is still there.
+pub(crate) fn again() -> bool {
+    if WINDOW.load(Acquire) == 0 {
+        return open();
+    }
+    *now() = Default::default();
+    WISH.store(Wish::Wait as u8, Release);
+    anew();
+    true
+}
+
 /// This part of it is done (all is one), and the rest takes so long.
 pub(crate) fn at(part: f32, left: Option<Duration>) {
     /// (Or it would jump to and fro between two numbers.)

@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-Copies a GitHub release of VODKA to the git.gtahub.st mirror (Forgejo), which the launcher's updater uses when GitHub is down.
+Copies a GitHub release of TEQUILA to the git.gtahub.st mirror (Forgejo), which the launcher's updater uses when GitHub is down.
 
 .DESCRIPTION
-Pushes main and all tags to https://git.gtahub.st/skuza/vodka, creates the release for -Tag with the
-GitHub release's title and notes (unless it exists), and uploads vodka-win64.zip and SHA256SUMS.txt
+Pushes main and all tags to https://git.gtahub.st/recompdev/tequila, creates the release for -Tag with the
+GitHub release's title and notes (unless it exists), and uploads tequila-win64.zip and SHA256SUMS.txt
 from -Dist. The SHA-256 of the zip is checked against SHA256SUMS.txt before anything is uploaded.
 
 The token is read from the file named by -TokenFile or from $env:GTAHUB_TOKEN. It needs the scopes
@@ -19,8 +19,8 @@ param(
     [Parameter(Mandatory)][string]$Tag,
     [string]$Dist = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist'),
     [string]$TokenFile = '',
-    [string]$Owner = 'skuza',
-    [string]$Repo = 'vodka'
+    [string]$Owner = 'recompdev',
+    [string]$Repo = 'tequila'
 )
 $ErrorActionPreference = 'Stop'
 $token = if ($TokenFile) { (Get-Content -LiteralPath $TokenFile -Raw).Trim() } else { $env:GTAHUB_TOKEN }
@@ -29,8 +29,8 @@ $headers = @{ Authorization = "token $token" }
 $api = "https://git.gtahub.st/api/v1/repos/$Owner/$Repo"
 $root = Split-Path -Parent $PSScriptRoot
 
-$zip = Join-Path $Dist 'vodka-win64.zip'
-$setup = Join-Path $Dist 'VODKA-Setup.exe'
+$zip = Join-Path $Dist 'tequila-win64.zip'
+$setup = Join-Path $Dist 'TEQUILA-Setup.exe'
 $sums = Join-Path $Dist 'SHA256SUMS.txt'
 foreach ($f in $zip, $sums) { if (-not (Test-Path -LiteralPath $f)) { throw "Missing $f" } }
 $sumsText = Get-Content -LiteralPath $sums -Raw
@@ -39,7 +39,7 @@ if ($sumsText -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not
 $assets = @($zip, $sums)
 if (Test-Path -LiteralPath $setup) {
     $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
-    if ($sumsText -notmatch [regex]::Escape($setupHash)) { throw "SHA256SUMS.txt does not list $setupHash for VODKA-Setup.exe" }
+    if ($sumsText -notmatch [regex]::Escape($setupHash)) { throw "SHA256SUMS.txt does not list $setupHash for TEQUILA-Setup.exe" }
     $assets = @($zip, $setup, $sums)
 }
 
@@ -52,7 +52,7 @@ $ErrorActionPreference = 'Stop'
 if ($pushed -ne 0) { throw "git push failed ($pushed)" }
 
 # Title and notes from the GitHub release.
-$gh = gh release view $Tag -R skuza-oss/vodka --json name,body | ConvertFrom-Json
+$gh = gh release view $Tag -R recompdev/tequila --json name,body | ConvertFrom-Json
 
 $release = $null
 try { $release = Invoke-RestMethod -Headers $headers "$api/releases/tags/$Tag" } catch { }

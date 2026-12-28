@@ -1,5 +1,5 @@
 //! Read-only discovery and staged replacement on the active save volume.
-//! Wave 8O from tequila-smooth. Adapted from VODKA v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
+//! Wave 8O from tequila-smooth. Adapted from VK v0.8.0 / larp-more-better v0.7.0, GPL-3.0-or-later.
 //! The command layer serializes access and requires a stopped game for replacements.
 
 use anyhow::{Context, Result, ensure};
@@ -8,10 +8,10 @@ use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const TITLE: &str = "7952987A";
+pub(crate) const TITLE: &str = "7952987A";
 const BACKUP: &str = "saves-backup-";
 
 #[derive(Default, Debug, Serialize)]
@@ -197,7 +197,7 @@ fn display(path: &Path) -> String {
 fn kind(path: &Path) -> Option<&'static str> {
     let s = path.file_name()?.to_string_lossy().to_ascii_lowercase();
     if s.contains("vodka") {
-        Some("VODKA")
+        Some("VK")
     } else if s.contains("mandy") {
         Some("Mandy")
     } else if s.contains("whiskey") {
@@ -406,6 +406,31 @@ fn prospective(path: &Path) -> Result<PathBuf> {
     Ok(existing.canonicalize()?.join(abs.strip_prefix(existing)?))
 }
 
+/// Moves a folder, and tries again for some seconds while another program (an antivirus, OneDrive) reads something in it: Windows
+/// refuses the move for as long as that lasts. (After COROQ 1.5.1 b75ff9a, rad:z4UZCHMaBaq3yLXwHoG1q5DXVQL5U, GPL-3.0-or-later.)
+fn move_folder(from: &Path, to: &Path, patience: Duration) -> io::Result<()> {
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    let began = Instant::now();
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION))
+                    && began.elapsed() < patience =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// How long a move is tried; and one that puts the player's saves back, without which there would be none.
+const PATIENCE: Duration = Duration::from_secs(3);
+const PATIENCE_BACK: Duration = Duration::from_secs(15);
+
 fn replace(
     source: &Path,
     data: &Path,
@@ -453,14 +478,14 @@ fn replace(
     );
     let backup = if existing {
         let path = backup_path(&title)?;
-        fs::rename(&target, &path).context("Backing up active saves")?;
+        move_folder(&target, &path, PATIENCE).context("Backing up active saves")?;
         Some(path)
     } else {
         None
     };
     if let Err(error) = promote(stage.path(), &target) {
         if let Some(path) = backup {
-            fs::rename(&path, &target).with_context(|| {
+            move_folder(&path, &target, PATIENCE_BACK).with_context(|| {
                 format!(
                     "Import failed ({error}). Could not roll back. Original saves remain at {}",
                     path.display()
@@ -478,7 +503,7 @@ fn replace(
 
 pub fn import_saves_universal(source: &Path, data: &Path) -> Result<String> {
     replace(&resolve_saves_dir(source)?, data, |from, to| {
-        fs::rename(from, to)
+        move_folder(from, to, PATIENCE)
     })
 }
 
@@ -486,7 +511,7 @@ pub fn restore_save_backup(data: &Path, name: &str) -> Result<String> {
     ensure!(valid_backup(name), "Invalid save backup name");
     let path = data.join(TITLE).join(name);
     ensure!(directory(&path)?, "Backup not found");
-    replace(&path, data, |from, to| fs::rename(from, to))
+    replace(&path, data, |from, to| move_folder(from, to, PATIENCE))
 }
 
 pub fn open_saves_folder(data: &Path) -> Result<()> {
@@ -559,12 +584,12 @@ mod tests {
         let current = base.join("ports/tequila/data");
         let exe = base.join("ports/tequila");
         let own = fixture(&current, b"old");
-        let vodka = roaming.join("app.skuza.vodka");
-        fixture(&vodka.join("data"), b"new");
+        let vk = roaming.join("app.skuza.vodka");
+        fixture(&vk.join("data"), b"new");
         let configured = base.join("elsewhere");
         let duplicate = fixture(&configured, b"new");
         fs::write(
-            vodka.join("launcher-config.json"),
+            vk.join("launcher-config.json"),
             serde_json::json!({"paths":{"dataDir":configured}}).to_string(),
         )
         .unwrap();
@@ -585,8 +610,8 @@ mod tests {
                 "LarpCity / LMB",
                 "Mandy",
                 "Port Folder",
-                "VODKA",
-                "VODKA",
+                "VK",
+                "VK",
                 "Whiskey"
             ]
         );
@@ -610,9 +635,9 @@ mod tests {
         let exe = ports.join("Tequila");
         let data = exe.join("data");
         fixture(&data, b"old");
-        let vodka = ports.join("VODKA");
-        fixture(&vodka.join("profile"), b"vodka");
-        fs::write(vodka.join("launcher-config.json"), r#"{"dataDir":"profile"}"#).unwrap();
+        let vk = ports.join("vodka");
+        fixture(&vk.join("profile"), b"VK");
+        fs::write(vk.join("launcher-config.json"), r#"{"dataDir":"profile"}"#).unwrap();
         let lmb = fixture(&ports.join("LMB"), b"lmb");
         fixture(&ports.join("Tequila-old/data"), b"tequila");
 
@@ -706,6 +731,40 @@ mod tests {
         ] {
             assert!(restore_save_backup(&data, bad).is_err());
         }
+    }
+
+    /// An antivirus that reads a save for a moment does not make an import fail, nor the way back.
+    #[cfg(windows)]
+    #[test]
+    fn a_save_another_program_reads_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("current");
+        let old = fixture(&data, b"old");
+        let source = fixture(&tmp.path().join("source"), b"new");
+        // (Open for others to read, and not to move.)
+        let read = |path: PathBuf, ms: u64| {
+            let file = fs::OpenOptions::new().read(true).share_mode(1).open(path).unwrap();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                drop(file);
+            })
+        };
+        let reader = read(old.join("SARC2"), 400);
+        assert!(move_folder(&old, &data.join("elsewhere"), Duration::ZERO).is_err(), "it is held");
+        import_saves_universal(&source, &data).unwrap();
+        reader.join().unwrap();
+        assert_eq!(fs::read(old.join("SARC2")).unwrap(), b"new");
+        // The new ones do not go in, and the old ones are read just then.
+        let mut reader = None;
+        let result = replace(&source, &data, |_, target| {
+            let kept = children(target.parent().unwrap()).find(|path| fs::read(path.join("SARC2")).is_ok_and(|b| b == b"new") && !path.to_string_lossy().contains("staging")).unwrap();
+            reader = Some(read(kept.join("SARC2"), 400));
+            Err(io::Error::other("simulated promotion failure"))
+        });
+        assert!(result.is_err());
+        reader.unwrap().join().unwrap();
+        assert_eq!(fs::read(old.join("SARC2")).unwrap(), b"new", "back where they were");
     }
 
     #[test]

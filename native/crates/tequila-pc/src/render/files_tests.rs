@@ -1,5 +1,6 @@
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
+use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -231,6 +232,41 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     b.quiet();
 }
 
+/// The reads can finish and the handle go before the worker gets to its upload.
+#[test]
+fn a_texture_released_before_allocation_does_not_stay_cached_at_zero_bytes() {
+    let Some(b) = Bench::new() else { return };
+    let p = &b.port;
+    let file = File::new(described(3, 512, 512, 1, 10, 71), 4);
+    let range = file.range(Kind::InPlace, 2, Some(3));
+    let request = || {
+        let h = p.hand_out(&range);
+        assert!(p.wants_reads(h));
+        b.read(h, 0, &file.tiled[..file.layout.bytes_from(2) as usize], true);
+        p.issued(h);
+        assert!(!p.reads_pending(h));
+        h
+    };
+    let first = request();
+    assert_eq!(p.books().store.named.len(), 1);
+    p.release(first);
+    // The old job can finish after the same name is requested again.
+    let next = request();
+    p.settle();
+    b.holds(next, &file, 2);
+    p.release(next);
+    {
+        let mut books = p.books();
+        assert!(books.store.kept_bytes > 0);
+        assert_eq!(books.store.trim(0), 1);
+        assert!(books.store.named.is_empty() && books.store.kept.is_empty());
+    }
+    p.settle();
+    let (all, free) = p.card.memory();
+    assert_eq!(all, free);
+    b.quiet();
+}
+
 #[test]
 fn reads_that_fail_leave_what_was_there() {
     let Some(b) = Bench::new() else { return };
@@ -392,6 +428,18 @@ fn a_texture_in_the_titles_memory_follows_what_the_title_writes() {
     let said = b.said();
     assert!(said.contains(&(5, 1, Some((0, u32::MAX)), false)) && said.iter().any(|s| s.0 == 6 && !s.3), "{said:?}");
     assert!(!Arc::ptr_eq(&first, &b.texture(handle).expect("another")));
+    assert_eq!(f.counts.plain.load(Relaxed), 2, "nobody had begun to read the first of the two");
+    // And once more while it is read already: that one comes behind it.
+    memory.copy_from_slice(&files[1].tiled);
+    b.port.memory_written(at);
+    let load = lock(&f.loads.0).pop_front().expect("one on its way");
+    f.lay(&load);
+    memory.copy_from_slice(&files[2].tiled);
+    b.port.memory_written(at);
+    f.settle();
+    b.holds(handle, &files[2], 0);
+    assert_eq!(f.counts.plain.load(Relaxed), 4);
+    b.said();
     // The same bytes again are no new texture, but whoever waits is told.
     let made = b.texture(handle).expect("the last");
     b.port.memory_written(at);
@@ -560,6 +608,196 @@ fn whoever_needs_a_texture_on_its_way_waits_for_it() {
     b.quiet();
 }
 
+/// Slots are told that their handle is gone in the very frame they were before, and frames in which none leaves do not need the books.
+#[test]
+fn frames_with_nothing_to_tell_do_not_wait_for_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 64, 64, 1, 7, 98), 10);
+    let (p, f) = (&b.port, &b.port);
+    let left = || std::mem::take(&mut *lock(&b.slots.left));
+    let show = |slot| {
+        let handle = p.hand_out(&file.range(Kind::Whole, 0, None));
+        f.view(handle, slot, 1, None);
+        handle
+    };
+    let (first, second) = (show(1), show(2));
+    f.frame();
+    p.release(first);
+    f.frame();
+    f.frame();
+    p.release(second);
+    for n in 3..FRAMES {
+        f.frame();
+        assert!(left().is_empty(), "{n} frames after");
+    }
+    f.frame();
+    assert_eq!(left(), [(1, 1)]);
+    f.frame();
+    assert!(left().is_empty());
+    f.frame();
+    assert_eq!(left(), [(2, 1)]);
+    assert_eq!(f.first_left.load(Relaxed), u64::MAX);
+    if files_opt2() {
+        let books = f.books();
+        std::thread::scope(|s| {
+            s.spawn(|| f.frame()).join().expect("a frame");
+        });
+        drop(books);
+    }
+    b.quiet();
+}
+
+/// What the processor looks into is there as soon as no read is open, whichever thread brought the last slice.
+#[test]
+fn the_processors_image_is_there_when_the_reads_are_over() {
+    let Some(b) = Bench::new() else { return };
+    let (p, f) = (&b.port, &b.port);
+    for (n, slices) in [1u32, 6].into_iter().cycle().take(12).enumerate() {
+        let file = File::new(described(3, 256, 256, slices, 9, 98), 40 + n as u32);
+        let want: Vec<u8> = (0..slices).flat_map(|s| file.pieces[&(0, s)].clone()).collect();
+        let handle = p.hand_out(&Range { cpu_read: true, ..file.range(Kind::InPlace, 0, None) });
+        let reads: Vec<_> = (0..slices)
+            .map(|s| {
+                let (from, to) = file.levels(0, 9, s);
+                (p.read_into(handle, from, to - from) as usize, &file.tiled[from as usize..to as usize])
+            })
+            .collect();
+        p.issued(handle);
+        assert!(p.cpu_image(handle).is_none());
+        std::thread::scope(|s| {
+            for &(at, bytes) in &reads {
+                let b = &b;
+                s.spawn(move || {
+                    let Landing::Texture(memory, 0) = b.port.landing(at, bytes.len()) else { panic!("no place") };
+                    // SAFETY: memory of the read, whose only request this is.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+                    b.port.bytes_landed(&memory, 0, bytes.len(), true);
+                });
+            }
+            while p.reads_pending(handle) {
+                std::hint::spin_loop();
+            }
+            let image = p.cpu_image(handle).expect("an image");
+            assert_eq!((image.width, image.height, image.depth), (256, 256, slices));
+            assert!(image.bytes[..] == want[..]);
+        });
+        f.settle();
+        b.holds(handle, &file, 0);
+        p.release(handle);
+    }
+    b.quiet();
+}
+
+/// A texture nobody sees yet is shown before megabytes of finer levels that were asked for earlier; both have every byte.
+#[test]
+fn a_first_view_is_shown_before_finer_levels_asked_for_earlier() {
+    let Some(b) = Bench::new() else { return };
+    let (p, f) = (&b.port, &b.port);
+    let (road, building) = (File::new(described(3, 2048, 2048, 1, 12, 98), 60), File::new(described(3, 256, 256, 1, 9, 98), 61));
+    let finer = p.hand_out(&road.range(Kind::InPlace, 1, Some(60)));
+    b.read(finer, 0, &road.tiled[..road.layout.bytes_from(1) as usize], true);
+    p.issued(finer);
+    f.settle();
+    f.view(finer, 1, 1, None);
+    b.said();
+
+    let (from, to) = road.levels(0, 1, 0);
+    p.set_levels(finer, 0);
+    b.read(finer, from, &road.tiled[from as usize..to as usize], true);
+    p.issued(finer);
+    let first = p.hand_out(&building.range(Kind::Whole, 0, Some(61)));
+    f.view(first, 2, 1, None);
+    b.read(first, 0, &building.tiled, true);
+    p.issued(first);
+    f.settle();
+    let told: Vec<u32> = lock(&b.slots.said).iter().map(|s| s.0).collect();
+    assert_eq!(told, if files_opt2() { [2, 1] } else { [1, 2] });
+    b.holds(finer, &road, 0);
+    b.holds(first, &building, 0);
+    b.quiet();
+}
+
+/// What a handle had comes out of the books whole, so that nobody lets go of it while they are locked.
+#[test]
+fn a_texture_nothing_names_is_let_go_of_outside_the_books() {
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 128, 128, 1, 8, 98), 62);
+    let l = Loaded { desc: file.key, memory: file.tiled.as_ptr() as usize, size: file.tiled.len() as u64, row_prefix_len: 64 };
+    let handle = f.hand_out_loaded(&l);
+    f.settle();
+    let tex = b.texture(handle).expect("a texture");
+    let mut books = f.books();
+    assert!(f.unnamed(&mut books, handle).is_none(), "nobody has said anything of it yet");
+    books.get(handle).and_then(|r| r.loaded.as_mut()).expect("a loaded one").told = true;
+    let gone = f.unnamed(&mut books, handle).expect("what it had");
+    assert!(books.get(handle).is_none());
+    drop(books);
+    assert!(gone.shown.as_ref().is_some_and(|t| Arc::ptr_eq(t, &tex)));
+    let held = Arc::strong_count(&tex);
+    drop(gone);
+    assert!(Arc::strong_count(&tex) < held);
+    assert!(f.unnamed(&mut f.books(), handle).is_none());
+    b.quiet();
+}
+
+/// The engine's workers spin while they wait. With more of them than processors, whoever needs a texture is still not kept waiting for their turns.
+#[test]
+fn who_needs_a_texture_does_not_wait_for_threads_that_spin() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
+    const ALONE: &str = "TEQUILA_TEST_SPINS";
+    if std::env::var_os(ALONE).is_none() {
+        // (In a process of its own: the threads go on until it ends, as in the game, and would beside the other tests.)
+        let of_this = ["--exact", "render::files::tests::who_needs_a_texture_does_not_wait_for_threads_that_spin", "--test-threads=1", "--nocapture"];
+        let ended = std::process::Command::new(std::env::current_exe().unwrap()).args(of_this).env(ALONE, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(ended.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ended.stderr));
+        return;
+    }
+    let Some(b) = Bench::new() else { return };
+    // (One processor stands for all of them: the third one, or the first where there are fewer.)
+    let one = if std::thread::available_parallelism().map_or(1, |n| n.get()) > 2 { 4 } else { 1 };
+    // SAFETY: the calling thread's own.
+    let there = move || assert_ne!(unsafe { SetThreadAffinityMask(GetCurrentThread(), one) }, 0);
+    let file = File::new(described(3, 256, 256, 1, 9, 98), 70);
+    let memory: Vec<Vec<u8>> = (0..8).map(|_| file.tiled.clone()).collect();
+    let all: Vec<u64> = memory.iter().map(|m| b.port.plain(m.as_ptr() as u64, &file.key).expect("a handle")).collect();
+    let there_all = || all.iter().all(|&handle| b.port.now(handle, None, Duration::from_secs(5)).is_some());
+    for loads in [false, true] {
+        let f = b.port.clone();
+        std::thread::spawn(move || {
+            there();
+            if loads { f.work_loads() } else { f.work() }
+        });
+    }
+    assert!(there_all());
+    let over = AtomicBool::new(false);
+    let mut took = Vec::new();
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| {
+                there();
+                while !over.load(Relaxed) {
+                    std::hint::spin_loop();
+                }
+            });
+        }
+        for _ in 0..100 {
+            memory.iter().for_each(|m| b.port.memory_written(m.as_ptr() as u64));
+            let began = Instant::now();
+            assert!(there_all());
+            took.push(began.elapsed());
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        over.store(true, Relaxed);
+    });
+    took.sort_unstable();
+    println!("half {:?}, 95 of 100 {:?}, the longest {:?}", took[50], took[94], took[99]);
+    // (A few may stand behind another test's work.)
+    assert!(took[94] < Duration::from_millis(20), "{took:?}");
+    b.quiet();
+}
+
 #[test]
 fn landed_pieces_are_counted_once() {
     let mut l = Landed::default();
@@ -609,4 +847,10 @@ fn kept_textures_are_capped_by_vram_tier_pressure_and_override() {
     // Unknown DXGI budget falls back to UNTOLD and honors manual override.
     assert_eq!(kept_most(None, 0, 0, 0, None), GIB);
     assert_eq!(kept_most(None, 0, 0, 0, Some("512")), 512 * MIB);
+}
+
+#[test]
+fn the_threads_of_loading_go_first_unless_it_is_refused() {
+    assert!([None, Some(""), Some("1"), Some("on")].into_iter().all(loads_go_first));
+    assert!(!["0", " Off ", "false", "NO"].into_iter().any(|v| loads_go_first(Some(v))));
 }

@@ -219,8 +219,11 @@ fn set_up() -> Result<Option<usize>, String> {
     tracing::info!("the PC: {}", panels::pc());
     at.own = player::begins(&at.data, &at.game);
     render::begins_again(&places);
+    // (Mods may leave no long stretch of low addresses free.)
+    render::space::reserve_low_addresses_early();
     // (Others' changes go into the program as it is, before ours.)
     mods::load_mods(own.info.size_of_image, own.info.entry_rva);
+    mods::truekeys::begin(&at.game, own.info.size_of_image);
     let image = larp_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
     settings::load(at.data.join("settings.ini"));
@@ -229,7 +232,7 @@ fn set_up() -> Result<Option<usize>, String> {
     if let Some(which) = card_options(&at).adapter {
         render::choose_card(Some(which));
     }
-    rows::begins(base, image.info().size_of_image as usize);
+    rows::begins(base, image.info().size_of_image as usize, &at.data.join("menu_style.ini"));
     larp_core::i18n::initialize(None);
     panels::load(at.data.join("settings.ini"));
     trainer::rows::load(&at.data.join("settings.ini"));
@@ -274,7 +277,10 @@ fn set_up() -> Result<Option<usize>, String> {
         panels::install();
         advice::begins();
         achievements::install(base, &game.storage);
-        achievements::pause::install(base, image.info().size_of_image as usize);
+        // (The game's own pause menu stays untouched unless asked for.)
+        if achievements::pause::asked() {
+            achievements::pause::install(base, image.info().size_of_image as usize);
+        }
         // (Only with `LARP_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         player::photos::install(base);
@@ -329,6 +335,13 @@ fn crashes(at: &Folders, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_addresses_are_taken_before_mods_load() {
+        let source = include_str!("start.rs");
+        let at = |call: &str| source.find(call).unwrap();
+        assert!(at("render::space::reserve_low_addresses_early();") < at("mods::load_mods("));
+    }
 
     #[test]
     fn an_error_is_said_with_its_causes() {

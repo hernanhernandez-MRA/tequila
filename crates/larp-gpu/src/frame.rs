@@ -547,7 +547,8 @@ impl FrameClock {
         match (asked_us, self.configured_fps) {
             // Adapted from @Anon0ne's #1073. Series S can request 60 Hz for a
             // configured 40 FPS at boot and on later display commits (#1023).
-            (16_667, Some(40)) => Duration::from_micros(25_000),
+            // Cover the same 60 Hz fallback for the 25 FPS cap.
+            (16_667, Some(fps @ (25 | 40))) => interval_of(fps),
             // The title never asks for more than 60 Hz, whatever its limit.
             // Slower requests (30 FPS sequences) stay the title's.
             (16_667, Some(fps)) if fps > 60 => interval_of(fps),
@@ -629,6 +630,7 @@ pub(crate) extern "system" fn wait(
     token: *mut u64,
 ) -> HRESULT {
     larp_tracy::title_thread_name("title: waits for frame events");
+    crate::busythreads::here(crate::busythreads::Role::FrameEvents);
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
     let index = (kind as usize).min(LAST.len() - 1);
@@ -1224,7 +1226,7 @@ mod tests {
 
     #[test]
     fn caps_stay_on_the_original_phase() {
-        for hz in [30, 40, 60, 120, 240] {
+        for hz in [25, 30, 40, 60, 120, 240] {
             let interval = Duration::from_micros((1_000_000 + hz / 2) / hz);
             let mut clock = Clock { interval, ..rebasing_clock() };
             let start = clock.start;
@@ -1245,6 +1247,23 @@ mod tests {
         clock.apply(Some(30), None, 100);
         assert_eq!(clock.effective_interval_us(16_667, 104), Duration::from_micros(33_333));
         assert_eq!(clock.effective_interval_us(25_000, 105), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn frame_rate_25_handles_boot_live_changes_and_title_sequences() {
+        let us = Duration::from_micros;
+        let mut clock = FrameClock { configured_fps: Some(25), ..Default::default() };
+        assert_eq!(clock.effective_interval_us(16_667, 0), us(40_000));
+        assert_eq!(clock.effective_interval_us(40_000, 1), us(40_000));
+        clock.apply(Some(25), None, 100);
+        assert_eq!(clock.base, Some(us(40_000)));
+        assert_eq!(clock.effective_interval_us(16_667, 104), us(40_000));
+        assert_eq!(clock.effective_interval_us(16_667, 105), us(40_000));
+        for asked in [33_333, 50_000] {
+            assert_eq!(clock.effective_interval_us(asked, 106), us(asked.into()));
+        }
+        clock.apply(None, Some(60), 107);
+        assert_eq!(clock.effective_interval_us(16_667, 112), SIXTIETH);
     }
 
     #[test]

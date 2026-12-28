@@ -62,19 +62,80 @@ impl Check {
     }
 }
 
+/// Maximum pixel count considered "light" (1080p 16:9) for 7–10 GB cards.
+const MAX_LIGHT_PIXELS: u64 = 1920 * 1080;
+
+/// Parse `(width, height)` from strings like `"1920x1080"` or `"2560×1440"`.
+/// Returns `None` for `"default"`, `"auto"`, empty, or malformed values.
+fn parse_resolution(resolution: &str) -> Option<(u32, u32)> {
+    let (w, h) = resolution.trim().split_once(['x', 'X', '×'])?;
+    let w = w.trim().parse::<u32>().ok()?;
+    let h = h.trim().parse::<u32>().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn is_upscaler_name(upscaler: &str) -> bool {
+    matches!(
+        upscaler.trim().to_ascii_lowercase().as_str(),
+        "dlss" | "fsr" | "xess" | "dittosr" | "auto" | "default"
+    )
+}
+
+/// Whether `upscaler` with `upscaler_mode` actively reduces internal render
+/// resolution (DLAA / Native AA does not save VRAM).
+fn is_upscaler_active(upscaler: &str, upscaler_mode: &str) -> bool {
+    if upscaler_mode.trim().eq_ignore_ascii_case("native") {
+        return false;
+    }
+    is_upscaler_name(upscaler)
+}
+
 /// Recommended console profile and texture detail for a card with
-/// `vram_gb` GB: Series S up to 10 GB, textures two levels down up to 6 GB
-/// (suggested, never forced: the Setup tab applies it on request).
-pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
+/// `vram_gb` GB, target `resolution` `(width, height)`, `upscaler`, and
+/// `upscaler_mode`:
+/// - `< 7 GB`: Series S, textures two levels down.
+/// - `7..11 GB`: Series S above 1920×1080 pixels (or unknown resolution)
+///   without active upscaling (native AA counts as unscaled); no forced
+///   warning at `<= 1920×1080` pixels or with downscaling upscaler active.
+/// - `>= 11 GB`: no restriction.
+/// (Suggested, never forced: the Setup tab applies it on request.)
+pub fn recommended_preset_for_ex(
+    vram_gb: f64,
+    resolution: Option<(u32, u32)>,
+    upscaler: &str,
+    upscaler_mode: &str,
+) -> Option<(&'static str, &'static str)> {
     if vram_gb <= 0.0 {
         None
     } else if vram_gb < 7.0 {
         Some(("series-s", "2 levels down"))
     } else if vram_gb < 11.0 {
-        Some(("series-s", "default"))
+        let light_res = resolution.is_some_and(|(w, h)| (w as u64) * (h as u64) <= MAX_LIGHT_PIXELS);
+        if light_res || is_upscaler_active(upscaler, upscaler_mode) {
+            None
+        } else {
+            Some(("series-s", "default"))
+        }
     } else {
         None
     }
+}
+
+/// Backward-compatible wrapper around [`recommended_preset_for_ex`] that assumes
+/// standard 16:9 width from `height` and a non-native upscaler mode.
+#[allow(dead_code)]
+pub fn recommended_preset_for(
+    vram_gb: f64,
+    height: Option<u32>,
+    upscaler: &str,
+) -> Option<(&'static str, &'static str)> {
+    recommended_preset_for_ex(vram_gb, height.map(|h| (1920, h)), upscaler, "")
+}
+
+/// Backward-compatible VRAM-only wrapper around [`recommended_preset_for_ex`].
+#[allow(dead_code)]
+pub fn recommended_preset(vram_gb: f64) -> Option<(&'static str, &'static str)> {
+    recommended_preset_for_ex(vram_gb, None, "off", "")
 }
 
 // ---------------------------------------------------------------------------
@@ -104,13 +165,13 @@ fn within(child: &mut Command, limit: Duration) -> std::io::Result<ExitStatus> {
     }
 }
 
-fn run(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn run(program: &str, args: &[&str]) -> Option<String> {
     let out = command(program).args(args).output().ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The data of value `name` under `key` as `reg query` prints it.
-fn reg_value(key: &str, name: &str) -> Option<String> {
+pub(crate) fn reg_value(key: &str, name: &str) -> Option<String> {
     let text = run("reg.exe", &["query", key, "/v", name])?;
     parse_reg_value(&text, name)
 }
@@ -125,7 +186,7 @@ fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     })
 }
 
-fn dword(data: &str) -> Option<u32> {
+pub(crate) fn dword(data: &str) -> Option<u32> {
     u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
 }
 
@@ -159,19 +220,21 @@ fn elevated_powershell(script: &str) -> Result<()> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Default)]
-struct Facts {
-    gpu: String,
-    vendor: u32,
+pub(crate) struct Facts {
+    pub(crate) gpu: String,
+    pub(crate) vendor: u32,
     vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
-    nvidia_driver: Option<(u32, u32)>,
+    pub(crate) nvidia_driver: Option<(u32, u32)>,
+    /// Windows' own number for the driver, of any maker.
+    pub(crate) driver_raw: Option<String>,
     /// Hardware (non-software) adapters.
     adapters: usize,
     ram_gb: f64,
 }
 
 #[cfg(windows)]
-fn facts() -> Facts {
+pub(crate) fn facts() -> Facts {
     use windows::Win32::{
         Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE},
         System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -208,9 +271,11 @@ fn facts() -> Facts {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de {
-                    if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
-                        facts.nvidia_driver = Some(nvidia_version(umd as u64));
+                if let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID) {
+                    let umd = umd as u64;
+                    facts.driver_raw = Some([48, 32, 16, 0].map(|by| (umd >> by & 0xffff).to_string()).join("."));
+                    if desc.VendorId == 0x10de {
+                        facts.nvidia_driver = Some(nvidia_version(umd));
                     }
                 }
             }
@@ -233,6 +298,7 @@ fn facts() -> Facts {
         nvidia_driver,
         adapters,
         ram_gb: crate::config::host_ram() as f64 / (1u64 << 30) as f64,
+        driver_raw: None,
     }
 }
 
@@ -418,8 +484,17 @@ fn check_driver(facts: &Facts) -> Option<Check> {
     })
 }
 
-fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
-    let (want_console, want_texture) = recommended_preset(facts.vram_gb)?;
+fn check_preset(
+    facts: &Facts,
+    console: &str,
+    texture: &str,
+    resolution: &str,
+    upscaler: &str,
+    upscaler_mode: &str,
+) -> Option<Check> {
+    let parsed = parse_resolution(resolution);
+    let (want_console, want_texture) =
+        recommended_preset_for_ex(facts.vram_gb, parsed, upscaler, upscaler_mode)?;
     let title = "Settings for your VRAM";
     let ok = console == want_console && (want_texture == "default" || texture == want_texture);
     let wanted = if want_texture == "default" {
@@ -427,10 +502,29 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
     } else {
         "Series S and Texture Detail −2 levels (fixes textures staying black or blurry on 6 GB cards)".to_owned()
     };
-    Some(if ok {
-        Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {:.0} GB: {wanted}.", facts.vram_gb))
+    let reason = if want_texture == "default" {
+        let res = parsed
+            .map(|(w, h)| {
+                if (w as u64) * 9 == (h as u64) * 16 {
+                    format!(" at {h}p")
+                } else {
+                    format!(" at {w}×{h}")
+                }
+            })
+            .unwrap_or_default();
+        let up = if is_upscaler_name(upscaler) && upscaler_mode.trim().eq_ignore_ascii_case("native") {
+            " with native AA"
+        } else {
+            " without upscaling"
+        };
+        format!("{:.0} GB{res}{up}", facts.vram_gb)
     } else {
-        Check::new("preset", title, Status::Warn, format!("Recommended for {:.0} GB: {wanted}.", facts.vram_gb))
+        format!("{:.0} GB", facts.vram_gb)
+    };
+    Some(if ok {
+        Check::new("preset", title, Status::Ok, format!("Matches the recommendation for {reason}: {wanted}."))
+    } else {
+        Check::new("preset", title, Status::Warn, format!("Recommended for {reason}: {wanted}."))
             .fix("Apply recommended", false, false)
     })
 }
@@ -479,6 +573,46 @@ fn check_native(config: &Config) -> Option<Check> {
     })
 }
 
+/// The size of the window onto the card's memory in `nvidia-smi -q -d MEMORY`, in MiB.
+fn bar1(text: &str) -> Option<u64> {
+    let (_, after) = text.split_once("BAR1 Memory Usage")?;
+    let line = after.lines().find(|line| line.trim_start().starts_with("Total"))?;
+    line.split_once(':')?.1.split_whitespace().next()?.parse().ok()
+}
+
+/// With Resizable BAR the window is as large as the memory; without it, 256 MiB.
+fn is_rebar(bar1_mib: u64, vram_mib: Option<u64>) -> bool {
+    vram_mib.map_or(bar1_mib > 256, |vram| bar1_mib > 256 && bar1_mib + 1024 >= vram)
+}
+
+/// Whether the processor sees all of an NVIDIA card's memory, as its driver says. `None`: another maker's, or not known.
+fn nvidia_rebar(vendor: u32, vram_mib: Option<u64>) -> Option<bool> {
+    // (Asked for memory alone: the full list has the card's serial number.)
+    let said = (vendor == 0x10de).then(|| run("nvidia-smi.exe", &["-q", "-d", "MEMORY"])).flatten()?;
+    Some(is_rebar(bar1(&said)?, vram_mib))
+}
+
+/// The native version does not start without Resizable BAR.
+fn check_rebar(facts: &Facts, native: bool) -> Option<Check> {
+    let vram_mib = (facts.vram_gb > 0.0).then_some((facts.vram_gb * 1024.0) as u64);
+    native.then(|| nvidia_rebar(facts.vendor, vram_mib)).flatten().map(told_rebar)
+}
+
+fn told_rebar(on: bool) -> Check {
+    let title = "Resizable BAR";
+    if on {
+        return Check::new("rebar", title, Status::Ok, "On (the Native version needs it).");
+    }
+    Check::new(
+        "rebar",
+        title,
+        Status::Bad,
+        "Off: the Native version cannot start, the game runs in Classic. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
+         NVIDIA Control Panel, Help, System Information then says \"Resizable BAR: Yes\". If it is on in the BIOS and does not work, update the BIOS. \
+         RTX 30 cards may need NVIDIA's firmware update as well; RTX 20 cards and older do not have it.",
+    )
+}
+
 fn check_gpu_preference(facts: &Facts, exes: &[PathBuf]) -> Option<Check> {
     if facts.adapters < 2 || !exes.first()?.is_file() {
         return None;
@@ -501,12 +635,39 @@ fn check_hags(facts: &Facts) -> Option<Check> {
     if facts.vendor != 0x10de {
         return None;
     }
-    let title = "Hardware-accelerated GPU scheduling";
     let mode = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d));
-    Some(match mode {
+    Some(hags_check(mode, windows_build()))
+}
+
+/// The first build of Windows 11.
+const WINDOWS_11_BUILD: u32 = 22000;
+
+/// `HwSchMode` is 2 for on and 1 for off. Windows writes it only once somebody chose: without it Windows 11 has
+/// the scheduling on, and Windows 10 off.
+fn hags_check(mode: Option<u32>, build: u32) -> Check {
+    let title = "Hardware-accelerated GPU scheduling";
+    match mode {
         Some(2) => Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation)."),
+        Some(1) => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
+        _ if build >= WINDOWS_11_BUILD => {
+            Check::new("hags", title, Status::Ok, "On by default in Windows 11 (needed for DLSS Frame Generation).")
+        }
         _ => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
-    })
+    }
+}
+
+/// The build of this Windows; 0 when unknown.
+#[cfg(windows)]
+fn windows_build() -> u32 {
+    use windows::{Wdk::System::SystemServices::RtlGetVersion, Win32::System::SystemInformation::OSVERSIONINFOW};
+    let mut version = OSVERSIONINFOW { dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    // SAFETY: the writable structure has the size recorded in dwOSVersionInfoSize.
+    if unsafe { RtlGetVersion(&mut version) }.is_ok() { version.dwBuildNumber } else { 0 }
+}
+
+#[cfg(not(windows))]
+fn windows_build() -> u32 {
+    0
 }
 
 /// The game's program, and files of the game beside it whose absence it stops on.
@@ -1199,7 +1360,7 @@ pub(crate) fn repair_bundled_sidecars(config: &Config, dir: &Path) -> Result<usi
 /// Summary of files inside `shader-replace/` compared against TEQUILA's own shipped list.
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
-    pub vodka_files: usize,
+    pub tequila_files: usize,
     missing: std::collections::BTreeSet<&'static str>,
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
@@ -1238,7 +1399,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     // Dev checkouts pointing directly at `shaders/replace` contain `.hlsl` sources.
     if files.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))) {
         audit.is_source_tree = true;
-        audit.vodka_files = files.len();
+        audit.tequila_files = files.len();
         return audit;
     }
     audit.missing.extend(release_shaders());
@@ -1248,7 +1409,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         };
         let lower = name.to_ascii_lowercase();
         if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
-            audit.vodka_files += 1;
+            audit.tequila_files += 1;
             audit.missing.remove(name);
         } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
             if lower == ".shader-pack-version" {
@@ -1306,7 +1467,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         };
         return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
     }
-    if audit.vodka_files == 0 && !audit.is_source_tree {
+    if audit.tequila_files == 0 && !audit.is_source_tree {
         return Check::new(
             "shaders",
             title,
@@ -1335,7 +1496,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} TEQUILA shader files, no foreign shader packs).", audit.vodka_files),
+        format!("Clean ({} TEQUILA shader files, no foreign shader packs).", audit.tequila_files),
     )
 }
 
@@ -1563,14 +1724,46 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
 }
 
 /// Every check, for the launcher's config and the settings it read.
-pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
+pub fn run_checks(
+    config: &Config,
+    root: &Path,
+    console: &str,
+    texture: &str,
+    upscaler: &str,
+    upscaler_mode: &str,
+) -> Vec<Check> {
+    let mut checks = quiet_checks(config, root, console, texture, upscaler, upscaler_mode);
+    // (After the pagefile.)
+    let at = checks.iter().position(|check| check.id == "pagefile").map_or(checks.len(), |at| at + 1);
+    if let Some(check) = check_nvprofile(&facts(), &config.paths.larp_exe, root) {
+        checks.insert(at, check);
+    }
+    checks
+}
+
+/// The checks that start no program of ours.
+pub fn quiet_checks(
+    config: &Config,
+    root: &Path,
+    console: &str,
+    texture: &str,
+    upscaler: &str,
+    upscaler_mode: &str,
+) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
     #[allow(unused_variables)]
     let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
-    checks.extend(check_preset(&facts, console, texture));
+    checks.extend(check_preset(
+        &facts,
+        console,
+        texture,
+        &config.launch.resolution,
+        upscaler,
+        upscaler_mode,
+    ));
     #[cfg(windows)]
     {
         checks.push(check_pagefile(&facts));
@@ -1590,6 +1783,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks.extend(check_overlays(&procs));
     checks.push(check_memory(&facts, &config.paths.cache_dir));
     checks.extend(check_native(config));
+    checks.extend(check_rebar(&facts, crate::native::chosen(config)));
     checks
 }
 /// Applies the system fix of check `id` (the preset is the frontend's).
@@ -1695,7 +1889,7 @@ fn story_slots(saves: &Path) -> (usize, u64) {
 
 /// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
 /// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
-/// `extra` (a folder the user picked). VODKA's own `current` is left out.
+/// `extra` (a folder the user picked). VK's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
@@ -1754,8 +1948,8 @@ fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
     Ok(copied)
 }
 
-/// Copies the saves of `source` (a `data` folder) into VODKA's `data_dir`,
-/// after moving VODKA's own saves to `saves-backup-<time>` beside them.
+/// Copies the saves of `source` (a `data` folder) into VK's `data_dir`,
+/// after moving VK's own saves to `saves-backup-<time>` beside them.
 pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
     let from = source.join(TITLE).join("saves");
     if !from.is_dir() {
@@ -1781,11 +1975,224 @@ mod tests {
 
     #[test]
     fn presets_follow_vram() {
+        // Backward-compatible wrapper matches recommended_preset_for(_, None, "off").
+        for vram in [0.0, -4.0, 5.9, 6.99, 7.0, 8.0, 10.0, 10.99, 11.0, 12.0, 16.0] {
+            assert_eq!(recommended_preset(vram), recommended_preset_for(vram, None, "off"), "vram={vram}");
+        }
         assert_eq!(recommended_preset(5.9), Some(("series-s", "2 levels down")));
         assert_eq!(recommended_preset(8.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
         assert_eq!(recommended_preset(0.0), None);
+
+        // Non-positive, NaN, and sentinel values return None.
+        for vram in [0.0, -0.0, -1.0, f64::NAN, f64::NEG_INFINITY] {
+            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), None, "vram={vram}");
+            assert_eq!(recommended_preset_for(vram, None, "dlss"), None, "vram={vram}");
+        }
+
+        // < 7 GB always recommends Series S + 2 levels down regardless of resolution/upscaler.
+        for vram in [0.1, 4.0, 6.0, 6.99] {
+            assert_eq!(recommended_preset_for(vram, Some(720), "dlss"), Some(("series-s", "2 levels down")));
+            assert_eq!(recommended_preset_for(vram, Some(1080), "dlss"), Some(("series-s", "2 levels down")));
+            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), Some(("series-s", "2 levels down")));
+            assert_eq!(recommended_preset_for(vram, None, "auto"), Some(("series-s", "2 levels down")));
+        }
+
+        // 7..11 GB: no warning at <= 1080p or when an upscaler is active.
+        for vram in [7.0, 8.0, 10.0, 10.99] {
+            assert_eq!(recommended_preset_for(vram, Some(720), "off"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1080), "off"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1440), "dlss"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1440), " FSR "), None);
+            assert_eq!(recommended_preset_for(vram, Some(2160), "XeSS"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1440), "auto"), None);
+            assert_eq!(recommended_preset_for(vram, Some(1440), "default"), None);
+            assert_eq!(recommended_preset_for(vram, None, "dlss"), None);
+        }
+
+        // 7..11 GB: recommend Series S at 1440p+ or unknown resolution without upscaling.
+        for vram in [7.0, 8.0, 10.0, 10.99] {
+            assert_eq!(recommended_preset_for(vram, Some(1081), "off"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, Some(1440), "off"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, Some(2160), "off"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, None, "off"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, None, ""), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for(vram, Some(1440), "unknown"), Some(("series-s", "default")));
+        }
+
+        // 7..11 GB: ultrawide > 1920x1080 pixels counts as heavy; native AA counts as unscaled.
+        for vram in [7.0, 8.0, 10.0, 10.99] {
+            assert_eq!(recommended_preset_for_ex(vram, Some((1920, 1080)), "off", ""), None);
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1080)), "off", ""), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((3440, 1080)), "off", ""), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1080)), "dlss", "quality"), None);
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "dlss", "native"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "fsr", " Native "), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "xess", "NATIVE"), Some(("series-s", "default")));
+            assert_eq!(recommended_preset_for_ex(vram, Some((2560, 1440)), "dlss", "quality"), None);
+        }
+
+        // >= 11 GB: no restriction.
+        for vram in [11.0, 12.0, 16.0, 24.0, f64::INFINITY] {
+            assert_eq!(recommended_preset_for(vram, Some(2160), "off"), None);
+            assert_eq!(recommended_preset_for(vram, None, "off"), None);
+        }
+    }
+
+    #[test]
+    fn parse_resolution_handles_valid_and_edge_cases() {
+        assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
+        assert_eq!(parse_resolution("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_resolution("2560×1080"), Some((2560, 1080)));
+        assert_eq!(parse_resolution("2560×1440"), Some((2560, 1440)));
+        assert_eq!(parse_resolution("3840X2160"), Some((3840, 2160)));
+        assert_eq!(parse_resolution(" 1920 x 1080 "), Some((1920, 1080)));
+        for bad in [
+            "default",
+            "auto",
+            "Auto",
+            "",
+            "   ",
+            "0x1080",
+            "1920x0",
+            "0x0",
+            "-1920x1080",
+            "1920x-1080",
+            "1920",
+            "1920x1080x60",
+            "99999999999x1080",
+            "bad",
+        ] {
+            assert_eq!(parse_resolution(bad), None, "input={bad:?}");
+        }
+    }
+
+    #[test]
+    fn is_upscaler_active_normalizes_case_and_whitespace() {
+        for active in [
+            "dlss", "DLSS", " dlss ", "fsr", " FSR ", "xess", "XeSS", "dittosr", "DittoSR", "auto", "AUTO", "default", "Default",
+        ] {
+            assert!(is_upscaler_active(active, ""), "expected active for {active:?}");
+            assert!(is_upscaler_active(active, "quality"), "expected active for {active:?} quality");
+            assert!(!is_upscaler_active(active, "native"), "expected inactive for {active:?} native");
+            assert!(!is_upscaler_active(active, " Native "), "expected inactive for {active:?} Native");
+        }
+        for inactive in ["off", "OFF", " off ", "", "   ", "none", "taa", "unknown"] {
+            assert!(!is_upscaler_active(inactive, ""), "expected inactive for {inactive:?}");
+            assert!(!is_upscaler_active(inactive, "quality"), "expected inactive for {inactive:?} quality");
+        }
+    }
+
+    #[test]
+    fn check_preset_reports_status_fix_and_reason() {
+        // 6 GB: warn when console or texture detail does not match.
+        let f6 = Facts { vram_gb: 6.0, ..Facts::default() };
+        let warn6 = check_preset(&f6, "series-x", "default", "1920x1080", "dlss", "quality").unwrap();
+        assert_eq!(warn6.status, Status::Warn);
+        assert_eq!(warn6.fix, Some("Apply recommended"));
+        assert!(warn6.detail.contains("6 GB"), "got: {}", warn6.detail);
+
+        let warn6_tex = check_preset(&f6, "series-s", "default", "1920x1080", "dlss", "quality").unwrap();
+        assert_eq!(warn6_tex.status, Status::Warn);
+        assert_eq!(warn6_tex.fix, Some("Apply recommended"));
+
+        let ok6 = check_preset(&f6, "series-s", "2 levels down", "1920x1080", "dlss", "quality").unwrap();
+        assert_eq!(ok6.status, Status::Ok);
+        assert_eq!(ok6.fix, None);
+
+        // 8 GB at 1440p without upscaling: warn with explicit reason.
+        let f8 = Facts { vram_gb: 8.0, ..Facts::default() };
+        let warn8 = check_preset(&f8, "series-x", "default", "2560x1440", "off", "").unwrap();
+        assert_eq!(warn8.status, Status::Warn);
+        assert_eq!(warn8.fix, Some("Apply recommended"));
+        assert!(warn8.detail.contains("8 GB at 1440p without upscaling"), "got: {}", warn8.detail);
+
+        let ok8 = check_preset(&f8, "series-s", "default", "2560x1440", "off", "").unwrap();
+        assert_eq!(ok8.status, Status::Ok);
+        assert_eq!(ok8.fix, None);
+        assert!(ok8.detail.contains("8 GB at 1440p without upscaling"), "got: {}", ok8.detail);
+
+        // 8 GB at ultrawide 2560x1080 without upscaling: warns with W×H format.
+        let warn8_uw = check_preset(&f8, "series-x", "default", "2560x1080", "off", "").unwrap();
+        assert_eq!(warn8_uw.status, Status::Warn);
+        assert!(warn8_uw.detail.contains("8 GB at 2560×1080 without upscaling"), "got: {}", warn8_uw.detail);
+
+        // 8 GB at 1440p with DLSS Native (DLAA): warns with explicit native AA reason.
+        let warn8_native = check_preset(&f8, "series-x", "default", "2560x1440", "dlss", "native").unwrap();
+        assert_eq!(warn8_native.status, Status::Warn);
+        assert!(warn8_native.detail.contains("8 GB at 1440p with native AA"), "got: {}", warn8_native.detail);
+
+        // 8 GB with unknown resolution and no upscaler: omits resolution in reason.
+        let warn8_auto = check_preset(&f8, "series-x", "default", "default", "off", "").unwrap();
+        assert_eq!(warn8_auto.status, Status::Warn);
+        assert!(warn8_auto.detail.contains("8 GB without upscaling"), "got: {}", warn8_auto.detail);
+
+        // 8 GB at 1080p or with downscaling upscaler active: no check emitted.
+        assert!(check_preset(&f8, "series-x", "default", "1920x1080", "off", "").is_none());
+        assert!(check_preset(&f8, "series-x", "default", "2560x1440", "dlss", "quality").is_none());
+
+        // 0 GB and >= 11 GB: no check emitted.
+        assert!(check_preset(&Facts { vram_gb: 0.0, ..Facts::default() }, "series-x", "default", "2560x1440", "off", "").is_none());
+        assert!(check_preset(&Facts { vram_gb: 11.0, ..Facts::default() }, "series-x", "default", "3840x2160", "off", "").is_none());
+    }
+
+    #[test]
+    fn ipc_pc_checks_deserializes_without_upscaler() {
+        #[derive(serde::Deserialize)]
+        struct PcChecksArgs {
+            console: String,
+            texture: String,
+            upscaler: Option<String>,
+            upscaler_mode: Option<String>,
+        }
+
+        let legacy: PcChecksArgs =
+            serde_json::from_str(r#"{"console":"series-x","texture":"default"}"#).unwrap();
+        assert_eq!(legacy.console, "series-x");
+        assert_eq!(legacy.texture, "default");
+        assert_eq!(legacy.upscaler, None);
+        assert_eq!(legacy.upscaler_mode, None);
+        assert_eq!(
+            recommended_preset_for_ex(
+                8.0,
+                Some((2560, 1440)),
+                legacy.upscaler.as_deref().unwrap_or(""),
+                legacy.upscaler_mode.as_deref().unwrap_or(""),
+            ),
+            Some(("series-s", "default"))
+        );
+
+        let null_up: PcChecksArgs =
+            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":null,"upscaler_mode":null}"#).unwrap();
+        assert_eq!(null_up.upscaler, None);
+        assert_eq!(null_up.upscaler_mode, None);
+
+        let with_up: PcChecksArgs =
+            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":"dlss","upscaler_mode":"quality"}"#).unwrap();
+        assert_eq!(with_up.upscaler.as_deref(), Some("dlss"));
+        assert_eq!(with_up.upscaler_mode.as_deref(), Some("quality"));
+        assert_eq!(
+            recommended_preset_for_ex(
+                8.0,
+                Some((2560, 1440)),
+                with_up.upscaler.as_deref().unwrap_or(""),
+                with_up.upscaler_mode.as_deref().unwrap_or(""),
+            ),
+            None
+        );
+
+        let native_up: PcChecksArgs =
+            serde_json::from_str(r#"{"console":"series-x","texture":"default","upscaler":"dlss","upscaler_mode":"native"}"#).unwrap();
+        assert_eq!(
+            recommended_preset_for_ex(
+                8.0,
+                Some((2560, 1440)),
+                native_up.upscaler.as_deref().unwrap_or(""),
+                native_up.upscaler_mode.as_deref().unwrap_or(""),
+            ),
+            Some(("series-s", "default"))
+        );
     }
 
     #[test]
@@ -1854,15 +2261,33 @@ mod tests {
         let games = temp.path().join("games");
         let whole = games.join("vi");
         game_in(&whole);
-        for wrong in [whole.join("bin"), games.clone(), games.join("VODKA"), games.join("not there")] {
+        for wrong in [whole.join("bin"), games.clone(), games.join("TEQUILA"), games.join("not there")] {
             let _ = (wrong != games.join("not there")).then(|| fs::create_dir_all(&wrong));
             assert_eq!(check_game_files(&wrong).folder.as_deref(), Some(&*whole), "{}", wrong.display());
         }
         // Not one that lacks a file itself, nor any further away.
         fs::remove_file(whole.join("appdata0.rpf")).unwrap();
-        assert_eq!(game_nearby(&games.join("VODKA")), None);
+        assert_eq!(game_nearby(&games.join("TEQUILA")), None);
         game_in(&whole);
         assert_eq!(game_nearby(temp.path()), None);
+    }
+
+    #[test]
+    fn unset_gpu_scheduling_is_on_in_windows_11_only() {
+        for build in [22000, 22631, 26100] {
+            let check = hags_check(None, build);
+            assert_eq!((check.status, check.fix), (Status::Ok, None), "build {build}");
+        }
+        for build in [0, 19045, 21999] {
+            let check = hags_check(None, build);
+            assert_eq!((check.status, check.fix), (Status::Warn, Some("Turn on")), "build {build}");
+        }
+        // An explicit choice counts on both.
+        for build in [19045, 22000, 26100] {
+            assert_eq!(hags_check(Some(2), build).status, Status::Ok);
+            let off = hags_check(Some(1), build);
+            assert_eq!((off.status, off.fix), (Status::Warn, Some("Turn on")));
+        }
     }
 
     #[test]
@@ -1870,8 +2295,8 @@ mod tests {
         let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\GraphicsDrivers\r\n    HwSchMode    REG_DWORD    0x2\r\n\r\n";
         assert_eq!(parse_reg_value(text, "HwSchMode").as_deref(), Some("0x2"));
         assert_eq!(dword("0x2"), Some(2));
-        let text = "    F:\\Games\\vodka.exe    REG_SZ    GpuPreference=2;\r\n";
-        assert_eq!(parse_reg_value(text, "F:\\Games\\vodka.exe").as_deref(), Some("GpuPreference=2;"));
+        let text = "    F:\\Games\\tequila.exe    REG_SZ    GpuPreference=2;\r\n";
+        assert_eq!(parse_reg_value(text, "F:\\Games\\tequila.exe").as_deref(), Some("GpuPreference=2;"));
     }
 
     #[test]
@@ -1890,18 +2315,18 @@ mod tests {
         let slot = larp.join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();
-        let vodka = temp.path().join("vodka");
-        let own = vodka.join(TITLE).join("saves").join("old");
+        let tequila = temp.path().join("tequila");
+        let own = tequila.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
-        let found = find_saves(&vodka, Some(&larp));
+        let found = find_saves(&tequila, Some(&larp));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slots, 1);
 
-        let message = import_saves(&larp, &vodka).unwrap();
+        let message = import_saves(&larp, &tequila).unwrap();
         assert!(message.contains("Imported 1"), "{message}");
-        assert!(vodka.join(TITLE).join("saves").join("0009000000000001").is_dir());
-        let backups = fs::read_dir(vodka.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
+        assert!(tequila.join(TITLE).join("saves").join("0009000000000001").is_dir());
+        let backups = fs::read_dir(tequila.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
         assert_eq!(backups, 1);
     }
 
@@ -2010,13 +2435,32 @@ mod tests {
     }
 
     #[test]
+    fn resizable_bar_is_read_from_the_size_of_the_window() {
+        let text = "    FB Memory Usage\n        Total                     : 8188 MiB\n    BAR1 Memory Usage\n        Total                     : 8192 MiB\n        Used                      : 8135 MiB\n";
+        assert_eq!(bar1(text), Some(8192));
+        assert_eq!(bar1("nothing"), None);
+        assert!(is_rebar(8192, Some(7956)) && is_rebar(16384, Some(15900)));
+        assert!(!is_rebar(256, Some(7956)) && !is_rebar(256, None));
+    }
+
+    #[test]
+    fn missing_resizable_bar_is_told_before_the_native_version_is_tried() {
+        let (on, off) = (told_rebar(true), told_rebar(false));
+        assert_eq!((on.status, off.status, off.id), (Status::Ok, Status::Bad, "rebar"));
+        assert!(["BIOS", "Above 4G Decoding", "Classic"].iter().all(|part| off.detail.contains(part)) && off.fix.is_none());
+        // Whoever plays the classic version does not need it, and of another maker's card nothing is known here.
+        assert!(check_rebar(&Facts { vendor: 0x10de, ..Facts::default() }, false).is_none());
+        assert!(check_rebar(&Facts { vendor: 0x1002, ..Facts::default() }, true).is_none());
+    }
+
+    #[test]
     fn shader_replace_audit_flags_and_removes_foreign_packs() {
         assert!(!SHIPPED_SHADERS.is_empty(), "build.rs should populate SHIPPED_SHADERS");
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
         fs::create_dir_all(&dir).unwrap();
         let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"vodka").unwrap();
+        fs::write(dir.join(shipped), b"tequila").unwrap();
 
         let mut cfg = Config::default();
         cfg.paths.shader_replace = dir.clone();
@@ -2033,7 +2477,7 @@ mod tests {
 
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
-        assert!(dir.join(shipped).is_file(), "VODKA's shipped file must remain");
+        assert!(dir.join(shipped).is_file(), "TEQUILA's shipped file must remain");
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
 

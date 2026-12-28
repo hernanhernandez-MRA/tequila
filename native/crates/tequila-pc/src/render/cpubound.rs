@@ -309,7 +309,7 @@ mod tests {
     #[test]
     fn reports_that_stand_still_say_nothing() {
         let mut w = Watch::new();
-        let mut present = |w: &mut Watch, epoch, n: u64, newest| {
+        let present = |w: &mut Watch, epoch, n: u64, newest| {
             w.frame(FREE, [epoch, 0], [n, n], |r| {
                 r.reports = reports(newest, 5_000);
                 0

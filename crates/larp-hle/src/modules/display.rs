@@ -57,7 +57,7 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 1: enabled (HDR10 when `hdr = on` / `LARP_HDR=1` and the Windows display is in HDR),
+/// 1: enabled (HDR10 when `hdr` / `LARP_HDR` is `on` or `renodx` and the Windows display is in HDR),
 /// 2: disabled (SDR), also once the swap chain refused HDR10.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
     if let Some([min, max, max_full]) = larp_gpu::hdr::title_display_info() {
@@ -68,7 +68,7 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
                 info.cast::<[f32; 3]>().write([min, max, max_full]);
             }
         }
-        tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
+        tracing::info!(preference, min, max, max_full, renodx = larp_gpu::hdr::is_renodx(), "HDR mode: enabled (HDR10)");
         return 1;
     }
     tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");

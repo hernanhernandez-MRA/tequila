@@ -158,11 +158,82 @@ fn a_window_gets_its_own_queue_and_loses_it() {
     assert!(said.is_empty(), "{}", said.join(" | "));
 }
 
+#[test]
+fn failed_prewarm_keeps_the_chain_and_draws_every_panel_on_creation_and_resize() {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+
+    if !super::super::dlss_inputs::says("LARP_PC_PANEL_PREWARM") {
+        return;
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    let every = Every::default();
+    let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(every.clone()), hidden, |_| Vec::new()).unwrap();
+    let mut s = lock(&screen.0);
+    s.apart = || false;
+    let cbv = s.pass.pane_signature.is_some();
+    let mut swap = None;
+    for (i, failed) in [Draw::Picture, Draw::InlinePanel, Draw::Panel].into_iter().enumerate() {
+        if failed == Draw::Panel && !cbv {
+            break;
+        }
+        let (size, format) = if i == 1 { ([32, 16], 87) } else { ([16, 8], 28) };
+        let object = 0x100 + i;
+        let _held = texture(&gpu, &textures, object, size, format, |_, _| 0xff00_0000);
+        let planes = [plane(&object, 0)];
+        let format = shown_as(format).unwrap();
+
+        // Fail the shared upload on creation too. A later resize can reclaim the lazy pages.
+        FAIL_NEXT_PIPELINE.set(Some(failed));
+        FAIL_NEXT_UPLOAD.set(i == 0);
+        s.over = |_| Vec::new();
+        assert!(s.show(&planes, None).unwrap());
+        assert!(FAIL_NEXT_PIPELINE.get().is_none() && !FAIL_NEXT_UPLOAD.get());
+        let chain = s.chain.as_ref().unwrap();
+        assert_eq!((chain.size, chain.format), (size, format));
+        assert_eq!(&chain.swap, swap.get_or_insert_with(|| chain.swap.clone()));
+        let has = |draw| s.pass.made.iter().any(|(key, _)| *key == (format, draw));
+        assert!(has(Draw::Picture), "the first draw retries the picture");
+        assert_eq!(has(Draw::InlinePanel), failed != Draw::InlinePanel);
+        assert_eq!(has(Draw::Panel), cbv && failed != Draw::Panel);
+        assert_eq!(s.pass.slots.shared, i != 0);
+        if i != 0 {
+            assert_eq!(s.pass.slots.pages.len(), 1);
+            assert_eq!(s.pass.slots.pages[0].0, s.sheets.all[0].buffer);
+        }
+
+        // Each draw has its own pixel. The last one needs inline constants even with CBVs enabled.
+        s.over = |_| (0..=SHARED_PANES as u32).map(|x| Arc::new(Pane { at: [x, 0], size: [1; 2], texels: vec![0xff00_ff00] })).collect();
+        let (psos, uploads) = PRESENT_CREATIONS.get();
+        assert!(s.show(&planes, None).unwrap());
+        assert!(s.whys.is_empty(), "{:?}", s.whys);
+        if i == 0 {
+            assert!(PRESENT_CREATIONS.get().1 > uploads, "the first panels allocate lazily");
+        } else {
+            assert_eq!(PRESENT_CREATIONS.get(), (psos + 1, uploads), "only the missing pipeline is created");
+        }
+        let shots = lock(&every.0);
+        assert_eq!(shots.len(), 2 * (i + 1));
+        let shot = shots.last().unwrap();
+        assert_eq!((shot.size, shot.format), (size, format));
+        for x in 0..=SHARED_PANES as u32 {
+            assert_eq!(at(shot, x, 0), 0xff00_ff00, "panel {x} on frame {}", s.shown);
+        }
+        assert_eq!(at(shot, 0, 1), 0xff00_0000);
+    }
+    let window = s.chain.as_ref().unwrap().window;
+    drop(swap);
+    drop(s);
+    drop(screen);
+    // SAFETY: this thread created the window and the chain has retired.
+    unsafe { DestroyWindow(HWND(window as _)) }.unwrap();
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
 fn shown_by(apart: fn() -> bool) {
-    // Both queue modes use the same panel callback. Keep its frame sequence intact
-    // from the reset of ASKED through the last per-flight panel readback.
-    static PANEL_RUN: Mutex<()> = Mutex::new(());
-    let _run = lock(&PANEL_RUN);
+    // Both queue variants reset and advance the same panel sequence. Own it for the whole capture.
+    static CAPTURE: Mutex<()> = Mutex::new(());
+    let _capture = lock(&CAPTURE);
     let Some(gpu) = Gpu::get() else { return };
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
     let every = Every::default();
@@ -1101,16 +1172,25 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     generate::ask_generator(Some(1));
     generate::ask(each);
     assert_eq!(generate::wanted(), Ok(each));
-    // (With new buffers one is alone; behind a menu two more are.)
-    right(shows(Round { what: "with a menu in between", frames: 50, empty: 20..30, ..one.clone() }), 13, 2);
-    right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), 1, 2);
-    right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), 1, 2);
-    right(shows(Round { what: "behind another for a while", frames: 50, away: 10..20, ..one.clone() }), 1, 14);
+    // The one-time startup settle is longer than the first round. Measure the per-resume delay separately.
+    while !streamline::settled(true) {
+        std::thread::sleep(EVERY);
+    }
+    let safe = streamline::safe_resume();
+    let new = if safe { 3 } else { 1 };
+    // The four-frame pause at the end of each round also crosses the hitch threshold.
+    let pause = if safe { 3 } else { 0 };
+    let menu = if safe { 3 } else { 2 };
+    right(shows(Round { what: "with a menu in between", frames: 50, empty: 20..30, ..one.clone() }), new + 10 + menu, 2);
+    right(shows(Round { what: "in ten bits", ten: true, ..one.clone() }), new, 2);
+    right(shows(Round { what: "with black beside it", ten: true, wide: true, ..one.clone() }), new, 2);
+    // Focus recovery counts the first good frame as Anew, separately from the two remaining waits.
+    right(shows(Round { what: "behind another for a while", frames: 50, away: 10..20, ..one.clone() }), new + if safe { 12 } else { 0 }, 14);
     warp::ask(true);
     TO_THE_RIGHT.store(1, Relaxed);
-    right(shows(Round { what: "with Frame Warp", turned: true, ..one.clone() }), 0, 2);
+    right(shows(Round { what: "with Frame Warp", turned: true, ..one.clone() }), pause, 2);
     // (There it stands aside.)
-    right(shows(Round { what: "with both", wide: true, ..one.clone() }), 1, 2);
+    right(shows(Round { what: "with both", wide: true, ..one.clone() }), new, 2);
     TO_THE_RIGHT.store(0, Relaxed);
     warp::ask(false);
     // Off for longer than anything of them is kept, and on again.
@@ -1118,7 +1198,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     let off = shows(Round { what: "off", frames: 40, ..one.clone() });
     assert!(off.told.is_none_or(|[on, ..]| on == 0) && off.between == 0, "{off:?}");
     generate::ask(each);
-    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { 0 } else { 1 }, 2);
+    right(shows(Round { what: "on again", ..one.clone() }), if streamline::takes_window(false) { pause } else { new }, 2);
     let named = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
     if named("LARP_FSR_PATH") {
         fsr::install(&gpu.device);
@@ -1137,7 +1217,7 @@ fn streamline_makes_pictures_between_those_of_a_window() {
     generate::ask_generator(Some(1));
     let last = shows(Round { what: "after the others", ..one.clone() });
     let alone = last.told.map_or(0, |[_, _, alone, _]| alone);
-    assert!(alone <= if changed { 3 } else { 0 }, "{last:?}");
+    assert!((pause..=if changed { 1 + menu } else { pause }).contains(&alone), "{last:?}");
     right(last, alone, 2);
     generate::ask(0);
     shows(Round { what: "the end", frames: FRAMES, ..one });
@@ -1162,4 +1242,140 @@ fn a_photo_in_hdr_keeps_what_is_brighter_than_white() {
     assert!(of(false).iter().all(|&c| c >= 254), "all of it white");
     let bent = of(true);
     assert!(bent[0] > 200 && bent[0] < bent[1] && bent[1] < bent[2] && bent[2] < 255, "{bent:?}");
+}
+
+/// Counts what one thread takes from the heap. Other tests run beside it, and the driver has a heap of its own.
+struct Counts;
+
+thread_local! {
+    static TAKEN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[global_allocator]
+static HEAP: Counts = Counts;
+
+fn takes() {
+    let _ = TAKEN.try_with(|n| n.set(n.get().map(|n| n + 1)));
+}
+
+// SAFETY: all of it goes on to the system's as it came.
+unsafe impl std::alloc::GlobalAlloc for Counts {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        takes();
+        // SAFETY: the caller's.
+        unsafe { std::alloc::System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+        takes();
+        // SAFETY: the caller's.
+        unsafe { std::alloc::System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
+        takes();
+        // SAFETY: the caller's.
+        unsafe { std::alloc::System.realloc(at, layout, size) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
+        // SAFETY: the caller's.
+        unsafe { std::alloc::System.dealloc(at, layout) }
+    }
+}
+
+/// How often `f` takes memory from the heap on this thread, and what comes of it.
+pub(in crate::render) fn allocations<T>(f: impl FnOnce() -> T) -> (usize, T) {
+    TAKEN.set(Some(0));
+    let done = f();
+    (TAKEN.replace(None).unwrap(), done)
+}
+
+#[test]
+fn what_a_list_needs_stays_until_the_list_is_used_again() {
+    let (what, mut place, mut keeps) = (Arc::new(()), None, warp::Keeps::new());
+    hold(&mut place, &mut keeps, what.clone());
+    assert_eq!((place.is_some(), keeps.len()), if screen_opt2() { (true, 0) } else { (false, 1) });
+    // A second one does not push out the first.
+    hold(&mut place, &mut keeps, what.clone());
+    assert_eq!((Arc::strong_count(&what), keeps.len()), (3, if screen_opt2() { 1 } else { 2 }));
+    (place, keeps) = Default::default();
+    assert!(place.is_none() && keeps.is_empty() && Arc::strong_count(&what) == 1);
+}
+
+/// Streamline's window asks for its panels with each present.
+#[test]
+fn panels_that_stay_as_they_are_take_no_memory_of_the_present() {
+    let Some(gpu) = Gpu::get() else { return };
+    let (mut slots, mut sheets, mut panels) = (PanelSlots::default(), Sheets::default(), through::Panels::default());
+    slots.prewarm(&gpu.device, &mut sheets).unwrap();
+    let growth = sheets.growth.clone().unwrap();
+    let before = PRESENT_CREATIONS.get();
+    for _ in 0..4 {
+        let (heap, shown) = allocations(|| panels.ready(&mut sheets.all, &growth, 0, Vec::new).unwrap());
+        assert_eq!((heap, shown.len()), (0, 0), "nothing is visible");
+    }
+    assert!(sheets.all[0].has.is_none(), "nothing was written either");
+    let hud = Arc::new(panel([0; 2], [64, 32], 0));
+    for n in 0..4 {
+        let (heap, shown) = allocations(|| panels.ready(&mut sheets.all, &growth, 0, || vec![hud.clone()]).unwrap());
+        assert!(shown.len() == 1 && Arc::ptr_eq(&shown[0], &hud) && sheets.all[0].holds(&hud));
+        // (One is the painter's own answer.)
+        if n > 0 {
+            assert_eq!(heap, if screen_opt2() { 1 } else { 2 });
+        }
+    }
+    // Hidden again: at once, and what was lent before is not shown any more.
+    assert!(panels.ready(&mut sheets.all, &growth, 0, Vec::new).unwrap().is_empty());
+    assert!(panels.shown.is_empty() && panels.ready(&mut sheets.all, &growth, 0, Vec::new).unwrap().is_empty());
+    assert_eq!((PRESENT_CREATIONS.get(), sheets.len()), (before, 1));
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+/// With no panel visible a present has nothing to do for them, whatever was open before.
+#[test]
+fn a_present_without_panels_uploads_nothing_and_makes_nothing() {
+    static HUD: OnceLock<Arc<Pane>> = OnceLock::new();
+    fn hud(_: [u32; 2]) -> Vec<Arc<Pane>> {
+        vec![HUD.get_or_init(|| Arc::new(panel([2, 2], [16, 8], 0))).clone()]
+    }
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Arc::new(Textures::new(&gpu.device).unwrap());
+    for apart in [(|| false) as fn() -> bool, || true] {
+        let screen = Screen::new(&gpu.device, gpu.queue.clone(), textures.clone(), Box::new(Never), hidden, |_| Vec::new()).unwrap();
+        lock(&screen.0).apart = apart;
+        let (scene, over) = (0x100usize, 0x200usize);
+        let _held = [scene, over].map(|object| texture(&gpu, &textures, object, [64, 32], 28, |x, y| 0x8000_0000 | x | y << 8));
+        let planes = [plane(&scene, 0), plane(&over, 0)];
+        let mut taken = Vec::new();
+        for visible in [false, true, false] {
+            let mut s = lock(&screen.0);
+            s.over = if visible { hud } else { |_| Vec::new() };
+            // (Every list is made, and has room.)
+            for _ in 0..3 * IN_THE_AIR {
+                assert!(s.show(&planes, None).unwrap());
+            }
+            let creations = PRESENT_CREATIONS.get();
+            // (The least of them: some list elsewhere may have to grow now and then.)
+            let mut heap = usize::MAX;
+            for _ in 0..2 * IN_THE_AIR {
+                let (n, shown) = allocations(|| s.show(&planes, None));
+                assert!(shown.unwrap());
+                heap = heap.min(n);
+                assert_eq!(s.pass.slots.next, usize::from(visible && s.pass.pane_signature.is_some()));
+            }
+            taken.push(heap);
+            if super::super::dlss_inputs::says("LARP_PC_PANEL_PREWARM") {
+                assert_eq!(PRESENT_CREATIONS.get(), creations, "a pipeline or an upload on the presenting thread");
+            }
+            assert!(s.whys.is_empty(), "{:?}", s.whys);
+        }
+        assert_eq!(taken[2], taken[0], "a panel that was open leaves nothing to do");
+        // (Visible: the painter's list alone.)
+        assert_eq!(taken[1] - taken[0], 1);
+        // Where nobody offers generated pictures, whoever asks for them hears why, in words. Nothing else is taken.
+        let (words, _) = allocations(generate::asked);
+        assert!(if words == 0 { taken[0] == 0 } else { taken[0].is_multiple_of(words) }, "{taken:?}, {words}");
+    }
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
 }

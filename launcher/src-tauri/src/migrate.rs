@@ -13,7 +13,7 @@ const DEFAULT_TITLE: &str = "7952987A";
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VodkaImportOptions {
+pub struct VkImportOptions {
     pub saves: bool,
     pub settings: bool,
     pub bindings: bool,
@@ -22,7 +22,7 @@ pub struct VodkaImportOptions {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VodkaProfilePreview {
+pub struct VkProfilePreview {
     pub found: bool,
     pub auto_detected: bool,
     pub source_dir: PathBuf,
@@ -42,7 +42,7 @@ pub struct VodkaProfilePreview {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct VodkaImportReport {
+pub struct VkImportReport {
     pub files_copied: u64,
     pub backup_path: PathBuf,
     pub imported_sections: Vec<String>,
@@ -50,7 +50,7 @@ pub struct VodkaImportReport {
 }
 
 /// Default `%APPDATA%\app.skuza.vodka` profile folder (or `F:\UserData\vodka-launcher` if present).
-pub fn default_vodka_dir() -> Option<PathBuf> {
+pub fn default_vk_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(appdata) = env::var_os("APPDATA").map(PathBuf::from) {
         candidates.push(appdata.join("app.skuza.vodka"));
@@ -66,9 +66,9 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// Resolves the VODKA profile root and its `data` folder from either a profile root
+/// Resolves the VK profile root and its `data` folder from either a profile root
 /// (containing `launcher-config.json` / `data\`) or a direct `data\` folder.
-fn resolve_vodka_layout(input: &Path) -> (PathBuf, PathBuf, Option<Config>) {
+fn resolve_vk_layout(input: &Path) -> (PathBuf, PathBuf, Option<Config>) {
     let cfg_path = input.join("launcher-config.json");
     let loaded_cfg = fs::read(&cfg_path)
         .ok()
@@ -139,9 +139,9 @@ fn count_tree_stats(dir: &Path) -> (usize, usize, u64) {
 fn locate_bindings_ini(
     source_dir: &Path,
     data_dir: &Path,
-    vodka_cfg: Option<&Config>,
+    vk_cfg: Option<&Config>,
 ) -> Option<PathBuf> {
-    if let Some(cfg) = vodka_cfg {
+    if let Some(cfg) = vk_cfg {
         if !cfg.paths.bindings.as_os_str().is_empty() && cfg.paths.bindings.is_file() {
             return Some(cfg.paths.bindings.clone());
         }
@@ -184,20 +184,20 @@ fn summarize_launch_options(cfg: &Config) -> String {
     parts.join(" · ")
 }
 
-/// Inspects a VODKA profile folder (read-only) and returns a preview of everything available to import.
-pub fn inspect_vodka_profile(
+/// Inspects a VK profile folder (read-only) and returns a preview of everything available to import.
+pub fn inspect_vk_profile(
     tequila_base: &Path,
     tequila_data_dir: &Path,
     custom_dir: Option<&Path>,
-) -> VodkaProfilePreview {
+) -> VkProfilePreview {
     let auto_detected = custom_dir.is_none();
     let candidate = custom_dir
         .map(Path::to_owned)
-        .or_else(default_vodka_dir)
+        .or_else(default_vk_dir)
         .unwrap_or_default();
 
     if candidate.as_os_str().is_empty() || !candidate.is_dir() {
-        return VodkaProfilePreview {
+        return VkProfilePreview {
             found: false,
             auto_detected,
             source_dir: candidate,
@@ -216,7 +216,7 @@ pub fn inspect_vodka_profile(
         };
     }
 
-    let (source_dir, data_dir, vodka_cfg) = resolve_vodka_layout(&candidate);
+    let (source_dir, data_dir, vk_cfg) = resolve_vk_layout(&candidate);
     let teq_base_c = canonical_or_owned(tequila_base);
     let teq_data_c = canonical_or_owned(tequila_data_dir);
     let src_c = canonical_or_owned(&source_dir);
@@ -244,18 +244,18 @@ pub fn inspect_vodka_profile(
         }
     }
 
-    let bindings_path = locate_bindings_ini(&source_dir, &data_dir, vodka_cfg.as_ref());
+    let bindings_path = locate_bindings_ini(&source_dir, &data_dir, vk_cfg.as_ref());
     let has_bindings_ini = bindings_path.is_some();
-    let has_launcher_config = vodka_cfg.is_some();
-    let detected_game_dir = vodka_cfg
+    let has_launcher_config = vk_cfg.is_some();
+    let detected_game_dir = vk_cfg
         .as_ref()
         .filter(|c| !c.paths.game_dir.as_os_str().is_empty())
         .map(|c| c.paths.game_dir.to_string_lossy().into_owned());
-    let detected_cache_dir = vodka_cfg
+    let detected_cache_dir = vk_cfg
         .as_ref()
         .filter(|c| !c.paths.cache_dir.as_os_str().is_empty())
         .map(|c| c.paths.cache_dir.to_string_lossy().into_owned());
-    let detected_options_summary = vodka_cfg
+    let detected_options_summary = vk_cfg
         .as_ref()
         .map(summarize_launch_options)
         .unwrap_or_default();
@@ -263,7 +263,7 @@ pub fn inspect_vodka_profile(
     let found = !same_as_current
         && (save_files > 0 || has_settings_ini || has_bindings_ini || has_launcher_config);
 
-    VodkaProfilePreview {
+    VkProfilePreview {
         found,
         auto_detected,
         source_dir,
@@ -360,10 +360,10 @@ fn backup_bindings(active: &Path, tequila_base: &Path, backup_dir: &Path) -> Res
 
 fn backup_tequila_profile(tequila_base: &Path, current_config: &Config) -> Result<PathBuf> {
     let stamp = timestamp_slug();
-    let mut backup_dir = tequila_base.join(format!("backup-before-vodka-import-{stamp}"));
+    let mut backup_dir = tequila_base.join(format!("backup-before-vk-import-{stamp}"));
     let mut n = 1u32;
     while backup_dir.exists() {
-        backup_dir = tequila_base.join(format!("backup-before-vodka-import-{stamp}-{n}"));
+        backup_dir = tequila_base.join(format!("backup-before-vk-import-{stamp}-{n}"));
         n += 1;
     }
     fs::create_dir_all(&backup_dir)
@@ -407,27 +407,27 @@ fn backup_tequila_profile(tequila_base: &Path, current_config: &Config) -> Resul
     Ok(backup_dir)
 }
 
-/// Selectively imports data from a VODKA profile into TEQUILA.
+/// Selectively imports data from a VK profile into TEQUILA.
 ///
 /// Guarantees:
 /// - **Copy-only**: never writes to, renames, or deletes any file in `source_dir`.
 /// - **Automatic backup**: backs up existing TEQUILA profile files into
-///   `<tequila_base>/backup-before-vodka-import-<timestamp>` before writing anything.
+///   `<tequila_base>/backup-before-vk-import-<timestamp>` before writing anything.
 /// - **Identity preserved**: never overwrites TEQUILA's `larpExe` (`tequila.exe`),
 ///   isolated `dataDir`, `shaderReplace`, or launcher `theme`.
-pub fn import_from_vodka(
+pub fn import_from_vk(
     tequila_base: &Path,
     mut current_config: Config,
     source_dir: &Path,
-    options: &VodkaImportOptions,
-) -> Result<VodkaImportReport> {
+    options: &VkImportOptions,
+) -> Result<VkImportReport> {
     ensure!(
         options.saves || options.settings || options.bindings || options.launcher_options,
-        "Select at least one item to import from VODKA"
+        "Select at least one item to import from VK"
     );
     ensure!(
         source_dir.is_dir(),
-        "VODKA folder does not exist: {}",
+        "VK folder does not exist: {}",
         source_dir.display()
     );
 
@@ -437,11 +437,11 @@ pub fn import_from_vodka(
         current_config.paths.data_dir.clone()
     };
 
-    let (resolved_root, vodka_data_dir, vodka_cfg) = resolve_vodka_layout(source_dir);
+    let (resolved_root, vk_data_dir, vk_cfg) = resolve_vk_layout(source_dir);
     let teq_base_c = canonical_or_owned(tequila_base);
     let teq_data_c = canonical_or_owned(&teq_data_dir);
     let src_root_c = canonical_or_owned(&resolved_root);
-    let src_data_c = canonical_or_owned(&vodka_data_dir);
+    let src_data_c = canonical_or_owned(&vk_data_dir);
 
     ensure!(
         src_root_c != teq_base_c && src_data_c != teq_data_c,
@@ -452,13 +452,13 @@ pub fn import_from_vodka(
 
     let mut files_copied = 0u64;
     let mut imported_sections = Vec::new();
-    let titles = title_dirs(&vodka_data_dir);
+    let titles = title_dirs(&vk_data_dir);
 
     // 1. Game saves (`saves/` + `storage/` under each TitleID)
     if options.saves {
         let mut save_copied = 0u64;
         for title in &titles {
-            let src_title = vodka_data_dir.join(title);
+            let src_title = vk_data_dir.join(title);
             let dst_title = teq_data_dir.join(title);
             for sub in ["saves", "storage"] {
                 let src_sub = src_title.join(sub);
@@ -477,7 +477,7 @@ pub fn import_from_vodka(
     if options.settings {
         let mut settings_copied = 0u64;
         for title in &titles {
-            let src_ini = vodka_data_dir.join(title).join("settings.ini");
+            let src_ini = vk_data_dir.join(title).join("settings.ini");
             if src_ini.is_file() {
                 let dst_title = teq_data_dir.join(title);
                 fs::create_dir_all(&dst_title)?;
@@ -494,9 +494,9 @@ pub fn import_from_vodka(
     }
 
     // 3. Controls / keybinds (`bindings.ini`) — copied into TEQUILA's own profile folder
-    // so TEQUILA never mutates VODKA's original bindings file.
+    // so TEQUILA never mutates VK's original bindings file.
     if options.bindings
-        && let Some(src_bindings) = locate_bindings_ini(&resolved_root, &vodka_data_dir, vodka_cfg.as_ref())
+        && let Some(src_bindings) = locate_bindings_ini(&resolved_root, &vk_data_dir, vk_cfg.as_ref())
     {
         fs::create_dir_all(tequila_base)?;
         let dst_bindings = tequila_base.join("bindings.ini");
@@ -513,16 +513,16 @@ pub fn import_from_vodka(
     // 4. Launcher paths & launch options — strictly preserving TEQUILA's larpExe,
     // isolated dataDir, shaderReplace, and launcher theme!
     if options.launcher_options
-        && let Some(vcfg) = vodka_cfg
+        && let Some(vcfg) = vk_cfg
     {
-        // (VODKA's may be one with a copy of the program alone: a folder here that holds all of the game stays then.)
+        // (VK's may be one with a copy of the program alone: a folder here that holds all of the game stays then.)
         let whole = |dir: &Path| matches!(game_folder(dir), GameFolder::Whole);
         let theirs = vcfg.paths.game_dir;
         if !theirs.as_os_str().is_empty() && theirs.is_dir() && (whole(&theirs) || !whole(&current_config.paths.game_dir)) {
             current_config.paths.game_dir = theirs;
         }
-        // The shader cache stays Tequila's own: adopting VODKA's cache folder
-        // made Tequila write into VODKA's profile, and clearing one cleared both.
+        // The shader cache stays Tequila's own: adopting VK's cache folder
+        // made Tequila write into VK's profile, and clearing one cleared both.
         if current_config.paths.cache_dir.as_os_str().is_empty() {
             current_config.paths.cache_dir = tequila_base.join("cache");
         }
@@ -534,7 +534,7 @@ pub fn import_from_vodka(
 
         // Merge launch options with TEQUILA's safety invariants
         let mut launch = vcfg.launch;
-        // (VODKA's file knows neither: what Tequila had stays.)
+        // (VK's file knows neither: what Tequila had stays.)
         launch.engine = current_config.launch.engine.clone();
         launch.fg_camera = current_config.launch.fg_camera.clone();
         launch.subrender_workers = launch.subrender_workers.clamp(5, 8);
@@ -555,7 +555,7 @@ pub fn import_from_vodka(
 
     current_config.save(tequila_base)?;
 
-    Ok(VodkaImportReport {
+    Ok(VkImportReport {
         files_copied,
         backup_path,
         imported_sections,
@@ -1444,39 +1444,39 @@ mod tests {
     #[test]
     fn inspect_and_import_preserves_source_and_tequila_identity() {
         let tmp = tempfile::tempdir().unwrap();
-        let vodka_root = tmp.path().join("app.skuza.vodka");
-        let vodka_data = vodka_root.join("data");
-        let vodka_game = tmp.path().join("GameDir");
-        let vodka_cache = tmp.path().join("SharedCache");
-        fs::create_dir_all(&vodka_game).unwrap();
-        fs::create_dir_all(&vodka_cache).unwrap();
+        let vk_root = tmp.path().join("app.skuza.vodka");
+        let vk_data = vk_root.join("data");
+        let vk_game = tmp.path().join("GameDir");
+        let vk_cache = tmp.path().join("SharedCache");
+        fs::create_dir_all(&vk_game).unwrap();
+        fs::create_dir_all(&vk_cache).unwrap();
 
-        let save_slot = vodka_data
+        let save_slot = vk_data
             .join(DEFAULT_TITLE)
             .join("saves")
             .join("0009000000000001")
             .join("t")
             .join("SARC0001~slot");
-        let storage_dir = vodka_data.join(DEFAULT_TITLE).join("storage").join("slot0");
+        let storage_dir = vk_data.join(DEFAULT_TITLE).join("storage").join("slot0");
         fs::create_dir_all(&save_slot).unwrap();
         fs::create_dir_all(&storage_dir).unwrap();
         fs::write(save_slot.join("save.dat"), b"STORY_SAVE_BYTES").unwrap();
         fs::write(storage_dir.join("profile.bin"), b"STORAGE_BYTES").unwrap();
         fs::write(
-            vodka_data.join(DEFAULT_TITLE).join("settings.ini"),
+            vk_data.join(DEFAULT_TITLE).join("settings.ini"),
             b"[picture]\nhdr = on\n",
         )
         .unwrap();
-        fs::write(vodka_root.join("bindings.ini"), b"[mouse]\nsensitivity = 1.5\n").unwrap();
+        fs::write(vk_root.join("bindings.ini"), b"[mouse]\nsensitivity = 1.5\n").unwrap();
 
-        let vodka_cfg = Config {
+        let vk_cfg = Config {
             paths: Paths {
-                game_dir: vodka_game.clone(),
+                game_dir: vk_game.clone(),
                 larp_exe: tmp.path().join("vodka.exe"),
-                data_dir: vodka_data.clone(),
-                cache_dir: vodka_cache.clone(),
-                bindings: vodka_root.join("bindings.ini"),
-                shader_replace: tmp.path().join("vodka-shaders"),
+                data_dir: vk_data.clone(),
+                cache_dir: vk_cache.clone(),
+                bindings: vk_root.join("bindings.ini"),
+                shader_replace: tmp.path().join("vk-shaders"),
             },
             launch: LaunchOptions {
                 console: "series-x".into(),
@@ -1492,7 +1492,7 @@ mod tests {
             },
             ..Config::default()
         };
-        vodka_cfg.save(&vodka_root).unwrap();
+        vk_cfg.save(&vk_root).unwrap();
 
         // Prepare existing TEQUILA profile
         let teq_base = tmp.path().join("app.tequila.launcher");
@@ -1523,7 +1523,7 @@ mod tests {
         teq_cfg.save(&teq_base).unwrap();
 
         // 1. Inspect (read-only)
-        let preview = inspect_vodka_profile(&teq_base, &teq_data, Some(&vodka_root));
+        let preview = inspect_vk_profile(&teq_base, &teq_data, Some(&vk_root));
         assert!(preview.found);
         assert!(!preview.same_as_current);
         assert_eq!(preview.save_slots, 1);
@@ -1534,11 +1534,11 @@ mod tests {
         assert!(preview.detected_options_summary.contains("Series X"));
 
         // 2. Import all 4 sections
-        let report = import_from_vodka(
+        let report = import_from_vk(
             &teq_base,
             teq_cfg,
-            &vodka_root,
-            &VodkaImportOptions {
+            &vk_root,
+            &VkImportOptions {
                 saves: true,
                 settings: true,
                 bindings: true,
@@ -1577,8 +1577,8 @@ mod tests {
         assert_eq!(report.config.launch.engine, crate::config::ENGINE_NATIVE);
         assert_eq!(report.config.launch.fg_camera, crate::config::FG_CAMERA_PROJECTION);
 
-        // Verify VODKA paths & options were imported
-        assert_eq!(report.config.paths.game_dir, vodka_game);
+        // Verify VK paths & options were imported
+        assert_eq!(report.config.paths.game_dir, vk_game);
         assert_eq!(report.config.paths.cache_dir, teq_base.join("cache"));
         assert_eq!(report.config.launch.console, "series-x");
         assert!(report.config.launch.ultrawide);
@@ -1602,17 +1602,17 @@ mod tests {
             b"STORAGE_BYTES"
         );
 
-        // Verify VODKA source files are completely untouched (copy-only!)
+        // Verify VK source files are completely untouched (copy-only!)
         assert_eq!(
             fs::read(save_slot.join("save.dat")).unwrap(),
             b"STORY_SAVE_BYTES"
         );
         assert_eq!(
-            fs::read(vodka_root.join("bindings.ini")).unwrap(),
+            fs::read(vk_root.join("bindings.ini")).unwrap(),
             b"[mouse]\nsensitivity = 1.5\n"
         );
         assert_eq!(
-            fs::read(vodka_data.join(DEFAULT_TITLE).join("settings.ini")).unwrap(),
+            fs::read(vk_data.join(DEFAULT_TITLE).join("settings.ini")).unwrap(),
             b"[picture]\nhdr = on\n"
         );
     }
@@ -1631,17 +1631,17 @@ mod tests {
         let all = ["game_scarlett_master.exe", "appdata0.rpf", r"data\ttdb\graphics\ttdb_graphics.ttpf"];
         game(&ours, &all);
         game(&theirs, &all[..1]);
-        let vodka = tmp.path().join("app.skuza.vodka");
+        let vk = tmp.path().join("app.skuza.vodka");
         let base = tmp.path().join("app.tequila.launcher");
-        let mut cfg = Config::initial(&vodka);
+        let mut cfg = Config::initial(&vk);
         cfg.paths.game_dir = theirs.clone();
-        cfg.save(&vodka).unwrap();
+        cfg.save(&vk).unwrap();
         let import = || {
             let mut cfg = Config::initial(&base);
             cfg.paths.data_dir = base.join("data");
             cfg.paths.game_dir = ours.clone();
-            let options = VodkaImportOptions { saves: false, settings: false, bindings: false, launcher_options: true };
-            import_from_vodka(&base, cfg, &vodka, &options).unwrap().config.paths.game_dir
+            let options = VkImportOptions { saves: false, settings: false, bindings: false, launcher_options: true };
+            import_from_vk(&base, cfg, &vk, &options).unwrap().config.paths.game_dir
         };
         assert_eq!(import(), ours);
         game(&theirs, &all);
@@ -1655,11 +1655,11 @@ mod tests {
         let teq_data = teq_base.join("data");
         fs::create_dir_all(&teq_data).unwrap();
         let teq_cfg = Config::initial(&teq_base);
-        let err = import_from_vodka(
+        let err = import_from_vk(
             &teq_base,
             teq_cfg,
             &teq_base,
-            &VodkaImportOptions {
+            &VkImportOptions {
                 saves: true,
                 settings: false,
                 bindings: false,
@@ -1673,11 +1673,11 @@ mod tests {
     #[test]
     fn partial_import_only_copies_selected_sections() {
         let tmp = tempfile::tempdir().unwrap();
-        let vodka_root = tmp.path().join("app.skuza.vodka");
-        let vodka_data = vodka_root.join("data");
-        fs::create_dir_all(vodka_data.join(DEFAULT_TITLE).join("saves")).unwrap();
-        fs::write(vodka_data.join(DEFAULT_TITLE).join("saves").join("s1.bin"), b"S1").unwrap();
-        fs::write(vodka_data.join(DEFAULT_TITLE).join("settings.ini"), b"[picture]\ngamma = 10\n").unwrap();
+        let vk_root = tmp.path().join("app.skuza.vodka");
+        let vk_data = vk_root.join("data");
+        fs::create_dir_all(vk_data.join(DEFAULT_TITLE).join("saves")).unwrap();
+        fs::write(vk_data.join(DEFAULT_TITLE).join("saves").join("s1.bin"), b"S1").unwrap();
+        fs::write(vk_data.join(DEFAULT_TITLE).join("settings.ini"), b"[picture]\ngamma = 10\n").unwrap();
 
         let teq_base = tmp.path().join("app.tequila.launcher");
         let teq_data = teq_base.join("data");
@@ -1686,11 +1686,11 @@ mod tests {
         teq_cfg.paths.data_dir = teq_data.clone();
         teq_cfg.save(&teq_base).unwrap();
 
-        let report = import_from_vodka(
+        let report = import_from_vk(
             &teq_base,
             teq_cfg,
-            &vodka_root,
-            &VodkaImportOptions {
+            &vk_root,
+            &VkImportOptions {
                 saves: false,
                 settings: true,
                 bindings: false,
@@ -2010,7 +2010,7 @@ mod tests {
     }
 
     #[test]
-    fn vodka_backup_keeps_the_private_and_the_active_bindings() {
+    fn vk_backup_keeps_the_private_and_the_active_bindings() {
         let tmp = tempfile::tempdir().unwrap();
         let active = tmp.path().join("game/bindings.ini");
         fs::create_dir_all(active.parent().unwrap()).unwrap();

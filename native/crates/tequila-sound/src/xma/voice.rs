@@ -14,6 +14,7 @@ use std::time::Instant;
 use larp_formats::xma::Decoder;
 
 use super::wave::{FRAME, Wave, Work};
+use crate::choice::{self, Latency};
 use crate::counts::{add, time};
 use crate::crew::{Haste, Job};
 use crate::{Sound, lock};
@@ -21,12 +22,25 @@ use crate::{Sound, lock};
 /// More than the engine ever has: it made room for 350 waves.
 pub const VOICES: usize = 384;
 /// The samples decoded ahead: four frames, for the engine has some eighty milliseconds of its own behind them. More if the player asks for it
-/// ([`room_for`]).
+/// ([`room_for`]), and more or less with "Audio latency" ([`ahead_with`]).
 const ROOM: usize = 4 * FRAME;
+/// What "Safe" adds to it: 43 ms.
+const SAFE: usize = 4 * FRAME;
+/// What is left of it with "Low". (The engine's own ring stays, and the mixer decodes a frame itself before that is empty.)
+const LOW: usize = 2 * FRAME;
 
 /// The room for so many milliseconds of the fastest sounds, in whole frames.
 pub fn room_for(milliseconds: u32) -> usize {
     (milliseconds.min(500) as usize * 48).next_multiple_of(FRAME).max(ROOM)
+}
+
+/// The samples decoded ahead with the player's choice, where they are `usual` without one. (COROQ 1.5.1's `Ahead::frames`, for these rings.)
+fn ahead_with(latency: Latency, usual: usize) -> usize {
+    match latency {
+        Latency::Auto => usual,
+        Latency::Low => LOW,
+        Latency::Safe => usual + SAFE,
+    }
 }
 
 /// The samples from the thread that decodes to the one that mixes.
@@ -141,21 +155,29 @@ impl Voice {
         }
     }
 
-    /// There is something to decode and room for it.
-    fn wants(&self) -> bool {
-        self.left.load(Acquire) && self.ahead.len() + FRAME <= self.ahead.room()
+    /// There is something to decode, and less than `most` ahead already.
+    fn wants(&self, most: usize) -> bool {
+        self.left.load(Acquire) && self.ahead.len() + FRAME <= most.min(self.ahead.room())
     }
 }
 
 pub struct Voices {
+    /// So many samples of each are decoded ahead unless the player chose otherwise.
+    usual: usize,
     all: Vec<Voice>,
     free: Mutex<Vec<usize>>,
 }
 
 impl Voices {
-    /// Each with `room` samples decoded ahead.
-    pub fn new(room: usize) -> Voices {
-        Voices { all: (0..VOICES).map(|_| Voice::new(room)).collect(), free: Mutex::new((0..VOICES).rev().collect()) }
+    /// Each with `usual` samples decoded ahead, and room for as many as the player may choose while they play.
+    pub fn new(usual: usize) -> Voices {
+        let room = ahead_with(Latency::Safe, usual);
+        Voices { usual, all: (0..VOICES).map(|_| Voice::new(room)).collect(), free: Mutex::new((0..VOICES).rev().collect()) }
+    }
+
+    /// How many samples are to be decoded ahead now.
+    fn most(&self) -> usize {
+        ahead_with(choice::latency(), self.usual)
     }
 
     /// The voice of a wave's number, and the bit of its place there.
@@ -207,8 +229,9 @@ impl Sound {
     /// order that two threads left to each other is only late.)
     fn order_voice(&self, at: usize) {
         let voice = &self.voices.all[at];
-        if voice.wants() {
-            let low = voice.ahead.len() < voice.ahead.room() / 2;
+        let most = self.voices.most();
+        if voice.wants(most) {
+            let low = voice.ahead.len() < most / 2;
             if !voice.ordered.swap(true, AcqRel) {
                 self.crew.send(Job::Voice(at), if low { Haste::Soon } else { Haste::Later });
             } else if low {
@@ -228,7 +251,7 @@ impl Sound {
 
     fn decode_frame(&self, at: usize, decoding: &mut Decoding) {
         let voice = &self.voices.all[at];
-        if !voice.wants() {
+        if !voice.wants(self.voices.most()) {
             return;
         }
         let begun = Instant::now();
@@ -286,7 +309,7 @@ impl Sound {
         if let Some((at, voice, _)) = self.voices.of(number)
             && voice.seen.load(Relaxed)
             && voice.ahead.len() == 0
-            && voice.wants()
+            && voice.wants(self.voices.most())
             && let Ok(mut decoding) = voice.decoding.try_lock()
         {
             self.decode_frame(at, &mut decoding);
@@ -376,8 +399,8 @@ mod tests {
         let number = queue(&sound, None, 0, &data, Wave::new(0, samples(&data).unwrap(), None));
         work(&sound);
         let ahead = &sound.voices.all[number as usize / 2].ahead;
-        assert_eq!(ahead.room(), 5120);
-        assert!(ahead.len() + FRAME > ahead.room());
+        assert_eq!((sound.voices.usual, ahead.room()), (5120, 5120 + 2048));
+        assert!((5120 - FRAME + 1..=5120).contains(&ahead.len()));
         // Around the end of the room, too, nothing is lost and nothing twice.
         let plain = Sound::new(None);
         let other = queue(&plain, None, 0, &data, Wave::new(0, samples(&data).unwrap(), None));
@@ -391,6 +414,29 @@ mod tests {
             .collect::<Vec<_>>()
         };
         assert_eq!(all(&sound, number), all(&plain, other));
+    }
+
+    #[test]
+    fn low_keeps_less_ahead_and_safe_so_many_milliseconds_more() {
+        assert_eq!([Latency::Auto, Latency::Low, Latency::Safe].map(|latency| ahead_with(latency, ROOM)), [2048, 1024, 4096]);
+        assert_eq!((ahead_with(Latency::Safe, ROOM) - ROOM) * 1000 / 48_000, 42);
+        assert_eq!(ahead_with(Latency::Low, room_for(500)), 1024);
+        // The same samples come of all of them, also when it is changed in the middle.
+        let data = stream(40, 3);
+        let whole = linear(&data);
+        let voice = Voice::new(ahead_with(Latency::Safe, ROOM));
+        voice.left.store(true, Release);
+        for latency in [Latency::Safe, Latency::Low, Latency::Auto] {
+            let most = ahead_with(latency, ROOM);
+            voice.ahead.clear();
+            let mut frames = whole.chunks_exact(FRAME);
+            while voice.wants(most) {
+                voice.ahead.write(frames.next().unwrap());
+            }
+            assert_eq!(voice.ahead.len(), most, "{latency:?}");
+        }
+        // More than wanted is ahead after the choice became a smaller one: it is only waited for.
+        assert!(!voice.wants(LOW));
     }
 
     #[test]

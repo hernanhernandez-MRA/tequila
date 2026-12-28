@@ -337,12 +337,13 @@ const _: () = {
 #[cfg(test)]
 pub mod testing {
     //! Packets made by the encoder that comes with the library's decoder.
-    use std::ffi::{c_int, c_void};
+    use std::ffi::{c_int, c_uchar, c_void};
 
+    // (As `larp-opus` declares them.)
     unsafe extern "C" {
-        fn opus_encoder_create(rate: i32, channels: c_int, application: c_int, error: *mut c_int) -> *mut c_void;
-        fn opus_encode_float(encoder: *mut c_void, samples: *const f32, frames: c_int, data: *mut u8, room: i32) -> i32;
-        fn opus_encoder_destroy(encoder: *mut c_void);
+        fn opus_encoder_create(fs: i32, channels: c_int, application: c_int, error: *mut c_int) -> *mut c_void;
+        fn opus_encode_float(st: *mut c_void, pcm: *const f32, frame_size: c_int, data: *mut c_uchar, max_data_bytes: i32) -> i32;
+        fn opus_encoder_destroy(st: *mut c_void);
     }
 
     /// Packets of 20 ms each, every one with the engine's two bytes before it: tones that go up from packet to packet.

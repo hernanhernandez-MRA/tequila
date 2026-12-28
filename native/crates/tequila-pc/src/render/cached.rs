@@ -22,7 +22,7 @@
 //! it meanwhile, and copies that block again.
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hasher};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -37,19 +37,36 @@ const LARGE: usize = 64 << 10;
 /// One stretch in [`Cached::sent`]; the bytes lie below.
 const ONE: u64 = 1 << 40;
 
+// Pass 12, Nerr / beef-71 (d0e52bc, GPL-3.0-or-later). Separate hot counters from read-only mappings.
+const SHARDS: usize = 16;
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static SLOT: usize = NEXT.fetch_add(1, Relaxed) % SHARDS;
+}
+
+#[repr(align(64))]
+#[derive(Default)]
+struct Sent(AtomicU64);
+
+#[repr(align(64))]
+#[derive(Default)]
+struct Counters {
+    large: AtomicU64,
+    ns: AtomicU64,
+    again: AtomicU64,
+}
+
 pub(crate) struct Cached {
     /// Where the processor has it, and where it finds the card's copy.
     own: usize,
     card: usize,
     len: usize,
-    /// Since the last line: how many stretches ([`ONE`] each) and bytes, in one word, for threads say so thousands of times a frame; and the
-    /// bytes and the nanoseconds of the large ones.
-    sent: AtomicU64,
-    large: AtomicU64,
-    ns: AtomicU64,
+    small_copy: bool,
+    /// One stretch (ONE) and the byte count per update, distributed over cache lines.
+    sent: Box<[Sent]>,
+    counters: Counters,
     /// Of each block how often somebody was done with a piece of it; and how many blocks were copied again since the last line.
     pieces: Box<[AtomicU32]>,
-    again: AtomicU64,
     /// With `LARP_PC_RENDER_CACHED_CHECK=1`.
     watch: Option<Watch>,
 }
@@ -88,9 +105,15 @@ impl Cached {
     /// Both are `len` bytes of nought, mapped for as long as this lives, and lie alike within a [`LINE`].
     pub(crate) unsafe fn new(own: usize, card: usize, len: usize) -> Cached {
         debug_assert_eq!(own % LINE, card % LINE);
-        let none = || AtomicU64::new(0);
         let pieces = (0..len.div_ceil(BLOCK)).map(|_| AtomicU32::new(0)).collect();
-        Cached { own, card, len, sent: none(), large: none(), ns: none(), pieces, again: none(), watch: checked().then(|| Watch::new(len)) }
+        let shards = if super::dlss_inputs::says("LARP_PC_CACHED_SHARDS") { SHARDS } else { 1 };
+        Cached {
+            own, card, len, pieces,
+            small_copy: super::dlss_inputs::says("LARP_PC_CACHED_SMALL_COPY"),
+            sent: (0..shards).map(|_| Sent::default()).collect(),
+            counters: Counters::default(),
+            watch: checked().then(|| Watch::new(len)),
+        }
     }
 
     /// The engine is done with a stretch of memory: the card is to see it. `false`: nothing of it is in here.
@@ -135,7 +158,7 @@ impl Cached {
                 if block.load(Acquire) == before {
                     break;
                 }
-                self.again.fetch_add(1, Relaxed);
+                self.counters.again.fetch_add(1, Relaxed);
             }
             from = to;
         }
@@ -153,7 +176,7 @@ impl Cached {
     unsafe fn copy(&self, off: usize, n: usize) {
         let from = (self.own + off) as *const u8;
         // SAFETY: the caller's.
-        unsafe { send(from, (self.card + off) as *mut u8, n) };
+        unsafe { send(from, (self.card + off) as *mut u8, n, self.small_copy) };
         if let Some(w) = &self.watch {
             // SAFETY: as above.
             unsafe { std::ptr::copy_nonoverlapping(from, w.shadow().as_mut_ptr().add(off), n) };
@@ -161,10 +184,11 @@ impl Cached {
     }
 
     fn said(&self, n: usize, began: Option<Instant>) {
-        self.sent.fetch_add(ONE + n as u64, Relaxed);
+        let slot = SLOT.with(|&i| i) & (self.sent.len() - 1);
+        self.sent[slot].0.fetch_add(ONE + n as u64, Relaxed);
         if let Some(began) = began {
-            self.large.fetch_add(n as u64, Relaxed);
-            self.ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            self.counters.large.fetch_add(n as u64, Relaxed);
+            self.counters.ns.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
         }
     }
 
@@ -254,12 +278,18 @@ impl Cached {
 
     /// For the log.
     pub(crate) fn line(&self) -> String {
-        let [sent, large, ns, again] = [&self.sent, &self.large, &self.ns, &self.again].map(|c| c.swap(0, Relaxed));
+        let (mut stretches, mut bytes) = (0, 0);
+        for shard in &self.sent {
+            let sent = shard.0.swap(0, Relaxed);
+            stretches += sent / ONE;
+            bytes += sent % ONE;
+        }
+        let [large, ns, again] = [&self.counters.large, &self.counters.ns, &self.counters.again].map(|c| c.swap(0, Relaxed));
         format!(
             "{} stretches the engine was done with since the last line ({} MiB) copied there, the large ones ({} MiB) in {:.1} ms, {again} blocks of them \
              again because somebody was at work there",
-            sent / ONE,
-            (sent % ONE) >> 20,
+            stretches,
+            bytes >> 20,
             large >> 20,
             ns as f64 / 1e6
         )
@@ -270,7 +300,15 @@ impl Cached {
 ///
 /// # Safety
 /// Both are `bytes` long, do not overlap, and lie alike within a [`LINE`].
-unsafe fn send(from: *const u8, to: *mut u8, bytes: usize) {
+unsafe fn send(from: *const u8, to: *mut u8, bytes: usize, small_copy: bool) {
+    if small_copy && bytes < 256 {
+        // SAFETY: same disjoint spans. The mapping can still be write-combined.
+        unsafe {
+            std::ptr::copy_nonoverlapping(from, to, bytes);
+            std::arch::x86_64::_mm_sfence();
+        }
+        return;
+    }
     let head = (from as usize).wrapping_neg() % LINE;
     let head = head.min(bytes);
     let lines = (bytes - head) / LINE * LINE;
@@ -304,6 +342,33 @@ mod tests {
 
     #[repr(align(64))]
     struct Memory([u8; 1 << 14]);
+
+    #[test]
+    fn shards_count_each_stretch_once_and_small_copies_are_exact() {
+        let mut from = Memory([0; 1 << 14]);
+        let mut to = Memory([0; 1 << 14]);
+        let (a, b) = (from.0.as_mut_ptr(), to.0.as_mut_ptr());
+        // SAFETY: disjoint aligned arrays that outlive the test.
+        let cached = unsafe { Cached::new(a as usize, b as usize, from.0.len()) };
+        std::thread::scope(|scope| {
+            for _ in 0..32 {
+                scope.spawn(|| cached.said(1 << 15, None));
+            }
+        });
+        assert!(cached.line().starts_with("32 stretches the engine was done with since the last line (1 MiB)"));
+        assert!(cached.line().starts_with("0 stretches"));
+        drop(cached);
+        from.0.fill(7);
+        for fast in [false, true] {
+            for n in [1, 63, 64, 65, 255, 256, 257] {
+                to.0.fill(0);
+                // SAFETY: both ranges start three bytes into the arrays and fit.
+                unsafe { send(from.0.as_ptr().add(3), to.0.as_mut_ptr().add(3), n, fast) };
+                assert_eq!((to.0[2], to.0[3 + n]), (0, 0));
+                assert_eq!(&to.0[3..3 + n], &from.0[3..3 + n]);
+            }
+        }
+    }
 
     #[test]
     fn exactly_what_the_engine_names_is_copied() {

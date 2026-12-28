@@ -1,32 +1,31 @@
 //! The title's cap on finer texture levels in one frame, raised while the card has room for them.
 //!
-//! The title asks for 5 a frame at most, which leaves large cards on coarse levels for long. The cap
-//! follows the card's memory: 20 with ample room, 10 with some, the title's own as soon as memory
-//! narrows or is short. A value the player gave always wins, and `LARP_TITLE_TEX_UPGRADES=1` keeps the
-//! title's. How many bytes of them leave in one frame is bounded apart (`FINER_A_FRAME` in
-//! `render::files_card`).
-//!
-//! The same rule and the same limits as Classic's (`crates/larp-hle/src/settings/tex_upgrades.rs`).
+//! The 8 GB tier can also run on a Small budget below 75% use. Larger tiers require Normal
+//! pressure. The renderer separately paces uploads (`FINER_A_FRAME` in `render::files_card`).
+//! `LARP_PC_FAST_TEX_UPGRADES=0` restores the previous tiers and thresholds. A player's value
+//! always wins, and `LARP_TITLE_TEX_UPGRADES=1` keeps the title's own cap.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub(super) const KEY: &str = "max_tex_upgrades_per_frame";
 
-/// Smaller cards keep the title's cap. A 12 GB card reports about 11.7 GiB, so not 12.
-const MIN_VRAM: u64 = 11 << 30;
-/// Cards that may take the higher step. A 16 GB card reports about 15.7 GiB.
+/// Allow for reported dedicated memory just below the nominal 8, 12 and 16 GiB.
+const MIN_VRAM: u64 = 7 << 30;
+const CALM_VRAM: u64 = 11 << 30;
 const AMPLE_VRAM: u64 = 15 << 30;
 
-/// The two steps, and how much of the target (%) may be used under each.
-const AMPLE: u8 = 20;
-const AMPLE_USE: u64 = 70;
+/// The first step uses the effective DXGI budget. The larger steps use the target after reserve.
+const MODEST: u8 = 8;
+const MODEST_USE: u64 = 75;
 const CALM: u8 = 10;
-const CALM_USE: u64 = 80;
-/// A step is left at its limit, and taken again only this many points below it.
+const CALM_USE: u64 = 86;
+const AMPLE: u8 = 20;
+const AMPLE_USE: u64 = 78;
+/// Leave a larger step at its limit, and take it again only this many points below it.
 const GAP: u64 = 4;
 
-/// The step in force: `AMPLE`, `CALM`, or 0 for the title's own cap.
+/// The step in force, or 0 for the title's own cap.
 static STEP: AtomicU8 = AtomicU8::new(0);
 
 /// What the card says of its memory, in bytes.
@@ -34,10 +33,13 @@ static STEP: AtomicU8 = AtomicU8::new(0);
 struct Card {
     dedicated: u64,
     used: u64,
-    /// What may be used before memory is given back; 0 while nothing is known of it.
-    target: u64,
+    /// What Windows and the player allow, or 0 while unknown.
+    budget: u64,
     /// Little of it is left, or some was refused lately.
     short: bool,
+    /// The upload worker classifies small budgets separately, even with room to spare.
+    small: bool,
+    tight: bool,
 }
 
 /// How much of `room`, which is what Windows lets us have, may be in use: Classic's reserve (`larp_gpu::cardmem`).
@@ -46,19 +48,35 @@ fn target(room: u64) -> u64 {
 }
 
 fn card() -> Card {
-    let [used, room] = crate::render::card_memory_used().unwrap_or_default();
-    Card { dedicated: crate::render::card_memory(), used, target: target(room), short: crate::render::card_memory_short() }
+    let [used, budget] = crate::render::card_memory_used().unwrap_or_default();
+    let (small, tight) = crate::render::card_memory_pressure();
+    Card {
+        dedicated: crate::render::card_memory(),
+        used,
+        budget,
+        short: crate::render::card_memory_short(),
+        small,
+        tight,
+    }
 }
 
-/// The step after `was` for what the card says now: down at once, up again only past `GAP`.
-fn step(was: u8, card: Card) -> u8 {
-    if card.short || card.target == 0 || card.dedicated < MIN_VRAM {
+fn step(was: u8, card: Card, fast: bool) -> u8 {
+    let target = target(card.budget);
+    if card.short || card.tight || target == 0 || card.dedicated < MIN_VRAM {
         return 0;
     }
-    let under = |most: u64, held: bool| card.used * 100 < card.target * if held { most } else { most - GAP };
-    if card.dedicated >= AMPLE_VRAM && under(AMPLE_USE, was >= AMPLE) {
+    // Small describes the budget's size even on an idle 8 GB card. Only this tier may use it.
+    if card.dedicated < CALM_VRAM {
+        return if fast && card.used * 100 < card.budget * MODEST_USE { MODEST } else { 0 };
+    }
+    if card.small {
+        return 0;
+    }
+    let (ample, calm) = if fast { (AMPLE_USE, CALM_USE) } else { (70, 80) };
+    let under = |most: u64, held: bool| card.used * 100 < target * if held { most } else { most - GAP };
+    if card.dedicated >= AMPLE_VRAM && under(ample, was >= AMPLE) {
         AMPLE
-    } else if under(CALM_USE, was >= CALM) {
+    } else if under(calm, was >= CALM) {
         CALM
     } else {
         0
@@ -72,21 +90,24 @@ fn keeps_title() -> bool {
 
 /// Once a frame: whether the step moved, so that the title has to be given its cap again.
 pub(super) fn turns() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
     if keeps_title() {
         return false;
     }
     let (was, card) = (STEP.load(Ordering::Relaxed), card());
-    let now = step(was, card);
+    let fast = *FAST.get_or_init(|| !super::no("LARP_PC_FAST_TEX_UPGRADES"));
+    let now = step(was, card, fast);
     if now == was {
         return false;
     }
     STEP.store(now, Ordering::Relaxed);
     let what = if now == 0 { "the title's own".to_owned() } else { now.to_string() };
     tracing::info!(
+        fast, small = card.small, tight = card.tight, budget_mib = card.budget >> 20,
         "settings: {KEY} follows the card's memory: {what}, with {} of {} MiB in use{} (LARP_TITLE_TEX_UPGRADES=1 keeps the title's own)",
         card.used >> 20,
-        card.target >> 20,
-        if card.short { " and memory short" } else { "" }
+        if card.dedicated < CALM_VRAM { card.budget } else { target(card.budget) } >> 20,
+        if card.short { " and memory short" } else if card.tight { " and memory tight" } else { "" }
     );
     true
 }
@@ -105,63 +126,90 @@ pub(super) fn floor(key: &str, written: Option<f64>, title: Option<f64>) -> Opti
 mod tests {
     use super::*;
 
-    /// A calm card, in hundredths of a GiB.
-    fn calm(dedicated: u64, used: u64, target: u64) -> Card {
-        let bytes = |hundredths: u64| (hundredths << 30) / 100;
-        Card { dedicated: bytes(dedicated), used: bytes(used), target: bytes(target), short: false }
+    /// A reported capacity just below nominal and an effective budget one GiB below nominal.
+    fn normal(gb: u64) -> Card {
+        Card { dedicated: (gb << 30) - (256 << 20), budget: (gb - 1) << 30, used: 0, short: false, small: false, tight: false }
     }
 
-    /// The steps a card goes through as its use changes, from the title's own cap.
-    fn steps(dedicated: u64, target: u64, used: &[u64]) -> Vec<u8> {
+    /// First byte at or above each percentage of the target, starting at the title's own cap.
+    fn steps(card: Card, fast: bool, percentages: &[u64]) -> Vec<u8> {
         let mut now = 0;
-        used.iter()
-            .map(|&used| {
-                now = step(now, calm(dedicated, used, target));
+        percentages.iter()
+            .map(|&percent| {
+                let used = (target(card.budget) * percent).div_ceil(100);
+                now = step(now, Card { used, ..card }, fast);
                 now
             })
             .collect()
     }
 
     #[test]
-    fn an_8_gb_card_keeps_the_titles_cap_however_empty_it_is() {
-        assert_eq!(steps(780, 680, &[0, 200, 500, 680, 0]), [0; 5]);
-        assert_eq!(step(AMPLE, calm(780, 0, 680)), 0);
+    fn an_8_gb_card_can_use_a_small_or_normal_budget_below_three_quarters() {
+        for small in [true, false] {
+            let card = Card { small, ..normal(8) };
+            let limit = card.budget * 3 / 4;
+            assert_eq!(step(0, Card { used: limit - 1, ..card }, true), MODEST);
+            assert_eq!(step(MODEST, Card { used: limit, ..card }, true), 0);
+            assert_eq!(step(MODEST, Card { used: limit + 1, ..card }, true), 0);
+            assert_eq!(step(MODEST, Card { short: true, ..card }, true), 0);
+            assert_eq!(step(MODEST, card, false), 0);
+        }
+        assert_eq!(raised(KEY, None, Some(5.0), false, MODEST), Some(8.0));
         assert_eq!(raised(KEY, None, Some(5.0), false, 0), None);
     }
 
-    /// What DXGI reports on a 12 GB card: 11.7 GiB dedicated, a budget of about 11.
     #[test]
-    fn a_12_gb_card_takes_10_while_calm_and_never_20() {
-        assert_eq!(steps(1170, 1065, &[0, 700, 845, 860, 820, 800]), [10, 10, 10, 0, 0, 10]);
-        assert_eq!(step(AMPLE, calm(1170, 0, 1065)), CALM);
+    fn small_budgets_on_larger_cards_cannot_use_the_8_gb_exception() {
+        for (gb, was) in [(12, CALM), (16, AMPLE)] {
+            let capped = Card { budget: 8 << 30, small: true, ..normal(gb) };
+            for fast in [true, false] {
+                assert_eq!(step(was, capped, fast), 0);
+                assert_eq!(step(0, capped, fast), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_12_gb_card_takes_10_through_85_percent_and_never_20() {
+        assert_eq!(steps(normal(12), true, &[0, 80, 85, 86, 82, 81]), [10, 10, 10, 0, 0, 10]);
+        assert_eq!(step(AMPLE, normal(12), true), CALM);
         assert_eq!(raised(KEY, None, Some(5.0), false, CALM), Some(10.0));
     }
 
     #[test]
     fn a_16_gb_card_steps_down_as_room_shrinks_and_back_up_only_past_the_gap() {
-        let used = [800, 1000, 1100, 1000, 950, 1200, 1120, 1100, 980, 950];
-        assert_eq!(steps(1570, 1453, &used), [20, 20, 10, 10, 20, 0, 0, 10, 10, 20]);
-        // Past both limits at once: straight to the title's own.
-        assert_eq!(steps(1570, 1453, &[800, 1300]), [20, 0]);
+        let used = [70, 77, 78, 85, 86, 82, 81, 74, 73, 90];
+        assert_eq!(steps(normal(16), true, &used), [20, 20, 10, 10, 0, 0, 10, 10, 20, 0]);
         assert_eq!(raised(KEY, None, Some(5.0), false, AMPLE), Some(20.0));
     }
 
     #[test]
-    fn pressure_or_an_unknown_target_gives_the_title_its_cap_back() {
-        let roomy = calm(1570, 100, 1453);
-        assert_eq!(step(AMPLE, roomy), AMPLE);
-        assert_eq!(step(AMPLE, Card { short: true, ..roomy }), 0);
-        assert_eq!(step(CALM, Card { short: true, ..calm(1170, 100, 1065) }), 0);
-        assert_eq!(step(AMPLE, Card { used: 0, target: 0, ..roomy }), 0);
-        assert_eq!(step(AMPLE, Card { dedicated: 0, ..roomy }), 0);
-        // Over the target, as when a budget is cut under what is in use.
-        assert_eq!(step(AMPLE, calm(1570, 1500, 1453)), 0);
+    fn rollback_restores_the_original_tiers_and_gaps() {
+        assert_eq!(step(MODEST, normal(8), false), 0);
+        assert_eq!(steps(normal(12), false, &[0, 79, 80, 76, 75]), [10, 10, 0, 0, 10]);
+        assert_eq!(steps(normal(16), false, &[0, 69, 70, 66, 65, 80]), [20, 20, 10, 10, 20, 0]);
     }
 
     #[test]
-    fn the_tiers_start_at_11_and_15_gib() {
-        let of = |dedicated: u64| step(0, Card { dedicated, used: 0, target: 10 << 30, short: false });
-        assert_eq!([of((11 << 30) - 1), of(11 << 30)], [0, CALM]);
+    fn pressure_or_an_unknown_budget_gives_the_title_its_cap_back_immediately() {
+        for (gb, was) in [(8, MODEST), (12, CALM), (16, AMPLE)] {
+            let card = normal(gb);
+            for fast in [true, false] {
+                assert_eq!(step(was, Card { short: true, ..card }, fast), 0);
+                assert_eq!(step(was, Card { tight: true, ..card }, fast), 0);
+                assert_eq!(step(was, Card { budget: 0, ..card }, fast), 0);
+                assert_eq!(step(was, Card { used: card.budget + 1, ..card }, fast), 0);
+            }
+            assert_eq!(step(0, card, true), was);
+        }
+    }
+
+    #[test]
+    fn the_tiers_start_at_7_11_and_15_gib() {
+        let of = |dedicated: u64| step(0, Card { dedicated, ..normal(16) }, true);
+        assert_eq!(of(0), 0);
+        assert_eq!([of((7 << 30) - 1), of(7 << 30)], [0, MODEST]);
+        assert_eq!([of((11 << 30) - 1), of(11 << 30)], [MODEST, CALM]);
         assert_eq!([of((15 << 30) - 1), of(15 << 30)], [CALM, AMPLE]);
     }
 

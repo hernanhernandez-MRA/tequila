@@ -23,6 +23,8 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+pub mod truekeys;
+
 pub const DISABLED_DIR: &str = "disabled";
 pub const REMOVED_DIR: &str = "removed";
 pub const ORDER_FILE: &str = "load-order.txt";

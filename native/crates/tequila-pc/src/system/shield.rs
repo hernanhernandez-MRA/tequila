@@ -10,6 +10,7 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::Threading::{
 const LIMIT: Duration = Duration::from_millis(60);
 const WINDOW: Duration = Duration::from_millis(100);
 /// So many of the threads that read.
-const READERS: usize = 2;
+pub(super) const READERS: usize = 2;
 /// A read that has waited so long is late, and one that is urgent is late sooner.
 const LATE: Duration = Duration::from_millis(30);
 const LATE_URGENT: Duration = Duration::from_millis(10);
@@ -35,9 +36,13 @@ pub(super) enum Lift {
     Most,
 }
 
+pub(super) fn late(urgent: bool, waited: Duration) -> bool {
+    waited >= LATE || urgent && waited >= LATE_URGENT
+}
+
 /// What is known of a read when its turn comes: whether it is of an urgent kind, whether it is a texture's, and how long it has waited.
 pub(super) fn lift(on: bool, large: bool, reader: usize, urgent: bool, texture: bool, waited: Duration) -> Lift {
-    let late = waited >= LATE || urgent && waited >= LATE_URGENT;
+    let late = late(urgent, waited);
     if on && reader < READERS && (urgent || texture || late) {
         Lift::Most
     } else if late && (reader == 0 || large && reader < READERS) {
@@ -109,13 +114,34 @@ fn rank(rank: i32) -> bool {
 /// This thread's rank is a higher one until this goes.
 pub(super) struct Raised(std::marker::PhantomData<*mut ()>);
 
+static MOST: AtomicU64 = AtomicU64::new(0);
+static STEPS: AtomicU64 = AtomicU64::new(0);
+static LIMITED: AtomicU64 = AtomicU64::new(0);
+static FAILED: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn line() -> String {
+    format!(
+        "shield_high={} shield_step={} shield_limited={} shield_failed={}",
+        MOST.swap(0, Relaxed), STEPS.swap(0, Relaxed), LIMITED.swap(0, Relaxed), FAILED.swap(0, Relaxed)
+    )
+}
+
 pub(super) fn raise(lift: Lift) -> Option<Raised> {
-    let most = lift == Lift::Most && budget().available(Instant::now()) && rank(THREAD_PRIORITY_HIGHEST);
-    let raised = most || lift != Lift::No && rank(THREAD_PRIORITY_ABOVE_NORMAL);
-    raised.then(|| {
-        ACTIVE.set(Some((most.then(Instant::now), Duration::ZERO)));
-        Raised(std::marker::PhantomData)
-    })
+    if lift == Lift::No {
+        return None;
+    }
+    let available = lift == Lift::Most && budget().available(Instant::now());
+    if lift == Lift::Most && !available {
+        LIMITED.fetch_add(1, Relaxed);
+    }
+    let most = available && rank(THREAD_PRIORITY_HIGHEST);
+    if !most && !rank(THREAD_PRIORITY_ABOVE_NORMAL) {
+        FAILED.fetch_add(1, Relaxed);
+        return None;
+    }
+    (if most { &MOST } else { &STEPS }).fetch_add(1, Relaxed);
+    ACTIVE.set(Some((most.then(Instant::now), Duration::ZERO)));
+    Some(Raised(std::marker::PhantomData))
 }
 
 /// This thread has its own rank again, if it was raised: also before it sleeps for longer.

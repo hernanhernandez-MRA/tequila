@@ -10,10 +10,13 @@
 //! version has the same in `larp-gpu/src/pipeline/meshtrim.rs`, where it is off by itself.)
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock, PoisonError, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use super::fast::Map;
 
 /// Pairs that hold fewer groups at a time than this take part. `LARP_MESH_TRIM`: those below [`ENOUGH`] unset or with `1`, none with `0`, every
 /// pair that gets more of them with `all`. NVIDIA only: [`groups`] was measured there.
@@ -59,11 +62,101 @@ fn groups(vertices: u32, primitives: u32, components: u32) -> u32 {
     49152 / (vertices * components * 4 + primitives * 3).max(1)
 }
 
+type Marks = ([u8; 16], [u8; 16]);
+type RewriteKey = (Marks, u32, bool);
+type Pair = [Vec<u8>; 2];
+type Rewrite = Option<Arc<Pair>>;
+
+fn marks(mesh: &[u8], pixel: &[u8]) -> Option<Marks> {
+    // Just as for pipeline names, an absent/unsigned digest is not an identity.
+    fn mark(code: &[u8]) -> Option<[u8; 16]> {
+        let digest = *code.strip_prefix(b"DXBC")?.first_chunk::<16>()?;
+        (digest != [0; 16]).then_some(digest)
+    }
+    Some((mark(mesh)?, mark(pixel)?))
+}
+
+#[derive(Default)]
+struct Analysis {
+    room: OnceLock<Option<u32>>,
+    may: OnceLock<bool>,
+}
+
+#[derive(Default)]
+struct Rewrites {
+    by_key: Map<RewriteKey, Arc<OnceLock<Rewrite>>>,
+    finished: VecDeque<(RewriteKey, usize)>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct Cache {
+    analysis: RwLock<Map<Marks, Arc<Analysis>>>,
+    rewrites: RwLock<Rewrites>,
+}
+
+static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
+const PAIRS: usize = 32_768;
+const REWRITE_BYTES: usize = 32 << 20;
+
+impl Cache {
+    fn analysis(&self, key: Marks) -> Arc<Analysis> {
+        if let Some(a) = self.analysis.read().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return a.clone();
+        }
+        let mut all = self.analysis.write().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= PAIRS {
+            all.clear();
+        }
+        all.entry(key).or_default().clone()
+    }
+
+    fn rewrite(&self, mesh: &[u8], pixel: &[u8], below: u32, vertices: bool) -> Rewrite {
+        let make = || rewrite(mesh, pixel, below, vertices).map(Arc::new);
+        let Some(pair) = marks(mesh, pixel) else { return make() };
+        let key = (pair, below, vertices);
+        let cached = self.rewrites.read().unwrap_or_else(PoisonError::into_inner).by_key.get(&key).cloned();
+        let cell = cached.unwrap_or_else(|| self.rewrites.write().unwrap_or_else(PoisonError::into_inner).by_key.entry(key).or_default().clone());
+        cell.get_or_init(|| {
+            // Only this pair waits for the bitcode reader. Charge capacity,
+            // including spare bytes, and evict only completed entries.
+            let result = make();
+            let bytes = result.as_ref().map_or(0, |pair| pair.iter().map(Vec::capacity).sum());
+            let mut all = self.rewrites.write().unwrap_or_else(PoisonError::into_inner);
+            all.finished.push_back((key, bytes));
+            all.bytes += bytes;
+            while all.bytes > REWRITE_BYTES || all.finished.len() > PAIRS {
+                let Some((old, size)) = all.finished.pop_front() else {
+                    // Nothing completed is left, so no bytes are either.
+                    tracing::warn!(bytes = all.bytes, "PC renderer: the count of rewritten programs' bytes was off");
+                    all.bytes = 0;
+                    break;
+                };
+                all.by_key.remove(&old);
+                all.bytes -= size;
+            }
+            result
+        }).clone()
+    }
+}
+
+fn analysis(mesh: &[u8], pixel: &[u8]) -> Option<Arc<Analysis>> {
+    if !super::prepare::fast() {
+        return None;
+    }
+    Some(CACHE.analysis(marks(mesh, pixel)?))
+}
+
 /// How many groups the card holds at a time of a pair whose unread outputs are left out; `None` where the two do not read.
 pub(super) fn room(mesh: &[u8], pixel: &[u8]) -> Option<u32> {
+    let get = || room_of(mesh, pixel);
+    analysis(mesh, pixel).map_or_else(get, |a| *a.room.get_or_init(get))
+}
+
+fn room_of(mesh: &[u8], pixel: &[u8]) -> Option<u32> {
     let (mesh, pixel) = (Container::parse(mesh)?, Container::parse(pixel)?);
     let (outputs, inputs) = (rows(part(&mesh, OSG1)?)?, rows(part(&pixel, ISG1)?)?);
-    let (read, holds) = reads(&mesh, &outputs, &pixel, &inputs)?;
+    let (read, holds) = reads(&mesh, &outputs, &Pixel::new(&pixel, &inputs))?;
     Some(holds(&mut read.iter().map(|r| r.1)))
 }
 
@@ -84,32 +177,60 @@ pub(super) fn may(mesh: &[u8], pixel: &[u8]) -> bool {
     let may = || {
         let (mesh, pixel) = (Container::parse(mesh)?, Container::parse(pixel)?);
         let (outputs, inputs) = (rows(part(&mesh, OSG1)?)?, rows(part(&pixel, ISG1)?)?);
-        gain(&mesh, &outputs, &pixel, &inputs, below()).map(|_| ())
+        gain(&mesh, &outputs, &Pixel::new(&pixel, &inputs), below()).map(|_| ())
     };
-    says_vertices() || below() != 0 && may().is_some()
+    let get = || says_vertices() || below() != 0 && may().is_some();
+    analysis(mesh, pixel).map_or_else(get, |a| *a.may.get_or_init(get))
 }
 
-/// The mesh and the pixel program without the outputs the latter never reads; `None` for the pixel program where nothing changes there, and for
-/// both if they are as they were: they do not take part, the card would not hold more groups or something in them is not known.
-pub(super) fn trim(mesh: &[u8], pixel: &[u8]) -> Option<[Vec<u8>; 2]> {
-    if says_vertices() {
+/// A driver call borrows both containers until it returns, even after eviction.
+pub(super) enum Trimmed {
+    Owned(Pair),
+    Shared(Arc<Pair>),
+}
+
+impl std::ops::Deref for Trimmed {
+    type Target = Pair;
+
+    fn deref(&self) -> &Pair {
+        match self {
+            Self::Owned(pair) => pair,
+            Self::Shared(pair) => pair,
+        }
+    }
+}
+
+pub(super) fn trim(mesh: &[u8], pixel: &[u8]) -> Option<Trimmed> {
+    let (below, vertices) = (below(), says_vertices());
+    let result = if super::prepare::fast() {
+        Trimmed::Shared(CACHE.rewrite(mesh, pixel, below, vertices)?)
+    } else {
+        Trimmed::Owned(rewrite(mesh, pixel, below, vertices)?)
+    };
+    if !vertices {
+        TRIMMED.fetch_add(1, Relaxed);
+    }
+    Some(result)
+}
+
+fn rewrite(mesh: &[u8], pixel: &[u8], below: u32, vertices: bool) -> Option<Pair> {
+    if vertices {
         return Some([vertices_said(mesh)?, pixel.to_vec()]);
     }
-    let below = below();
     if below == 0 {
         return None;
     }
-    let trimmed = trimmed(mesh, pixel, below)?;
-    TRIMMED.fetch_add(1, Relaxed);
-    Some(trimmed)
+    trimmed(mesh, pixel, below)
 }
 
 /// The program with its number of vertices for that of its primitives ([`says_vertices`]).
 fn vertices_said(mesh: &[u8]) -> Option<Vec<u8>> {
     let mesh = Container::parse(mesh)?;
     let dxil = part(&mesh, DXIL)?;
-    let module = Module::parse(dxil.get(24..)?)?;
-    let (mut values, mut functions, mut edits) = (0u64, HashMap::new(), Edits::new());
+    let rows = rows(part(&mesh, OSG1)?)?;
+    let program = Program::read(&mesh, 1, &rows)?;
+    let module = &program.module;
+    let (mut values, mut functions, mut edits) = (0u64, Map::default(), Edits::default());
     for (i, item) in module.items.iter().enumerate() {
         match (item.block, module.record(i)) {
             (SYMBOLS, [1, value, name @ ..]) => _ = functions.entry(*value).or_insert_with(|| name.iter().map(|&c| char::from(c as u8)).collect::<String>()),
@@ -119,8 +240,6 @@ fn vertices_said(mesh: &[u8]) -> Option<Vec<u8>> {
     }
     let counts = functions.iter().find(|(_, name)| name.starts_with("dx.op.setMeshOutputCounts")).map(|(&value, _)| value).filter(|&v| v < values)?;
     // (The one call of three operands whose function lies as far back as this one from a value that can be: its opcode tells it from others.)
-    let rows = rows(part(&mesh, OSG1)?)?;
-    let program = Program::read(&mesh, 1, &rows)?;
     for &(item, next) in &program.calls {
         let r = module.record(item);
         if next.checked_sub(r[4]) == Some(counts) {
@@ -138,27 +257,55 @@ fn vertices_said(mesh: &[u8]) -> Option<Vec<u8>> {
     Some(whole(&parts))
 }
 
+/// Only the columns are shared across pairs. The parsed module borrows this pair's inputs
+/// and lives until the rewrite is done, even when the columns needed the bitcode reader first.
+struct Pixel<'a> {
+    container: &'a Container<'a>,
+    inputs: &'a [Row<'a>],
+    parsed: OnceCell<Option<Program<'a>>>,
+}
+
+impl<'a> Pixel<'a> {
+    fn new(container: &'a Container<'a>, inputs: &'a [Row<'a>]) -> Self {
+        Self { container, inputs, parsed: OnceCell::new() }
+    }
+
+    fn program(&self) -> Option<&Program<'a>> {
+        self.parsed.get_or_init(|| Program::read(self.container, 0, self.inputs)).as_ref()
+    }
+}
+
 /// The columns the pixel program reads of each input. The signature says so of all but those it weighs itself, if Microsoft's compiler made it: that
 /// notes only what it has weighed. Then the program tells.
-fn taken(pixel: &Container, inputs: &[Row]) -> Vec<u8> {
+fn taken(pixel: &Pixel) -> Vec<u8> {
     const WEIGHTS: u32 = 23;
-    static TOLD: Mutex<BTreeMap<[u8; 16], Option<Vec<u8>>>> = Mutex::new(BTreeMap::new());
-    let said = inputs.iter().map(Row::used).collect();
+    type Columns = Arc<OnceLock<Option<Vec<u8>>>>;
+    static BY_PIXEL: LazyLock<RwLock<Map<[u8; 16], Columns>>> = LazyLock::new(RwLock::default);
+    let inputs = pixel.inputs;
     let open = |i: &Row| i.system() == 0 && i.used() == 0;
     if !inputs.iter().any(|i| i.system() == WEIGHTS) || !inputs.iter().any(open) {
-        return said;
+        return inputs.iter().map(Row::used).collect();
     }
     let told = || {
-        let program = Program::read(pixel, 0, inputs)?;
-        let mut taken: Vec<u8> = said.clone();
+        let program = pixel.program()?;
+        let mut taken: Vec<u8> = inputs.iter().map(Row::used).collect();
         for u in &program.uses {
             let row = program.elements[u.element].1;
             taken[row] |= 1 << (inputs[row].first() + u.column);
         }
         Some(taken)
     };
-    let mark = *pixel.raw[4..].first_chunk().expect("a container's digest");
-    let told = TOLD.lock().unwrap_or_else(|e| e.into_inner()).entry(mark).or_insert_with(told).clone();
+    let mark = pixel.container.raw.get(4..).and_then(|r| r.first_chunk::<16>()).copied();
+    if mark.is_none() {
+        tracing::warn!("PC renderer: a pixel program without a digest: what it reads is not kept");
+    }
+    let told = if let Some(mark) = mark.filter(|m| *m != [0; 16]) {
+        let cached = BY_PIXEL.read().unwrap_or_else(PoisonError::into_inner).get(&mark).cloned();
+        let cell = cached.unwrap_or_else(|| BY_PIXEL.write().unwrap_or_else(PoisonError::into_inner).entry(mark).or_default().clone());
+        cell.get_or_init(told).clone()
+    } else {
+        told()
+    };
     // (One that does not read: all of it, then.)
     told.unwrap_or_else(|| inputs.iter().map(Row::mask).collect())
 }
@@ -168,12 +315,13 @@ type Read = Vec<(Option<usize>, u8)>;
 
 /// What the pixel program reads, and how many groups with any `kept` columns the card holds.
 #[allow(clippy::type_complexity)]
-fn reads(mesh: &Container, outputs: &[Row], pixel: &Container, inputs: &[Row]) -> Option<(Read, impl Fn(&mut dyn Iterator<Item = u8>) -> u32 + use<>)> {
+fn reads(mesh: &Container, outputs: &[Row], pixel: &Pixel) -> Option<(Read, impl Fn(&mut dyn Iterator<Item = u8>) -> u32 + use<>)> {
     let primitive = part(mesh, PSG1).map_or(Some(Vec::new()), rows)?;
     let maxima = word(part(mesh, PSV0)?, 4 + 12)?;
     let (vertices, primitives) = (maxima & 0xffff, maxima >> 16);
 
-    let taken = taken(pixel, inputs);
+    let inputs = pixel.inputs;
+    let taken = taken(pixel);
     let read: Read = outputs
         .iter()
         .map(|out| {
@@ -192,8 +340,8 @@ fn reads(mesh: &Container, outputs: &[Row], pixel: &Container, inputs: &[Row]) -
 
 /// [`reads`], and how many groups it holds of the pair as it is. `None`: those are enough, or leaving out what is not read brings no more.
 #[allow(clippy::type_complexity)]
-fn gain(mesh: &Container, outputs: &[Row], pixel: &Container, inputs: &[Row], below: u32) -> Option<(Read, u32, impl Fn(&mut dyn Iterator<Item = u8>) -> u32 + use<>)> {
-    let (read, holds) = reads(mesh, outputs, pixel, inputs)?;
+fn gain(mesh: &Container, outputs: &[Row], pixel: &Pixel, below: u32) -> Option<(Read, u32, impl Fn(&mut dyn Iterator<Item = u8>) -> u32 + use<>)> {
+    let (read, holds) = reads(mesh, outputs, pixel)?;
     let before = holds(&mut outputs.iter().map(Row::mask));
     if before >= below || holds(&mut read.iter().map(|r| r.1)) <= before {
         return None;
@@ -204,9 +352,10 @@ fn gain(mesh: &Container, outputs: &[Row], pixel: &Container, inputs: &[Row], be
 fn trimmed(mesh: &[u8], pixel: &[u8], below: u32) -> Option<[Vec<u8>; 2]> {
     let (mesh, pixel) = (Container::parse(mesh)?, Container::parse(pixel)?);
     let (outputs, inputs) = (rows(part(&mesh, OSG1)?)?, rows(part(&pixel, ISG1)?)?);
-    let (read, before, holds) = gain(&mesh, &outputs, &pixel, &inputs, below)?;
-    let (m, p) = (Program::read(&mesh, 1, &outputs)?, Program::read(&pixel, 0, &inputs)?);
-    let mut keep: Vec<u8> = Vec::new();
+    let pixel = Pixel::new(&pixel, &inputs);
+    let (read, before, holds) = gain(&mesh, &outputs, &pixel, below)?;
+    let (m, p) = (Program::read(&mesh, 1, &outputs)?, pixel.program()?);
+    let mut keep = Vec::with_capacity(outputs.len());
     for (out, &(input, mut kept)) in outputs.iter().zip(&read) {
         // The new columns are named by constants the programs have: one more until they do.
         while kept != 0 && !(m.can_keep(out, kept) && input.is_none_or(|i| p.can_keep(&inputs[i], moved(kept, out, &inputs[i])))) {
@@ -216,13 +365,12 @@ fn trimmed(mesh: &[u8], pixel: &[u8], below: u32) -> Option<[Vec<u8>; 2]> {
         keep.push(kept);
     }
     // A function declared and never called is no valid DXIL: one output of its type stays.
-    let mut stores: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
-    for u in &m.uses {
-        stores.entry(u.function).or_default().push(m.elements[u.element].1);
-    }
-    for stored in stores.values() {
-        if stored.iter().all(|&row| keep[row] == 0) {
-            let &row = stored.iter().min_by_key(|&&row| outputs[row].mask().count_ones())?;
+    // Stable order preserves the first store on ties as well as the order of the functions.
+    let mut stores: Vec<_> = m.uses.iter().map(|u| (u.function, m.elements[u.element].1)).collect();
+    stores.sort_by_key(|s| s.0);
+    for stored in stores.chunk_by(|a, b| a.0 == b.0) {
+        if stored.iter().all(|&(_, row)| keep[row] == 0) {
+            let &(_, row) = stored.iter().min_by_key(|&&(_, row)| outputs[row].mask().count_ones())?;
             keep[row] = outputs[row].mask();
         }
     }
@@ -521,7 +669,7 @@ struct Module<'a> {
 }
 
 /// What stands in the place of an item: records, each its code and operands.
-type Edits = HashMap<usize, Vec<Vec<u64>>>;
+type Edits = Map<usize, Vec<Vec<u64>>>;
 
 impl<'a> Module<'a> {
     fn parse(data: &'a [u8]) -> Option<Self> {
@@ -535,9 +683,9 @@ impl<'a> Module<'a> {
         if bits.fixed(32)? != 0xdec0_4342 {
             return None;
         }
-        let (mut items, mut records) = (Vec::new(), Vec::new());
+        let (mut items, mut records) = (Vec::with_capacity(data.len() / 8), Vec::with_capacity(data.len() / 2));
         // The abbreviations an info block gives to the blocks of a kind.
-        let mut shared: HashMap<u32, Vec<Vec<Op>>> = HashMap::new();
+        let mut shared: Map<u32, Vec<Vec<Op>>> = Map::default();
         let mut about = 0;
         let mut open: Vec<Open> = Vec::new();
         loop {
@@ -607,7 +755,7 @@ impl<'a> Module<'a> {
     }
 
     fn with(&self, edits: &Edits) -> Option<Vec<u8>> {
-        let mut out = Out::default();
+        let mut out = Out { bytes: Vec::with_capacity(self.data.len()), ..Out::default() };
         let mut lengths = Vec::new();
         out.fixed(0xdec0_4342, 32);
         for (i, item) in self.items.iter().enumerate() {
@@ -657,11 +805,11 @@ struct Program<'a> {
     types: Vec<usize>,
     metadata: Vec<usize>,
     /// The record of each metadata name's content.
-    named: HashMap<Vec<u64>, usize>,
+    named: Map<Vec<u64>, usize>,
     /// Type and record of each constant.
-    constants: HashMap<u64, (u64, usize)>,
+    constants: Map<u64, (u64, usize)>,
     /// The constants outside of the function, by width and value.
-    shared: HashMap<(u64, i64), u64>,
+    shared: Map<(u64, i64), u64>,
     /// The metadata and the row of each element, by its number.
     elements: Vec<(u64, usize)>,
     uses: Vec<Use>,
@@ -687,11 +835,11 @@ impl<'a> Program<'a> {
             type_count: 0,
             types: Vec::new(),
             metadata: Vec::new(),
-            named: HashMap::new(),
-            constants: HashMap::new(),
-            shared: HashMap::new(),
-            elements: Vec::new(),
-            uses: Vec::new(),
+            named: Map::default(),
+            constants: Map::default(),
+            shared: Map::default(),
+            elements: Vec::with_capacity(rows.len()),
+            uses: Vec::with_capacity(rows.len()),
             calls: Vec::new(),
             entry: 0,
             signatures: 0,
@@ -704,7 +852,7 @@ impl<'a> Program<'a> {
     /// Counts the values, types, metadata and instructions as a reader of the module does.
     fn scan(&mut self) -> Option<()> {
         let module = &self.module;
-        let mut functions: HashMap<u64, String> = HashMap::new();
+        let mut functions: Map<u64, String> = Map::default();
         let mut calls = Vec::new();
         let (mut values, mut kind, mut name, mut instruction) = (0, 0, &[][..], 0);
         // The values of the function, which start with those of the module.
@@ -883,7 +1031,7 @@ impl<'a> Program<'a> {
         put(&mut dxil, 20, code.len() as u32);
         dxil.extend(code);
         let signature = [ISG1, OSG1][self.side];
-        let mut parts = Vec::new();
+        let mut parts = Vec::with_capacity(self.container.parts.len());
         for p in &self.container.parts {
             parts.push((p.fourcc, match p.fourcc {
                 DXIL => Cow::Owned(std::mem::take(&mut dxil)),
@@ -899,7 +1047,7 @@ impl<'a> Program<'a> {
 
     /// The changes to the bitcode.
     fn edits(&self, keep: &[u8]) -> Option<Edits> {
-        let mut edits = Edits::new();
+        let mut edits = Edits::default();
         // The new number of each element.
         let numbers: Vec<usize> = self
             .elements
@@ -1081,7 +1229,7 @@ impl<'a> Program<'a> {
             return None;
         }
         let first = counts[0] * self.side;
-        let mut elements: Vec<Vec<u8>> = Vec::new();
+        let mut elements = Vec::with_capacity(count);
         for (i, element) in take(16 * count)?.chunks_exact(16).enumerate() {
             let mut element = element.to_vec();
             if (first..first + counts[self.side]).contains(&i) {
@@ -1589,6 +1737,57 @@ mod tests {
     }
 
     #[test]
+    fn simultaneous_rewrites_share_bit_exact_containers_and_negative_results() {
+        let (mesh, pixel) = (program(1, &OUTPUTS, Vec::new()), program(0, &inputs(READ), Vec::new()));
+        let cache = Cache::default();
+        let expected = trimmed(&mesh, &pixel, ENOUGH).unwrap();
+        let get = || cache.rewrite(&mesh, &pixel, ENOUGH, false).unwrap();
+        let pairs = std::thread::scope(|s| {
+            let runs: Vec<_> = (0..16).map(|_| s.spawn(get)).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(*pairs[0], expected);
+        assert!(pairs.iter().all(|p| Arc::ptr_eq(p, &pairs[0])));
+        for _ in 0..2 {
+            assert!(cache.rewrite(&mesh, &pixel, 0, false).is_none());
+            assert_eq!(cache.rewrite(&mesh, &pixel, ENOUGH, true).as_deref(), rewrite(&mesh, &pixel, ENOUGH, true).as_ref());
+        }
+        assert_eq!(cache.rewrites.read().unwrap().finished.len(), 3);
+        let mut unsigned = mesh.clone();
+        unsigned[4..20].fill(0);
+        assert!(marks(&unsigned, &pixel).is_none());
+        assert_eq!(cache.rewrite(&unsigned, &pixel, ENOUGH, false).as_deref(), trimmed(&unsigned, &pixel, ENOUGH).as_ref());
+    }
+
+    #[test]
+    fn weighted_inputs_match_an_uncached_rewrite_across_workers() {
+        let mesh = program(1, &OUTPUTS, Vec::new());
+        let elements = [&inputs(READ)[..], &[("SV_Barycentrics", 0, 23, 9, 0b0111, 0b0001)]].concat();
+        let mut pixel = program(0, &elements, Vec::new());
+        let at = Container::parse(&pixel).unwrap().part(ISG1).unwrap().offset;
+        pixel[at + 16 + 32 + 25] = 0; // The bitcode still reads two columns here.
+        pixel[4..20].fill(0); // No digest, so even the column cache is bypassed.
+        let expected = trimmed(&mesh, &pixel, ENOUGH).unwrap();
+        let mark = digest(&pixel);
+        pixel[4..20].copy_from_slice(&mark);
+        let cache = Cache::default();
+        let start = std::sync::Barrier::new(22);
+        std::thread::scope(|s| {
+            for _ in 0..22 {
+                s.spawn(|| {
+                    start.wait();
+                    // All workers consult the same column cache, then the same rewrite cache.
+                    assert_eq!(trimmed(&mesh, &pixel, ENOUGH).as_ref(), Some(&expected));
+                    for _ in 0..4 {
+                        assert_eq!(cache.rewrite(&mesh, &pixel, ENOUGH, false).as_deref(), Some(&expected));
+                    }
+                });
+            }
+        });
+        assert_eq!(cache.rewrites.read().unwrap().finished.len(), 1);
+    }
+
+    #[test]
     fn a_trimmed_pair_says_what_one_written_so_does() {
         let (mesh, pixel) = (program(1, &OUTPUTS, Vec::new()), program(0, &inputs(READ), Vec::new()));
         let pair = trimmed(&mesh, &pixel, ENOUGH).unwrap();
@@ -1701,9 +1900,10 @@ mod tests {
         let module = Module::parse(&out.bytes).unwrap();
         let at = (0..module.items.len()).find(|&i| !module.record(i).is_empty()).unwrap();
         assert_eq!((module.record(at), module.record(at + 1)), (&[22, 65, 0, 127][..], &[1, 1 << 40][..]));
-        assert_eq!(module.with(&Edits::new()).unwrap(), out.bytes);
+        assert_eq!(module.with(&Edits::default()).unwrap(), out.bytes);
 
-        let new = module.with(&Edits::from([(at, vec![vec![22, 1 << 33], vec![2]])])).unwrap();
+        let edits = [(at, vec![vec![22, 1 << 33], vec![2]])].into_iter().collect();
+        let new = module.with(&edits).unwrap();
         let new = Module::parse(&new).unwrap();
         let records: Vec<_> = (0..new.items.len()).map(|i| new.record(i)).filter(|r| !r.is_empty()).collect();
         assert_eq!(records, [&[22, 1 << 33][..], &[2], &[1, 1 << 40]]);

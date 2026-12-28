@@ -261,9 +261,18 @@ pub(in crate::panels::f1) fn option(s: &State, k: &str, val: &str) -> Option<(It
     let n = if val == "default" {
         0
     } else {
-        1 + s.opts[i].def.choices.iter().position(|c| c.text == val)?
+        1 + offered(s.opts[i].def, val)?
     };
     Some((Item::Opt(i), n))
+}
+/// Which choice of `of` a value is. No cap at all is the highest one where the setting has no
+/// `unlimited`, or the goals that want it would leave the player's own cap in place.
+fn offered(of: &crate::panels::f1::base::game::settings::Setting, val: &str) -> Option<usize> {
+    let all = of.choices;
+    all.iter().position(|c| c.text == val).or_else(|| {
+        let uncapped = of.key == "frame_rate" && val == "unlimited";
+        (0..all.len()).filter(|_| uncapped).max_by(|&a, &b| all[a].value.total_cmp(&all[b].value))
+    })
 }
 /// A goal's settings as the settings file's keys and values, with `mode` (of [`MODES`]) as the
 /// upscaler mode for the 30 FPS goal.
@@ -386,10 +395,14 @@ fn resolutions(s: &State) -> Option<(usize, Vec<&'static str>)> {
 }
 /// The plan's choices to begin with: what the player runs now.
 fn choices_now(s: &State) -> (bool, bool, Option<usize>, bool) {
-    let rr = menu::value(s, "ray_reconstruction").is_some_and(|v| v == "1");
+    let rr = extra::start("ray_reconstruction").is_some_and(|i| extra::current(s, i) != 0);
     let res = resolutions(s).and_then(|(i, _)| s.opts[i].wanted);
     let nr = super::super::neural::row("enabled").at == 1;
     (rays_now(s), rr, res, nr)
+}
+/// Whether the player has Ray Reconstruction on "force on".
+fn rr_forced(s: &State) -> bool {
+    extra::start("ray_reconstruction").is_some_and(|i| extra::STARTS[i].values[extra::current(s, i)].0 == larp_game::settings::RR_FORCE)
 }
 /// The plan's ray tracing to begin with: what the player runs now (the row's kept value, else
 /// the card's default: off on AMD RX 6000 and 8 GB cards).
@@ -442,7 +455,7 @@ fn bench_fixed(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
     }
     pairs.extend(upscaler_pairs(s, goal, c));
     let mut out = known(s, pairs);
-    out.extend(chosen(c));
+    out.extend(chosen(c, rr_forced(s)));
     out
 }
 /// The upscaler a run of `goal` measures and saves with: Native with none at the full render
@@ -458,7 +471,8 @@ fn upscaler_pairs(s: &State, goal: usize, c: &Choices) -> Vec<(&'static str, &'s
     }
 }
 /// The plan's choices as the job's settings: the resolution, the start rows and DLSS 5's key.
-fn chosen(c: &Choices) -> Vec<(String, String)> {
+/// (`forced`: On keeps the player's "force on".)
+fn chosen(c: &Choices, forced: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
     if let Some(size) = c.resolution {
         out.push(("resolution".to_owned(), size.to_owned()));
@@ -467,7 +481,12 @@ fn chosen(c: &Choices) -> Vec<(String, String)> {
         out.push(("+ray_tracing".into(), if on { "hardware" } else { "off" }.into()));
     }
     if let Some(on) = c.rr {
-        out.push(("+ray_reconstruction".into(), if on { "1" } else { "0" }.into()));
+        let value = match on {
+            true if forced => larp_game::settings::RR_FORCE,
+            true => "1",
+            false => "0",
+        };
+        out.push(("+ray_reconstruction".into(), value.into()));
     }
     if let Some(on) = c.dlss5 {
         out.push((crate::panels::f1::base::optimise::DLSS5_KEY.into(), if on { "on" } else { "off" }.into()));
@@ -495,8 +514,12 @@ fn bench_keep(s: &State, goal: usize, c: &Choices) -> Vec<(String, String)> {
 fn known(s: &State, pairs: Vec<(&str, &str)>) -> Vec<(String, String)> {
     pairs
         .into_iter()
-        .filter(|(k, v)| option(s, k, v).is_some())
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .filter_map(|(k, v)| {
+            let (Item::Opt(i), n) = option(s, k, v)? else { return None };
+            // (The choice's own text: what `v` means here may have another.)
+            let text = menu::pick(n).map_or(v, |c| s.opts[i].def.choices[c].text);
+            Some((k.to_owned(), text.to_owned()))
+        })
         .collect()
 }
 /// The benchmark job for `goal` on a console profile with the plan's other choices (`c`; each

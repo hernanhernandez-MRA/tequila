@@ -15350,7 +15350,7 @@ impl Host {
     /// others. The caller keeps the list and does not reset it before the
     /// submission whose number comes back has finished ([`FINISHED`]); 0 if
     /// it ran and was waited for after all.
-    fn execute_own(&self, list: &HostList) -> u64 {
+    pub(crate) fn execute_own(&self, list: &HostList) -> u64 {
         late_threads();
         let Some((submitted, sent, native)) = self.submit(&[list], true, true, crate::queues::GRAPHICS, [0; 2], false, None, None) else {
             return 0;
@@ -21256,16 +21256,61 @@ fn hitch_copy_samples_straddle_the_second_counter_reset() {
     assert_eq!(copies.sample([5, 6]), [5, 6]);
 }
 
+/// The title's frames over the two spans the [`Meter`] works with: the last
+/// second and the whole report interval. A counter drained once per report has
+/// to be divided by the latter; the former only covers the interval's last second.
+#[derive(Default)]
+struct FrameCounts {
+    second: u32,
+    report: u64,
+}
+
+impl FrameCounts {
+    fn presented(&mut self) {
+        self.second += 1;
+        self.report += 1;
+    }
+
+    fn take_second(&mut self) -> u32 {
+        std::mem::take(&mut self.second)
+    }
+
+    fn take_report(&mut self) -> u64 {
+        std::mem::take(&mut self.report)
+    }
+}
+
+#[test]
+fn report_frames_cover_the_whole_interval() {
+    let mut counts = FrameCounts::default();
+    // Two reports, so that one interval's frames do not leak into the next.
+    for fps in [60_u32, 144] {
+        let mut waits = 0_u64;
+        for _ in 0..5 {
+            for _ in 0..fps {
+                counts.presented();
+                waits += 2;
+            }
+            assert_eq!(counts.take_second(), fps);
+        }
+        let frames = counts.take_report();
+        assert_eq!(frames, u64::from(fps) * 5);
+        // Two a frame is said as two; over the last second's frames it was ten.
+        assert_eq!(waits as f64 / frames as f64, 2.0);
+        assert_eq!(waits as f64 / f64::from(fps), 10.0);
+    }
+    assert_eq!(counts.take_report(), 0);
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
     since: std::time::Instant,
-    frames: u32,
+    frames: FrameCounts,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
-    submit_ahead_frames: u64,
     /// When the frame before was presented, and the times between
     /// presents since the last logged line, in microseconds
     /// ([`Meter::intervals_line`]).
@@ -21322,12 +21367,11 @@ impl Meter {
         let now = std::time::Instant::now();
         Meter {
             since: now,
-            frames: 0,
+            frames: FrameCounts::default(),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
-            submit_ahead_frames: 0,
             presented: None,
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
@@ -21441,8 +21485,7 @@ impl Meter {
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
-        self.frames += 1;
-        self.submit_ahead_frames += 1;
+        self.frames.presented();
         #[cfg(feature = "diagnostics")]
         {
             self.copy_stats_frames += 1;
@@ -21456,11 +21499,11 @@ impl Meter {
             return;
         }
         let drawn = crate::draw::drawn();
-        let frames = f64::from(self.frames);
+        let frames = f64::from(self.frames.take_second());
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.since, self.drawn) = (std::time::Instant::now(), drawn);
         RECENT_DRAWS_PER_FRAME.store(draws as u64, std::sync::atomic::Ordering::Relaxed);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
@@ -21695,9 +21738,9 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             let intervals = std::mem::take(&mut self.intervals);
-            let submit_ahead_frames = std::mem::take(&mut self.submit_ahead_frames);
+            let report_frames = self.frames.take_report();
             // Counted since the last report, not over the last second only.
-            let since = submit_ahead_frames.max(1) as f64;
+            let since = report_frames.max(1) as f64;
             let small_taken: [f64; 2] = std::array::from_fn(|i| {
                 crate::shadow::SMALL[1 + i].swap(0, Ordering::Relaxed) as f64 / since
             });
@@ -21714,7 +21757,7 @@ impl Meter {
             self.plots.taken(&TAKEN_BY_LINES);
             let report = MeterReport {
                 intervals,
-                submit_ahead_frames,
+                report_frames,
                 frames,
                 fps,
                 ms,
@@ -21924,6 +21967,9 @@ impl Host {
         // presentation. The title keeps its unmodified image and temporal history.
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
         let shown = enhanced.as_deref().unwrap_or(shown);
+        // RenoDX HDR's grading of a scene with no interface in it yet, for all of them too.
+        let graded = crate::planes::grade_presented(self, shown, size, format);
+        let shown = graded.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -21978,7 +22024,7 @@ impl Host {
                 None => &p.copy,
             };
             copy.reset();
-            if let Some(scene) = enhanced.as_ref() {
+            for scene in [&enhanced, &graded].into_iter().flatten() {
                 copy.hold(Box::new(scene.clone()));
             }
             copy.note_gpu_work();
@@ -27341,7 +27387,7 @@ impl Drop for ReportThread {
 
 struct MeterReport {
     intervals: Vec<u32>,
-    submit_ahead_frames: u64,
+    report_frames: u64,
     frames: f64,
     fps: f64,
     ms: f64,
@@ -27382,8 +27428,12 @@ impl MeterReport {
         }
         lost_reports_line(lost);
         let frames = self.frames;
+        // For the counters that accumulate across the entire report interval;
+        // `frames` only covers its last second.
+        let report_frames = self.report_frames as f64;
         Meter::intervals_line(self.intervals);
-        crate::submitahead::line(self.submit_ahead_frames as f64);
+        crate::submitahead::line(report_frames);
+        crate::busythreads::line(report_frames);
         crate::reflex::line();
         crate::tickhold::line();
         crate::shown::line();
@@ -27565,8 +27615,8 @@ impl MeterReport {
         }
         crate::cardzones::report();
         #[cfg(not(feature = "diagnostics"))]
-        crate::rt::completeness(self.submit_ahead_frames as f64);
-        crate::queue::forced_report(frames);
+        crate::rt::completeness(report_frames);
+        crate::queue::forced_report(report_frames);
         crate::mip_bias::report();
         if let Some(report) = ON_EVERY_REPORT.get() {
             report();

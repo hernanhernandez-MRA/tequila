@@ -63,7 +63,7 @@ pub(crate) const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088f
 
 /// Its interface composite under HDR10: it blends the interface over the
 /// scene in linear light, in a texture that is not presented.
-const HDR_COMPOSITE: [&str; 2] = ["88f437208de70cbf", "6cf64d35bc433830"];
+pub(crate) const HDR_COMPOSITE: [&str; 2] = ["88f437208de70cbf", "6cf64d35bc433830"];
 /// The output pass behind it: one triangle that draws the scene, encoded
 /// for the display, into the texture presented. A pixel follows from the
 /// same pixel of the scene alone and replaces what was there, so the pass
@@ -531,7 +531,7 @@ fn not_twice(what: &str, layout: Option<u32>) {
 
 /// Copies `texture`, in `layout` at this point of `list`, to `ours`, in the
 /// state a copy writes in.
-fn copy_out(list: &HostList, texture: &ID3D12Resource, layout: u32, ours: &ID3D12Resource) {
+pub(crate) fn copy_out(list: &HostList, texture: &ID3D12Resource, layout: u32, ours: &ID3D12Resource) {
     let [to, back] = crate::barriers::around(texture, WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; both in a copy's layouts in it; same size, one
@@ -555,7 +555,7 @@ fn copy_in(list: &HostList, texture: &ID3D12Resource, layout: u32, ours: &ID3D12
 }
 
 /// Whether the shader hashes of a pipeline name both of `pair`'s.
-fn names<'a>(hashes: impl Iterator<Item = &'a str> + Clone, pair: &[&str; 2]) -> bool {
+pub(crate) fn names<'a>(hashes: impl Iterator<Item = &'a str> + Clone, pair: &[&str; 2]) -> bool {
     pair.iter().all(|want| hashes.clone().any(|h| h == *want))
 }
 
@@ -662,7 +662,7 @@ fn free_slot<T>(textures: &[Arc<T>], id: u64) -> Option<usize> {
 }
 
 /// A 2D texture of one level, slice and sample.
-fn plain(desc: &D3D12_RESOURCE_DESC) -> bool {
+pub(crate) fn plain(desc: &D3D12_RESOURCE_DESC) -> bool {
     desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && desc.DepthOrArraySize == 1
         && desc.MipLevels == 1

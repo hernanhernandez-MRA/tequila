@@ -68,8 +68,31 @@ pub(super) fn runtime(folder: &Path, beside: &Path) -> Result<()> {
     runtime_from(folder, beside, CORE.as_ref())
 }
 
+/// The same for `tequila.exe` itself, in `D3D12` beside it (`agility`). The launcher gets it from Microsoft (Runtimes), and with a new folder somebody
+/// presses Play before that: Windows then makes no device (0x887E0003). The one of the game's program goes there, or the one this program carries.
+/// Whether one was put there. Before the first call of Direct3D in this process.
+pub(super) fn own_runtime(beside: &Path) -> Result<bool> {
+    own_runtime_from(beside, CORE.as_ref())
+}
+
+fn own_runtime_from(beside: &Path, carried: Option<&Part>) -> Result<bool> {
+    let to = beside.join("D3D12");
+    if right(&to.join("D3D12Core.dll")).is_some() {
+        return Ok(false);
+    }
+    let core = match right(&beside.join("native/D3D12/D3D12Core.dll")) {
+        None => carried.map(Part::bytes).transpose()?,
+        there => there,
+    };
+    put_runtime(&to, core).map(|()| true)
+}
+
+/// A runtime of the version asked for.
+fn right(file: &Path) -> Option<Vec<u8>> {
+    std::fs::read(file).ok().filter(|core| version(core) == Some(DIRECT3D))
+}
+
 fn runtime_from(folder: &Path, beside: &Path, carried: Option<&Part>) -> Result<()> {
-    let right = |file: &Path| std::fs::read(file).ok().filter(|core| version(core) == Some(DIRECT3D));
     let to = folder.join("D3D12");
     let ours = match right(&beside.join("D3D12/D3D12Core.dll")) {
         None if right(&to.join("D3D12Core.dll")).is_none() => carried.map(Part::bytes).transpose()?,
@@ -216,5 +239,30 @@ pub(super) mod tests {
         if let Some(core) = &CORE {
             assert_eq!(version(&core.bytes().unwrap()), Some(DIRECT3D));
         }
+    }
+
+    /// A new folder in which nobody has been to Runtimes yet: Play works all the same.
+    #[test]
+    fn tequila_puts_its_own_runtime_there_too() {
+        let at = Scratch::new("own-runtime");
+        let made = |minor: u32, more: &[u8]| {
+            let mut dll = 0xFEEF_04BD_u32.to_le_bytes().to_vec();
+            [0x1_0000, 1 << 16 | minor, 0x2_0000, 0].iter().for_each(|n: &u32| dll.extend(n.to_le_bytes()));
+            dll.extend(more);
+            dll
+        };
+        let own = at.0.join("D3D12/D3D12Core.dll");
+        let have = || std::fs::read(&own).unwrap();
+        let carried = part("D3D12Core.dll", &made(620, b"carried"));
+        assert!(own_runtime_from(&at.0, None).is_err() && !own.exists());
+        assert!(own_runtime_from(&at.0, Some(&carried)).unwrap());
+        assert_eq!(have(), made(620, b"carried"));
+        // The right one stays as it is, one of another version does not.
+        assert!(!own_runtime_from(&at.0, Some(&carried)).unwrap());
+        std::fs::write(&own, made(618, b"old")).unwrap();
+        std::fs::create_dir_all(at.0.join("native/D3D12")).unwrap();
+        std::fs::write(at.0.join("native/D3D12/D3D12Core.dll"), made(620, b"the game's")).unwrap();
+        assert!(own_runtime_from(&at.0, Some(&carried)).unwrap());
+        assert_eq!(have(), made(620, b"the game's"));
     }
 }

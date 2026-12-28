@@ -41,6 +41,21 @@ pub(crate) const TOPS: u64 = 8;
 /// What keeps the card awake ([`super::cardawake`]).
 const AWAKE: u64 = 9;
 
+/// What those are called ([`super::trail`]).
+pub(super) fn called(kind: u64) -> &'static str {
+    match kind {
+        HOME => "back to the layouts between lists",
+        COPIES => "copies",
+        CLEARS => "clears",
+        ASIDE => "of our own",
+        STRUCTURES => "structures for rays",
+        ROWS => "rows for the title's processor",
+        UNPACKING => "structures for rays: unpacking",
+        TOPS => "structures for rays: of instances",
+        _ => "?",
+    }
+}
+
 pub(crate) struct Clock {
     heap: ID3D12QueryHeap,
     answers: ID3D12Resource,

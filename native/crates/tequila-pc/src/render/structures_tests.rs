@@ -4,6 +4,18 @@ use super::super::super::rays::{ALLOW_COMPACTION, ALLOW_UPDATE, Inputs, TOP};
 use super::super::super::records;
 use super::*;
 
+#[test]
+fn missing_build_scratch_warns_without_returning_a_gpu_address() {
+    use super::super::structures::{build_scratch, reset_build_scratch};
+
+    let mut bench = None;
+    assert_warns("missing scratch for a ray structure build", || {
+        assert!(build_scratch(&mut bench).is_err());
+    });
+    assert_warns("missing scratch after inline ray structure builds", || reset_build_scratch(&mut bench));
+    assert!(bench.is_none());
+}
+
 const TRACES: u64 = 0x7ace;
 /// A ray for each of eight places along x, two apart. For each: how far away it hit and what (a hundred numbers of instances, geometries and
 /// triangles), and the hit triangle's corners as they are kept in the pool.
@@ -59,7 +71,8 @@ struct Scene {
 }
 
 impl Scene {
-    fn new() -> Option<Scene> {
+    // Parallel scenes must not overwrite one another's memory-mapped test packs.
+    fn new(pack_name: &str) -> Option<Scene> {
         let code = compiled("cs_6_6", RAYS)?;
         let data = Data {
             stage: COMPUTE,
@@ -68,7 +81,7 @@ impl Scene {
             ..Data::default()
         };
         let object = Object { programs: vec![(5, TRACES)], parts: vec![] };
-        let mut d = Desk::new("rays", &[(TRACES, 3, 0, data.written(), code)], &[object])?;
+        let mut d = Desk::new(pack_name, &[(TRACES, 3, 0, data.written(), code)], &[object])?;
         let table = d.layout(2, &[(3, 1)], &[], &[]);
         let program = d.m.take(0x130);
         put(program + 0x108, [0xffu8, 0xff, TABLE_A, 0xff]);
@@ -158,7 +171,7 @@ fn hit(what: u32, z: f32, all: u32, x: f32) -> Hit {
 /// be others: they are of what was there when the engine asked for them.
 #[test]
 fn builds_beside_the_graphics_queue_are_of_what_was_there() {
-    let Some(mut s) = Scene::new() else { return };
+    let Some(mut s) = Scene::new("rays-beside") else { return };
     let floats = |c: [[f32; 3]; 3]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
     let counts = |s: &Scene| {
         let c = &s.d.r.rays.counts;
@@ -211,9 +224,127 @@ fn builds_beside_the_graphics_queue_are_of_what_was_there() {
     s.d.quiet();
 }
 
+/// What is built twice is built one after the other, whether the first waits for its list's end or stands in the same call; and builds that went
+/// with a list that was never sent are in nobody's way.
+#[test]
+fn a_structure_asked_for_twice_is_built_in_order() {
+    let Some(mut s) = Scene::new("rays-twice") else { return };
+    let floats = |c: [[f32; 3]; 3]| c.iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>();
+    // (With `LARP_PC_RT_ASYNC_BUILD=0`, as players have it, nothing waits: then only what rays hit is looked at.)
+    let counts = |s: &Scene, want: [u64; 2]| {
+        let c = &s.d.r.rays.counts;
+        let got = [&c.apart, &c.in_line].map(|c| c.load(Relaxed));
+        assert!(!crate::render::recorder::structures::beside_on() || got == want, "{got:?} is not {want:?}");
+    };
+    let (near, far) = (HIGH + 0x100, HIGH + 0x200);
+    s.d.write(near, &floats(corners(0.0, 5.0)));
+    s.d.write(far, &floats(corners(0.0, 9.0)));
+    let [near, far] = [near, far].map(|at| s.geometry([0, 6], [0, 3], 0, 0, at, 12));
+    let (a, at) = s.record(ALLOW_UPDATE | 4, &[near], 0);
+    let (b, other) = s.record(ALLOW_UPDATE | 4, &[far], 0);
+    // SAFETY: records of the test's, here and below.
+    unsafe { s.d.rec.build(&[a, b, b], &[at, other, at], &[0, 0, 0]) };
+    counts(&s, [0, 1]); // The first two make room for the third.
+    s.d.rec.end();
+    counts(&s, [1, 1]);
+    // Across calls: the one that waits is built where the next is asked for.
+    unsafe { s.d.rec.build(&[b], &[at], &[1]) };
+    unsafe { s.d.rec.build(&[b], &[other], &[1]) };
+    counts(&s, [1, 1]); // Different ones wait together.
+    unsafe { s.d.rec.build(&[a], &[at], &[1]) };
+    counts(&s, [1, 2]);
+    s.top(&[(0.0, 1, at), (2.0, 2, other)]);
+    let got = s.hits();
+    assert_eq!(got[..2], [hit(10000, 5.0, 1, 0.0), hit(20000, 9.0, 1, 0.0)]);
+    // As the recorder does with builds whose list does not close.
+    s.d.rec.end();
+    unsafe { s.d.rec.build(&[b], &[at], &[1]) };
+    s.d.rec.apart.clear();
+    unsafe { s.d.rec.build(&[b], &[at], &[1]) };
+    counts(&s, [1, 3]);
+    s.top(&[(0.0, 3, at)]);
+    assert_eq!(s.hits()[0], hit(30000, 9.0, 1, 0.0));
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// A burst: hundreds of structures in a call, some brought up to date and some new, with room for all of them kept from the frame before.
+#[test]
+fn a_burst_of_builds_is_what_was_asked_for_every_frame() {
+    let Some(mut s) = Scene::new("rays-burst") else { return };
+    const MANY: usize = 300;
+    let plain = HIGH + 0x100;
+    let mut all = Vec::new();
+    for _ in 0..MANY {
+        let g = s.geometry([0, 6], [0, 3], 0, 0, plain, 12);
+        all.push(s.record(ALLOW_UPDATE | 4, &[g], 0));
+    }
+    let (records, to): (Vec<usize>, Vec<u64>) = all.into_iter().unzip();
+    let mut beside = None;
+    for frame in 0..4u32 {
+        let z = 3.0 + frame as f32;
+        s.d.write(plain, &corners(0.0, z).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+        // SAFETY: records of the test's.
+        unsafe { s.d.rec.build(&records, &to, &vec![u8::from(frame != 0); MANY]) };
+        s.top(&[(0.0, 1, to[0]), (2.0, 2, to[MANY / 2]), (4.0, 3, to[MANY - 1])]);
+        assert_eq!(s.hits()[..4], [hit(10000, z, 1, 0.0), hit(20000, z, 1, 0.0), hit(30000, z, 1, 0.0), MISS]);
+        let places: Vec<_> = to.iter().map(|&at| s.d.r.rays.beside(at)).collect();
+        assert_eq!(*beside.get_or_insert_with(|| places.clone()), places, "what is kept beside them stays where it is");
+        s.d.rec.end();
+    }
+    let c = &s.d.r.rays.counts;
+    assert_eq!([&c.built, &c.updated, &c.anew].map(|c| c.load(Relaxed)), [MANY as u64, 3 * MANY as u64, 0]);
+    s.d.rec.segment();
+    s.d.quiet();
+}
+
+/// The lists a frame's builds are described in serve the next frame, with and without `LARP_PC_STRUCTURES_OPT2`, and rays hit the same.
+#[test]
+fn staging_is_reused_from_frame_to_frame() {
+    use crate::render::recorder::structures::Opt2;
+    for (opt2, name) in [(true, "rays-reuse"), (false, "rays-reuse-off")] {
+        let Some(mut s) = Scene::new(name) else { return };
+        s.d.rec.spare.opt2 = Opt2(opt2);
+        // Of one geometry, of 20, and of 40, which is more than was ever kept. The first of each is the nearest.
+        const COUNTS: [usize; 3] = [1, 20, 40];
+        let place = |i: usize| HIGH + 0x1000 + 48 * i as u64;
+        let mut all = Vec::new();
+        for count in COUNTS {
+            let of: Vec<_> = (0..count).map(|i| s.geometry([0, 6], [0, 3], 0, 0, place(i), 12)).collect();
+            all.push(s.record(ALLOW_UPDATE | 4, &of, 0));
+        }
+        let (records, to): (Vec<usize>, Vec<u64>) = all.into_iter().unzip();
+        let mut before = None;
+        for frame in 0..5u32 {
+            let z = 3.0 + frame as f32;
+            for i in 0..COUNTS[2] {
+                s.d.write(place(i), &corners(0.0, z + i as f32).iter().flatten().map(|f| f.to_bits()).collect::<Vec<_>>());
+            }
+            // SAFETY: records of the test's.
+            unsafe { s.d.rec.build(&records, &to, &[u8::from(frame != 0); 3]) };
+            // One that has no memory is refused, and is in nobody's way.
+            // SAFETY: as above.
+            unsafe { s.d.rec.build(&records[..1], &[HIGH], &[0]) };
+            s.top(&[(0.0, 1, to[0]), (2.0, 2, to[1]), (4.0, 3, to[2])]);
+            assert_eq!(s.hits()[..4], [hit(10000, z, 1, 0.0), hit(20000, z, 20, 0.0), hit(30000, z, 40, 0.0), MISS]);
+            s.d.rec.end();
+            let now = s.d.rec.spare.kept();
+            if frame > 1 && opt2 {
+                assert_eq!(before.as_ref(), Some(&now), "no list is new, and the driver is not asked again but for the 40");
+            }
+            assert_eq!(now.1.len(), if opt2 { 3 } else { 2 });
+            before = Some(now);
+        }
+        assert_eq!(s.d.r.rays.counts.updated.load(Relaxed), 4 * 3);
+        s.d.r.whys.lock().unwrap().retain(|why, _| !why.contains("without memory of ours"));
+        s.d.rec.segment();
+        s.d.quiet();
+    }
+}
+
 #[test]
 fn rays_hit_what_the_engine_described() {
-    rays_hit_what_was_described();
+    rays_hit_what_was_described("rays");
 }
 
 /// The same with the care AMD's driver wants, which changes nothing of what is hit.
@@ -221,12 +352,12 @@ fn rays_hit_what_the_engine_described() {
 fn rays_hit_what_the_engine_described_on_a_card_of_amds() {
     use super::super::super::card::{Radeon, TEST_RADEON};
     let before = TEST_RADEON.replace(Some(Radeon::Rdna2));
-    rays_hit_what_was_described();
+    rays_hit_what_was_described("rays-rdna2");
     TEST_RADEON.set(before);
 }
 
-fn rays_hit_what_was_described() {
-    let Some(mut s) = Scene::new() else { return };
+fn rays_hit_what_was_described(pack_name: &str) {
+    let Some(mut s) = Scene::new(pack_name) else { return };
     // Nothing is shown, and then something nobody built: rays hit nothing.
     assert_eq!(s.hits(), [MISS; 8]);
     let unbuilt = s.d.r.rays.take(4096).expect("memory for a structure");

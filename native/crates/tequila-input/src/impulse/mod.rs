@@ -119,6 +119,13 @@ pub fn wants_vehicle() -> bool {
 /// # Safety
 /// On the game's script thread, after its update; `base` is where the program of our build is mapped.
 pub unsafe fn vehicle(base: usize, now: Option<Vehicle>) {
+    // Darner aaf197f7 (GPL-3.0-or-later). The scripts go on behind the map, where the left trigger zooms: nothing is felt of the vehicle there. The
+    // model stays as it is, as in the pause menu, where the scripts rest.
+    // SAFETY: the caller's promise.
+    if unsafe { crate::mouselook::paused(base) } {
+        rest(now_ms());
+        return;
+    }
     let pad = frame::pads_now();
     let (throttle, brake) = (pad.right_trigger, pad.left_trigger);
     let mut model = MODEL.lock().unwrap_or_else(PoisonError::into_inner);
@@ -139,6 +146,13 @@ pub unsafe fn vehicle(base: usize, now: Option<Vehicle>) {
     VEHICLE_LT.store(vibration::vehicle_trigger(lt).to_bits(), Ordering::Relaxed);
     VEHICLE_RT.store(vibration::vehicle_trigger(rt).to_bits(), Ordering::Relaxed);
     VEHICLE_AT.store(now_ms, Ordering::Relaxed);
+}
+
+/// Nothing of the vehicle in the triggers from `now` on.
+fn rest(now: u64) {
+    VEHICLE_LT.store(0, Ordering::Relaxed);
+    VEHICLE_RT.store(0, Ordering::Relaxed);
+    VEHICLE_AT.store(now, Ordering::Relaxed);
 }
 
 /// The one Xbox pad there is: ours in the first place, and the only one of Windows.Gaming.Input's (the same, then).
@@ -788,6 +802,54 @@ mod tests {
         assert_eq!(peak_without(Some(Source::Traction), &spin), (0.0, 0.0));
         assert_eq!(peak_without(Some(Source::Traction), &slide), (0.0, 0.0));
         assert_eq!(peak_without(Some(Source::Braking), &lock), (0.0, 0.0));
+    }
+
+    /// A crash is felt while the player drives, and not while the game is paused, by whichever of its flags.
+    #[test]
+    fn nothing_is_felt_of_the_vehicle_while_the_game_is_paused() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+        // The levels and the model are the process's.
+        if !crate::alone(concat!(module_path!(), "::nothing_is_felt_of_the_vehicle_while_the_game_is_paused"), &[("LARP_IMPULSE_WHEELS", &"0")]) {
+            return;
+        }
+        // What `mouselook::paused` reads of the image: the player, and the front end's, the player's, the menu's and the system's pause.
+        const PLAYER: usize = 0x0ab5_6e38;
+        const PAUSES: [usize; 4] = [0x0984_8c01, 0x0abb_e2e0, 0x0abb_e2e1, 0x0744_6278];
+        // SAFETY: room of our own; only the pages that are read are there.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 0x0b00_0000, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        for at in PAUSES.into_iter().chain([PLAYER]) {
+            // SAFETY: within that room.
+            assert!(!unsafe { VirtualAlloc((base + at) as _, 8, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        }
+        let at_speed = |speed: f32| {
+            std::thread::sleep(Duration::from_millis(16));
+            // SAFETY: `base` has all that is read with the wheels switched off.
+            unsafe { vehicle(base, Some(Vehicle { airborne: false, speed, local: [0.0, speed, 0.0], engine_health: 1.0 })) };
+        };
+        let felt = || (load(&VEHICLE_LT), load(&VEHICLE_RT));
+
+        for pause in PAUSES {
+            at_speed(25.0);
+            at_speed(5.0);
+            assert!(felt().0 > 0.0 && felt().1 > 0.0, "a crash is felt: {:?}", felt());
+            // SAFETY: on pages of ours.
+            unsafe {
+                ((base + PLAYER) as *mut u64).write(1);
+                ((base + pause) as *mut u8).write(1);
+            }
+            let before = now_ms();
+            at_speed(25.0);
+            assert_eq!(felt(), (0.0, 0.0), "{pause:#x}");
+            assert!(VEHICLE_AT.load(Ordering::Relaxed) >= before);
+            assert_eq!(MODEL.lock().unwrap().0.prev_speed, 5.0, "the model stays as it is");
+            // SAFETY: as above. (Without a player nothing else of the image is read.)
+            unsafe {
+                ((base + PLAYER) as *mut u64).write(0);
+                ((base + pause) as *mut u8).write(0);
+            }
+        }
     }
 
     #[test]

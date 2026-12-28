@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
 use windows_sys::Win32::Storage::FileSystem::{FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintLow, SetFileInformationByHandle};
 
 thread_local! {
@@ -27,39 +27,18 @@ pub(super) fn now() -> bool {
     NOW.get()
 }
 
-/// A handle of its own for such reads: the rank is the handle's.
-pub(super) struct Quiet(HANDLE);
-
-// SAFETY: Windows' handle, which any thread may use.
-unsafe impl Send for Quiet {}
-unsafe impl Sync for Quiet {}
-
-impl Quiet {
-    /// Takes the handle and gives it the rank. If Windows refuses, it reads as any other.
-    pub(super) fn new(handle: HANDLE) -> Quiet {
-        #[repr(C, align(8))]
-        struct Aligned(FILE_IO_PRIORITY_HINT_INFO);
-        let hint = Aligned(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
-        // SAFETY: the handle, and a structure as Windows wants it.
-        let taken = unsafe { SetFileInformationByHandle(handle, FileIoPriorityHintInfo, (&raw const hint.0).cast(), size_of_val(&hint.0) as u32) } != 0;
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Relaxed) {
-            // SAFETY: a plain question.
-            let error = if taken { 0 } else { unsafe { GetLastError() } };
-            tracing::info!(taken, error, "files: what is read ahead goes behind other programs' reads (LARP_DSTORAGE_LOW_IO_PRIO)");
-        }
-        Quiet(handle)
-    }
-
-    pub(super) fn handle(&self) -> HANDLE {
-        self.0
-    }
-}
-
-impl Drop for Quiet {
-    fn drop(&mut self) {
-        // SAFETY: its own.
-        unsafe { CloseHandle(self.0) };
+/// Give a new low-priority handle its rank. If Windows refuses, it reads as any other.
+pub(super) fn lower(handle: HANDLE) {
+    #[repr(C, align(8))]
+    struct Aligned(FILE_IO_PRIORITY_HINT_INFO);
+    let hint = Aligned(FILE_IO_PRIORITY_HINT_INFO { PriorityHint: IoPriorityHintLow });
+    // SAFETY: the handle, and a structure as Windows wants it.
+    let taken = unsafe { SetFileInformationByHandle(handle, FileIoPriorityHintInfo, (&raw const hint.0).cast(), size_of_val(&hint.0) as u32) } != 0;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        // SAFETY: a plain question.
+        let error = if taken { 0 } else { unsafe { GetLastError() } };
+        tracing::info!(taken, error, "files: what is read ahead goes behind other programs' reads (LARP_DSTORAGE_LOW_IO_PRIO)");
     }
 }
 

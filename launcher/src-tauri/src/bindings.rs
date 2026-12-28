@@ -71,7 +71,7 @@ const GAMES_OWN: &[&str] = &[
     "AircraftPitchForward",
     "AircraftPitchBack",
     "AircraftGear",
-    // Newer VODKA profiles copied by Import from VODKA (recompdev/tequila PR #70).
+    // Newer VK profiles copied by Import from VK (recompdev/tequila PR #70).
     "GasRiseMs",
     "GasFallMs",
     "AircraftTenkeyless",
@@ -695,7 +695,7 @@ mod tests {
     }
 
     #[test]
-    fn imported_vodka_driving_options_survive_a_key_edit() {
+    fn imported_vk_driving_options_survive_a_key_edit() {
         let mut b = parse("GasRiseMs = 0\nGasFallMs = 250\nAircraftTenkeyless = 1\nMoveUp = W\n").unwrap();
         b.keys.insert("MoveUp".into(), vec!["I".into()]);
         let saved = format_ini(&validate_and_normalize(b).unwrap());

@@ -57,6 +57,8 @@ export const pathFields: PathFieldMeta[] = [
 export type LaunchOptions = Omit<BaseLaunchOptions, 'mipBias'> & {
   mipBias: string
   prepareMode: 'fast' | 'balanced' | 'full'
+  /** `default` until switched here: the native F1 menu decides then. */
+  fogFilter: 'default' | 'off' | 'on'
 }
 
 export type LaunchControlType = 'segmented' | 'select' | 'toggle' | 'integer' | 'bias' | 'dll'
@@ -88,11 +90,15 @@ export const nativeNotes: Record<string, string> = {
   texturePolicy: noNativeEffect,
   quadPrewarm: noNativeEffect,
   rainBarriers: noNativeEffect,
+  amdFoliageFix: noNativeEffect,
   shaderReplace: noNativeEffect,
   prepareMode: 'Classic only. Native builds its own pipelines with Prepare Shaders or before play.',
   // settings.ini
   rr_mode: noNativeEffect,
 }
+
+/** Options only the native engine reads: greyed out while the classic one is chosen. */
+export const nativeOnlyFields: string[] = ['steadyLight', 'rtFarObjects']
 
 export const launchFields: LaunchFieldMeta[] = [
   {
@@ -134,6 +140,12 @@ export const launchFields: LaunchFieldMeta[] = [
     choices: [['', 'Default (on)'], ['off', 'off']],
   },
   {
+    key: 'amdFoliageFix',
+    label: 'AMD Foliage Fix (RX 6000)',
+    description: 'Classic only. Fixes dark, stair-stepped outlines around tree canopies on AMD Radeon RX 6000 (RDNA 2) GPUs (other AMD cards already have this on by default). Enabling it may re-prepare shaders; turn it off if driver timeouts occur.',
+    control: 'toggle',
+  },
+  {
     key: 'console',
     label: 'Console Profile',
     description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets. PS5 Pro applies a tuned 60 FPS RTX preset. With 12 GB of VRAM or more it turns on Max Ray Tracing.',
@@ -142,6 +154,13 @@ export const launchFields: LaunchFieldMeta[] = [
       ['series-s', 'Series S'],
       ['series-x', 'Series X'],
     ],
+  },
+  {
+    key: 'fogFilter',
+    label: 'Fog and Smoke Filter',
+    description: 'Native only, off by default. Evens out the grain and dither pattern in fog and smoke. Until you switch it here, the game\'s F1 menu decides; after that this switch does. Reset it to give the choice back to F1.',
+    control: 'toggle',
+    words: ['off', 'on'],
   },
   {
     key: 'useMfgUnlocker',
@@ -260,14 +279,13 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsSpeaker',
     label: 'DualSense Speaker',
-    description: 'Routes controller speaker audio (phone calls, UI cues, chimes) to the DualSense built-in speaker over USB or Bluetooth (when no headphones are plugged in).',
-    control: 'toggle',
-  },
-  {
-    key: 'dsPoliceRadio',
-    label: 'DualSense Police Radio',
-    description: 'Routes police dispatch radio audio through the DualSense built-in speaker over USB or Bluetooth.',
-    control: 'toggle',
+    description: 'What plays on the controller\'s own speaker, over USB or Bluetooth, while no headphones are plugged into it. Everything else plays on your main output.',
+    control: 'select',
+    choices: [
+      ['off', 'All off'],
+      ['police', 'Only police radio'],
+      ['all', 'All on (radio, phone calls, menu sounds)'],
+    ],
   },
   {
     key: 'dsPs5Feel',
@@ -325,9 +343,27 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'steadyLight',
+    label: 'Steady Indirect Light',
+    description: 'Keeps light reflected from walls and floors steady, so soft spots do not flash with DLSS or while the camera turns. Turn it off if light or shade trails behind vehicles (applies on next launch).',
+    control: 'toggle',
+  },
+  {
+    key: 'rtFarObjects',
+    label: 'Far RT Reflections',
+    description: 'Includes cars and pedestrians in ray-traced reflections from farther away (reduces reflection pop-in on wet roads, uses more CPU; applies on next launch).',
+    control: 'toggle',
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: 'Jumps straight past startup logos to the title screen.',
+    control: 'toggle',
+  },
+  {
+    key: 'sharpShadows',
+    label: 'Sharp Sun & Night Shadows',
+    description: 'Opt-in shadow tuning by Peacerabbit: sharper 3072 sun shadows with wider range, no half-res drops, and crisper nighttime local-light shadows (Classic + Native).',
     control: 'toggle',
   },
   {
@@ -364,10 +400,17 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'dlssPreset',
-    label: 'DLSS Render Preset',
-    description: 'Transformer / CNN render preset for DLSS Super Resolution. Default requests Preset M (DLSS 4.5; RTX 20/30: K) and falls back to K on DLSS runtimes older than 310.4. Ray Reconstruction uses its own presets (F, or LARP_RR_PRESET).',
+    label: 'DLSS Super Resolution Preset',
+    description: 'Applies when Ray Reconstruction is off. Default requests M, or K on RTX 20/30 cards and DLSS runtimes older than 310.4.',
     control: 'select',
     choices: [['default', 'Default (M · RTX 20/30: K)'], ...pairChoices('O', 'N', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+  },
+  {
+    key: 'rrPreset',
+    label: 'DLSS Ray Reconstruction Preset',
+    description: 'Applies when Ray Reconstruction is on. Auto keeps your in-game choice. With no override, DLSS uses E and requests F for Performance and Ultra Performance where supported.',
+    control: 'select',
+    choices: [['default', 'Auto (E · Perf: F)'], ...pairChoices('F', 'E', 'D')],
   },
   {
     key: 'dlssInt8',
@@ -387,7 +430,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'mipBias',
     label: 'Texture Mip Bias',
-    description: 'Stable sharpens upscaled textures without stacking on a negative game bias. Auto-soft uses the render scale alone. Auto sharpens further. Choose off or enter an offset such as -0.6.',
+    description: 'Stable sharpens upscaled textures without stacking on a negative game bias. Auto-soft uses the render scale alone. Auto sharpens further. If fabric or fine patterns show moiré or shimmer, choose Off here and set Upscaler Sharpening to 0 (Off). You can also enter an offset such as -0.6.',
     control: 'bias',
     choices: pairChoices('stable', 'auto-soft', 'auto', 'off'),
   },
@@ -450,6 +493,7 @@ export const launchFields: LaunchFieldMeta[] = [
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
+  { id: 'sound', label: 'Sound' },
   { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
@@ -561,6 +605,8 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'beer_rr',
+  'path_tracing',
+  'sharpShadows',
   'display_mode',
   'hdr',
   'aspectRatio',
@@ -570,12 +616,15 @@ export const graphicsTabFields: string[] = [
   'vsync',
   'frame_rate',
   'texture_detail',
+  'sharper_textures',
+  'steadyLight',
+  'rtFarObjects',
   'gamma',
   'perfOverlay',
   'hidePipelineBanner',
 ]
 
-// The Aspect ratio choice is adapted from VODKA (GPL-3.0-or-later, `launcher/src/controls.ts` of 3592afcf, by skuzadev):
+// The Aspect ratio choice is adapted from VK (GPL-3.0-or-later, `launcher/src/controls.ts` of 3592afcf, by skuzadev):
 // it only picks a Resolution, which is all that is saved, so it is the same in both engines.
 export const aspectRatios = ['16:9', '16:10', '21:9', '32:9', '3:2', '4:3'] as const
 export type Aspect = (typeof aspectRatios)[number]
@@ -621,7 +670,6 @@ export const dualsenseFields: string[] = [
   'dsHapticsGainDb',
   'dsSpeaker',
   'dsSpeakerGainDb',
-  'dsPoliceRadio',
   'dsPs5Feel',
   'dsHapticsLog',
 ]
@@ -634,6 +682,7 @@ export const postfxFields: string[] = [
   'aim_vignette',
   'dark_edges',
   'heat_haze',
+  'fogFilter',
 ]
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
@@ -645,6 +694,8 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'dlssPreset',
   'ray_reconstruction',
+  'rrPreset',
+  'standalone_rtao',
   'neural_rendering',
   'neural_rendering_scale',
   'dlssInt8',
@@ -657,6 +708,17 @@ export const upscalingTabFields: string[] = [
   'reflex',
   'frame_warp',
   'frame_warp_reach',
+]
+
+/** The Sound page, after COROQ 1.5.1 (GPL-3.0-or-later). Only the native engine has it. */
+export const soundTabFields: string[] = [
+  'audio_device',
+  'audio_volume',
+  'audio_mute_background',
+  'audio_speakers',
+  'audio_latency',
+  'audio_cores',
+  'audio_realtime',
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
@@ -677,6 +739,7 @@ export const advancedEngineFields: string[] = [
   'texturePolicy',
   'quadPrewarm',
   'rainBarriers',
+  'amdFoliageFix',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',
@@ -690,7 +753,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
-  hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
+  hdr: "HDR10 is the game's own HDR picture. RenoDX HDR rolls bright highlights off softly, keeps their colour and protects contrast in the shadows. Both need an HDR display with HDR turned on in Windows; otherwise the game stays in SDR. Applies on next launch.",
   resolution: 'Output display resolution.',
   frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
   upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
@@ -699,9 +762,11 @@ export const friendlyDescriptions: Record<string, string> = {
   neural_rendering_scale: 'Lower settings reduce GPU work and fine detail while keeping the display resolution unchanged.',
   frame_warp: 'Experimental camera correction just before display. Requires an RTX GPU, an upscaler and nvngx_latewarp.dll from Runtimes. Works with frame generation off or set to DLSS.',
   frame_warp_reach: 'Limits rotation per frame. Values above the default of 1.9° can smear the edges of the image.',
-  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction. Requires nvngx_dlssd.dll in Runtimes.',
+  ray_reconstruction: 'DLSS Ray Reconstruction cleans up ray tracing instead of the game\'s own denoisers. Requires nvngx_dlssd.dll in Runtimes. Force on keeps it and Max Ray Tracing active on cards under 10 GB, where Frame Generation or low memory would pause them. It can overfill the card\'s memory and cause stutter.',
   beer_rr: 'Beer RR reflections: sharper and cleaner on water, wet roads, glass and cars. Needs a GeForce RTX card, best with 12 GB or more. Turning it on also turns on DLSS and Ray Reconstruction (applies on next launch).',
-  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
+  path_tracing: 'Experimental path tracing. Lite traces contact shadows and fills reflection guides; Full adds sun shadows and diffuse bounce. Requires Native, DLSS Ray Reconstruction and DXR 1.1.',
+  sharper_textures: 'Loads textures based on screen resolution rather than the smaller DLSS/FSR render resolution, and keeps loading texture detail above ~100 km/h. Great for blurry roads at lower upscaling modes or high-speed driving. Uses more VRAM — keep off when video memory is almost full. Requires Native (takes effect immediately).',
+  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR). If fabric or fine patterns show moiré or shimmer, set this to 0 (Off) and Texture Mip Bias (Advanced) to Off.',
   upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
   frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
   frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
@@ -734,11 +799,13 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   hdr: [
     { value: 'default', label: 'Off', matches: ['default', 'off'] },
-    { value: 'on', label: 'On' },
+    { value: 'on', label: 'HDR10', title: "The game's own HDR picture (BT.2020 PQ)." },
+    { value: 'renodx', label: 'RenoDX HDR', title: "HDR10 (BT.2020 PQ) with perceptual grading of the scene: soft highlight roll-off, hues kept, shadow contrast protected without crushed blacks. The interface is left as it is." },
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },
     { value: '20', label: '20' },
+    { value: '25', label: '25' },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },
@@ -777,9 +844,23 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '3.0', label: '3°' },
     { value: '4.0', label: '4°' },
   ],
+  path_tracing: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'lite', label: 'Lite' },
+    { value: 'full', label: 'Full' },
+  ],
+  standalone_rtao: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  sharper_textures: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
   ray_reconstruction: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
+    { value: 'force on', label: 'Force on' },
   ],
   beer_rr: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
@@ -817,6 +898,30 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '0', label: 'Off (0)' },
     { value: '1', label: '1' },
     { value: '2', label: '2' },
+  ],
+  audio_mute_background: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  audio_speakers: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'stereo', label: 'Stereo' },
+    { value: '5.1', label: '5.1' },
+    { value: '7.1', label: '7.1' },
+  ],
+  audio_latency: [
+    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
+    { value: 'low', label: 'Low' },
+    { value: 'safe', label: 'Safe' },
+  ],
+  audio_cores: [
+    { value: 'default', label: 'Fast cores', matches: ['default', 'fast'] },
+    { value: 'primary', label: 'One per core' },
+    { value: 'all', label: 'Any core' },
+  ],
+  audio_realtime: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   motion_blur: [
     { value: 'default', label: 'Auto' },
@@ -876,6 +981,7 @@ export const icons = {
   settings: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M2.5 4.2h11M2.5 8h11M2.5 11.8h11"/><circle cx="5.5" cy="4.2" r="1.5" fill="var(--bg-elevated)"/><circle cx="10.5" cy="8" r="1.5" fill="var(--bg-elevated)"/><circle cx="6.8" cy="11.8" r="1.5" fill="var(--bg-elevated)"/></svg>`,
   runtimes: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2 13.5 5 8 8 2.5 5 8 2Z"/><path d="M2.5 8 8 11l5.5-3"/><path d="M2.5 11 8 14l5.5-3"/></svg>`,
   mods: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/><path d="M11.25 2.5V7M9 4.75h4.5"/></svg>`,
+  market: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.4h10l-.7 7.1a1 1 0 0 1-1 .9H4.7a1 1 0 0 1-1-.9L3 5.4Z"/><path d="M5.6 7.3V4.9a2.4 2.4 0 0 1 4.8 0v2.4"/></svg>`,
   trophies: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.6 2.5h6.8v3.6a3.4 3.4 0 0 1-6.8 0Z"/><path d="M4.6 3.7H2.3v.9a2.3 2.3 0 0 0 2.5 2.3M11.4 3.7h2.3v.9a2.3 2.3 0 0 1-2.5 2.3M8 9.5v4M5.4 13.5h5.2"/></svg>`,
   console: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M4.8 6.4 7 8.4l-2.2 2M8.4 10.4h2.8"/></svg>`,
   palette: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 2.2a5.8 5.8 0 0 1 0 11.6V2.2Z" fill="currentColor"/></svg>`,
@@ -895,6 +1001,7 @@ export const icons = {
   info: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 7.3v3.5"/><circle cx="8" cy="5.1" r=".6" fill="currentColor" stroke="none"/></svg>`,
   arrowRight: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M8.8 4.2 12.5 8l-3.7 3.8"/></svg>`,
   chat: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 3.6A1.4 1.4 0 0 1 3.2 2.2h6.2a1.4 1.4 0 0 1 1.4 1.4v3.8a1.4 1.4 0 0 1-1.4 1.4H5.6L3.2 10.6V8.8A1.4 1.4 0 0 1 1.8 7.4V3.6Z"/><path d="M12.6 5.6h.2a1.4 1.4 0 0 1 1.4 1.4v3.6a1.4 1.4 0 0 1-1.4 1.4v1.8l-2.4-1.8H7.8a1.4 1.4 0 0 1-1.3-.9"/></svg>`,
+  report: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14 13H2L8 2.2Z"/><path d="M8 6.2v3.3"/><circle cx="8" cy="11.3" r=".6" fill="currentColor" stroke="none"/></svg>`,
   kofi: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 4.4h9v5.2a3 3 0 0 1-3 3h-3a3 3 0 0 1-3-3V4.4Z"/><path d="M11.2 5.6h.9a1.9 1.9 0 0 1 0 3.8h-1"/><path d="M6.7 10.2S4.6 9 4.6 7.6a1.05 1.05 0 0 1 2.1-.4 1.05 1.05 0 0 1 2.1.4c0 1.4-2.1 2.6-2.1 2.6Z" fill="currentColor" stroke="none"/></svg>`,
   winMin: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8.5h9"/></svg>`,
   winMax: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>`,

@@ -203,10 +203,27 @@ const PROMOTIONS: &[(&str, [&str; 4])] = &[
     promotion_contract!("8cb27ccf2d50c606.compute"),
     promotion_contract!("922e1d0ee1e19a85.compute"),
     promotion_contract!("940c2635dc1312f4.compute"),
+    promotion_contract!("982f3cccd5c04294.compute"),
     promotion_contract!("ab5455fc6abb804f.compute"),
     promotion_contract!("be6ce5d849d51127.compute"),
+    promotion_contract!("d9978c76c746d809.compute"),
     promotion_contract!("f0c91b4d2578f5bf.compute"),
 ];
+
+/// The two halves of the fog and cloud reconstruction, which run on tiles side by side and write
+/// the same textures (`ReconstructRaymarchClassifiedFull` and `..NoAlpha`). Up to v0.7.1 the first
+/// one's `.tuavs` had six of its nine outputs exchanged: stair-stepped blocks in the sky (#91). A
+/// `shader-replace` folder left from then beside a newer executable brought them back unnoticed,
+/// as the register shapes are right. `LARP_FOG_TARGETS=0` takes such a folder as it is.
+const FOG_PAIR: [&str; 2] = ["982f3cccd5c04294.compute", "d9978c76c746d809.compute"];
+
+fn fog_contract_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_FOG_TARGETS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
 
 /// A usable file of the folder.
 struct File {
@@ -369,6 +386,9 @@ impl File {
         let Some((_, [cbvs, srvs, tsrvs, tuavs])) = PROMOTIONS.iter().find(|(name, _)| *name == stem) else {
             return Ok(());
         };
+        if FOG_PAIR.contains(&stem) && !fog_contract_on() {
+            return Ok(());
+        }
         let (shift, roots) = srvs_of(srvs)?;
         let (table_shift, tables) = tsrvs_of(tsrvs)?;
         let (uav_shift, uavs) = tuavs_of(tuavs)?;
@@ -2986,6 +3006,70 @@ mod tests {
             assert!(file.validate_contract().is_err());
             assert!(file.validate_sidecars(false).is_ok());
         }
+    }
+
+    /// The sky's stair-stepped blocks (#91): a `.tuavs` of v0.7.1 has every register and shape
+    /// right, and only the entries exchanged. The executable must not take it.
+    #[test]
+    fn a_fog_map_left_from_v071_is_refused() {
+        let (stem, [cbvs, srvs, tsrvs, _]) =
+            super::PROMOTIONS.iter().find(|(stem, _)| *stem == "d9978c76c746d809.compute").unwrap();
+        let mut file = test_file(1);
+        file.path = format!("{stem}.dxil").into();
+        file.cbvs = super::cbvs_of(cbvs).unwrap();
+        let (shift, roots) = super::srvs_of(srvs).unwrap();
+        (file.srv_shift_dword, file.srvs) = (Some(shift), roots);
+        (file.tsrv_shift_dword, file.tsrvs) = super::tsrvs_of(tsrvs).unwrap();
+        file.tuavs = [17, 21, 22, 20, 18, 19, 24, 23, 25].into_iter().enumerate().map(|(u, entry)| (u as u8, 1, entry, 2)).collect();
+        assert!(file.validate_contract().unwrap_err().contains("differ from the bundled shader"));
+        file.tuavs = (0..9).map(|u| (u, 1, 17 + u32::from(u), 2)).collect();
+        assert_eq!(file.validate_contract(), Ok(()));
+    }
+
+    /// Fog and clouds are put together by two programs on tiles side by side. Whatever table entry
+    /// both write has to hold the same kind of thing in both, light in three channels or one
+    /// number in four, or their tiles' edges show as blocks (#91). What each output holds is read
+    /// from the sources, where it goes from their `.tuavs`.
+    #[test]
+    fn both_fog_reconstructions_agree_on_what_each_target_holds() {
+        #[derive(Debug, PartialEq, Clone, Copy)]
+        enum Holds {
+            Light,
+            Number,
+        }
+        let targets = |source: &str, tuavs: &str| {
+            let registers: std::collections::HashMap<u8, u32> =
+                super::tuavs_of(tuavs).unwrap().1.into_iter().map(|(u, slot, entry, _)| (u, u32::from(slot) << 16 | entry)).collect();
+            let mut out = std::collections::BTreeMap::new();
+            for line in source.lines().map(str::trim) {
+                let Some((register, rest)) = line.strip_prefix('u').and_then(|l| l.split_once("[uint2(")) else { continue };
+                let Some(value) = rest.split_once("] = float4(").and_then(|(_, v)| v.strip_suffix(");")) else { continue };
+                let value: Vec<_> = value.split(", ").collect();
+                assert_eq!(value.len(), 4, "{line}");
+                let register: u8 = register.parse().unwrap();
+                let constant = value.iter().all(|v| !v.starts_with('v'));
+                let holds = if value.iter().all(|v| *v == value[0]) { Holds::Number } else { Holds::Light };
+                let before = out.insert(registers[&register], (!constant).then_some(holds));
+                assert!(before.is_none(), "u{register} and another go to one place");
+            }
+            out
+        };
+        macro_rules! fog {
+            ($hash:literal, $tuavs:expr) => {
+                targets(include_str!(concat!("../../../shaders/replace/", $hash, ".compute.hlsl")), $tuavs)
+            };
+        }
+        let whole_map = include_str!("../../../shaders/replace/d9978c76c746d809.compute.tuavs");
+        let whole = fog!("d9978c76c746d809", whole_map);
+        let plain = fog!("982f3cccd5c04294", include_str!("../../../shaders/replace/982f3cccd5c04294.compute.tuavs"));
+        assert_eq!((whole.len(), plain.len()), (9, 7));
+        let differ = |whole: &std::collections::BTreeMap<u32, Option<Holds>>| {
+            plain.iter().filter(|(at, held)| held.is_some_and(|held| whole.get(at).is_some_and(|w| w.is_some_and(|w| w != held)))).count()
+        };
+        assert_eq!(differ(&whole), 0, "{whole:?}\n{plain:?}");
+        // What was shipped up to v0.7.1 does not pass.
+        let before = "0 1 17 tex2d\n1 1 21 tex2d\n2 1 22 tex2d\n3 1 20 tex2d\n4 1 18 tex2d\n5 1 19 tex2d\n6 1 24 tex2d\n7 1 23 tex2d\n8 1 25 tex2d\n";
+        assert_eq!(differ(&fog!("d9978c76c746d809", before)), 4);
     }
 
     // Over 64 root DWORDs the pipeline would fall back to a slow layout.

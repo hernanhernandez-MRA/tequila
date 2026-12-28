@@ -1,12 +1,11 @@
-//! The lighting's recording job in up to four, each on a thread of its own (`LARP_LIGHTING_SPLIT=1`; off here).
+//! The lighting's recording job in up to four, each on a thread of its own. Automatic with at least six recording
+//! workers lending async contexts on a discrete adapter. `LARP_LIGHTING_SPLIT=0` disables it, `=1` requests it explicitly.
 //!
 //! It is by far the longest of a frame's jobs, and with it first (`order.rs`) a frame can be recorded no faster than this one. Here it is cut at places
 //! where no pass is open, its parts go into the ring one behind the other, so the card runs them as before, and each waits for what it reads of the
 //! others. It comes with the order of jobs that knows the parts, which then stands in place of `order.rs`: `LARP_SUBRENDER_LPT`,
 //! `LARP_LPT_DYNAMIC_POP`, `LARP_SUBRENDER_FIFO_RESERVE`, `LARP_LIGHTING_SPLIT_3WAY`, `_4WAY`, `LARP_LIGHTING_BOOST`, `LARP_RT_PHASE_BOOST`,
 //! `LARP_SUBRENDER_BOOST_PRIORITY`, `LARP_P11_SPLIT` (off) and the rest work as in Tequila.
-//!
-//! In Tequila it is on. Here nobody has seen a picture of it yet: the renderer is another one, and a state a part does not set again itself would show.
 //!
 //! From Tequila (`apps/larp/src/subrender.rs`), after larp-more-better and cuddlyblanket/larp-frontier (GPL-3.0-or-later).
 use std::cell::{Cell, UnsafeCell};
@@ -26,11 +25,14 @@ pub(super) fn active() -> bool {
 }
 
 pub(super) fn wanted() -> bool {
-    asked_for(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref())
+    asked_for(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref(), super::threads::discrete_lending_workers())
 }
 
-fn asked_for(value: Option<&str>) -> bool {
-    value.is_some_and(|v| ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)))
+fn asked_for(value: Option<&str>, discrete_lending_workers: Option<usize>) -> bool {
+    match value {
+        None => discrete_lending_workers.is_some_and(|n| n >= 6),
+        Some(v) => ["1", "on", "true", "yes"].iter().any(|on| v.trim().eq_ignore_ascii_case(on)),
+    }
 }
 
 /// Before the engine queues a frame's jobs (`list`).
@@ -516,7 +518,7 @@ const P11_TARGET_CHECKS: [ByteCheck; 7] = [
 /// - `TopN(n)`: hoist the `n` heaviest ready phases to the front of the
 ///   parallel batch while keeping remaining tasks in original FIFO order.
 /// - `Dynamic`: hoist ready phases with live EMA >= 1.2 ms descending by EMA
-///   duration (capped to keep >= 2 FIFO workers), keeping tiny tasks in FIFO
+///   duration (bounded by the wave's FIFO reserve), keeping tiny tasks in FIFO
 ///   order so GPU submission stays fed.
 /// - `All`: full dynamic LPT (same heavy-threshold hoist under the worker room
 ///   cap).
@@ -555,8 +557,7 @@ fn lpt_mode() -> LptMode {
 /// Parses `LARP_LPT_HOIST_DEP`:
 /// - `"0"` / `"off"` -> never hoist `dep_sem != 0` phases
 /// - `"cap5"` / `"cap6"` (default) / `"cap7"` -> hoist ready `dep_sem != 0`
-///   phases up to the hoist cap (further bounded by `workers - 2` so at least
-///   2 workers always drain strict FIFO)
+///   phases up to the hoist cap (further bounded by the wave's FIFO reserve)
 /// - `"ready"` -> hoist all ready (`sem_val < 0`) `dep_sem != 0` phases up to
 ///   the worker room bound
 fn parse_hoist_dep_mode(val: Option<&str>) -> (bool, usize, &'static str) {
@@ -628,7 +629,7 @@ static DYN_UNREADY_SKIP: AtomicU64 = AtomicU64::new(0);
 
 static INITIAL_HOISTS: AtomicU32 = AtomicU32::new(0);
 static WAVE_WORKERS: AtomicU32 = AtomicU32::new(8);
-static WAVE_FIFO_RESERVE: AtomicU32 = AtomicU32::new(FIFO_RESERVE_DEFAULT);
+static WAVE_FIFO_RESERVE: AtomicU32 = AtomicU32::new(FIFO_RESERVE_LEGACY);
 static LPT_THREADS: AtomicU32 = AtomicU32::new(BUILT as u32);
 static CREDIT_HOOKS_READY: AtomicBool = AtomicBool::new(false);
 static WEIGHT_REVISION: CacheLine<AtomicU64> = CacheLine(AtomicU64::new(0));
@@ -737,7 +738,8 @@ impl LightingOrder {
         (self.before_b && phase == PART_B_PHASE.addr()) || (self.before_c && phase == PART_C_PHASE.addr())
     }
 
-    fn order_wave(&self, out: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) {
+    /// Returns true only if a ready producer came from outside the hoisted prefix.
+    fn order_wave(&self, hoists: &mut [usize], ready: impl Iterator<Item = (usize, usize)>) -> bool {
         let (mut producer, mut b, mut c) = (None, None, None);
         for (task, phase) in ready {
             if phase == self.producer {
@@ -748,11 +750,13 @@ impl LightingOrder {
                 c = Some(task);
             }
         }
+        let mut changed_set = false;
         if let Some(producer) = producer {
             for consumer in [b, c].into_iter().flatten() {
-                order_lighting_producer(out, producer, consumer);
+                changed_set |= order_lighting_producer(hoists, producer, consumer);
             }
         }
+        changed_set
     }
 
     // Called only with a hoist credit. A consumer's weight can justify a
@@ -792,52 +796,52 @@ impl LightingOrder {
     }
 }
 
-fn order_lighting_producer(tasks: &mut [usize], producer: usize, consumer: usize) {
-    let producer_at = tasks.iter().position(|&task| task == producer);
-    let consumer_at = tasks.iter().position(|&task| task == consumer);
-    if let (Some(producer_at), Some(consumer_at)) = (producer_at, consumer_at)
-        && consumer_at < producer_at
-    {
-        tasks.swap(consumer_at, producer_at);
+fn order_lighting_producer(hoists: &mut [usize], producer: usize, consumer: usize) -> bool {
+    let Some(consumer_at) = hoists.iter().position(|&task| task == consumer) else { return false };
+    if let Some(producer_at) = hoists.iter().position(|&task| task == producer) {
+        if consumer_at < producer_at {
+            hoists.swap(consumer_at, producer_at);
+        }
+        false
+    } else {
+        hoists[consumer_at] = producer;
+        true
     }
 }
 
-/// Strict-FIFO workers kept out of hoisting outside the cases below.
-const FIFO_RESERVE_DEFAULT: u32 = 2;
+/// Legacy reserve, also used by waves too small for the automatic policy.
+const FIFO_RESERVE_LEGACY: u32 = 2;
 
 /// Strict-FIFO workers a wave keeps (`LARP_SUBRENDER_FIFO_RESERVE`): `auto`
-/// (default) keeps one when the wave has 5 workers (async compute
-/// `LARP_SUBRENDER_WORKERS=auto`) or while a lighting split set is in flight
-/// on 4..=6 workers, so all four lighting parts (A1, A2, B, C) can launch at
-/// once instead of Part C waiting behind FIFO. `2`/`legacy` always keeps two.
+/// (default) keeps one on waves of four or more, leaving the other workers
+/// available for LPT hoists, with or without a lighting split in flight.
+/// An explicit count in `1..workers` overrides auto for that wave.
+/// `2`, `legacy` and the old opt-outs (including `0`) keep two.
 ///
 /// One FIFO worker stays cycle-safe: hoisted phases are ready (an unready
 /// phase weighs 0 and is never hoisted, P11 B only once `P11_READY`), and the
 /// only hoisted phases that can still block, lighting B and C, have their
 /// producer ordered ahead of them (`LightingOrder`), so every hoisted phase
 /// finishes and the FIFO worker drains the title's own dependency order.
-fn fifo_reserve(workers: u32, lighting_in_flight: bool, legacy: bool) -> u32 {
-    if !legacy && (workers == 5 || (lighting_in_flight && (4..=6).contains(&workers))) {
+fn fifo_reserve(workers: u32, fixed: Option<u32>) -> u32 {
+    // A partial wave can have fewer workers than the installed pool.
+    if let Some(reserve) = fixed.filter(|n| (1..workers).contains(n)) {
+        reserve
+    } else if workers >= 4 {
         1
     } else {
-        FIFO_RESERVE_DEFAULT
+        FIFO_RESERVE_LEGACY
     }
 }
 
-fn fifo_reserve_legacy() -> bool {
-    static LEGACY: OnceLock<bool> = OnceLock::new();
-    *LEGACY.get_or_init(|| {
-        let legacy = parse_fifo_reserve_legacy(std::env::var("LARP_SUBRENDER_FIFO_RESERVE").ok().as_deref());
-        tracing::info!("perf: subrender FIFO reserve (LARP_SUBRENDER_FIFO_RESERVE) legacy_two={legacy}");
-        legacy
-    })
-}
+static FIFO_RESERVE_OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
 
-fn parse_fifo_reserve_legacy(val: Option<&str>) -> bool {
-    matches!(
-        val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("2" | "legacy" | "0" | "off" | "false" | "no")
-    )
+fn parse_fifo_reserve(val: Option<&str>) -> Option<u32> {
+    let value = val?.trim();
+    if ["legacy", "0", "off", "false", "no"].iter().any(|s| value.eq_ignore_ascii_case(s)) {
+        return Some(FIFO_RESERVE_LEGACY);
+    }
+    value.parse().ok().filter(|&n| n > 0)
 }
 
 fn hoist_room(workers: u32, reserve: u32, active: u32) -> usize {
@@ -904,10 +908,11 @@ enum PopCredit {
     MayHoist,
 }
 
-fn pop_credit(pop_idx: u32, initial: u32, workers: u32, reserve: u32, active: u32, count: usize) -> PopCredit {
+fn pop_credit(pop_idx: u32, initial: u32, workers: u32, reserve: u32, active: &AtomicU32, count: usize) -> PopCredit {
+    // Only dynamic candidates need the cache line written by completing workers.
     if pop_idx < initial {
         PopCredit::InheritInitial
-    } else if count <= 1 || count > 120 || pop_idx < workers || hoist_room(workers, reserve, active) == 0 {
+    } else if count <= 1 || count > 120 || pop_idx < workers || hoist_room(workers, reserve, active.load(Ordering::Acquire)) == 0 {
         PopCredit::Fifo
     } else {
         PopCredit::MayHoist
@@ -1056,10 +1061,14 @@ fn lpt_order_wave(
         tasks[j].1 = u32::MAX;
     }
     let hoisted = lpt_schedule_wave(tasks, mode, limit, out);
-    if let Some(order) = order {
+    if hoisted != 0 && let Some(order) = order {
         let ready = tasks.iter().zip(phases).filter(|(task, _)| task.1 != 0).map(|(&(task, _, _), &phase)| (task, phase));
-        order.order_wave(out, ready);
         let (hoists, rest) = out.split_at_mut(hoisted);
+        // The scheduler already emitted a FIFO tail. Only a change of
+        // membership in the prefix can require rebuilding it under the lock.
+        if !order.order_wave(hoists, ready) {
+            return hoisted;
+        }
         let unhoisted = tasks.iter().map(|task| task.0).filter(|task| !hoists.contains(task));
         // A wave's tasks are distinct records, so the two run out together.
         for (slot, task) in rest.iter_mut().zip(unhoisted) {
@@ -1441,7 +1450,7 @@ extern "system" fn lpt_lock_and_wake(mutex: usize) -> usize {
     let credit_tracking = CREDIT_HOOKS_READY.load(Ordering::Relaxed);
     let fast = fast_pop_enabled() && lpt_dynamic_pop_enabled();
     let workers = wave_workers(pending, LPT_THREADS.load(Ordering::Relaxed));
-    let reserve = fifo_reserve(workers, LIGHT_IN_FLIGHT.load(Ordering::Acquire) != 0, fifo_reserve_legacy());
+    let reserve = fifo_reserve(workers, FIFO_RESERVE_OVERRIDE.get().copied().flatten());
     let (room, carried) = begin_wave_credits(
         &ACTIVE_DYN_HOISTED.0,
         &INITIAL_HOISTS,
@@ -1643,16 +1652,16 @@ unsafe fn lpt_eval_phase(phase: usize, base: usize, use_ema: bool, weigh_blocked
 /// While holding `queue_mutex`, if a heavy phase whose `dep_sem` was still unready at wave start
 /// (e.g. RT BVH `phase=78`, `phase=67/69/76`, `phase=11`) has now become ready (`*dep_sem < 0`),
 /// rotates it to the ring head so this worker pops it immediately instead of leaving it stranded
-/// at the tail of FIFO. Keeps the wave's FIFO reserve (`fifo_reserve`: 2, or 1 on
-/// 5-worker / lighting waves) draining strict FIFO (`hoist_room > 0`) and never
-/// swaps across a NULL wave sentinel.
+/// at the tail of FIFO. Keeps the wave's FIFO reserve draining strict FIFO
+/// and never swaps across a NULL wave sentinel.
 extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
     let base = LPT_BASE.load(Ordering::Relaxed);
     // SAFETY: `base + 0x4e9b640` is the queue mutex lock function.
     let lock_fn: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(base + QUEUE_LOCK_RVA) };
     let res = lock_fn(mutex);
 
-    if base == 0 || lpt_mode() == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
+    let mode = lpt_mode();
+    if base == 0 || mode == LptMode::Off || !CREDIT_HOOKS_READY.load(Ordering::Relaxed) {
         return res;
     }
 
@@ -1677,7 +1686,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
             INITIAL_HOISTS.load(Ordering::Relaxed),
             WAVE_WORKERS.load(Ordering::Relaxed),
             WAVE_FIFO_RESERVE.load(Ordering::Relaxed),
-            ACTIVE_DYN_HOISTED.0.load(Ordering::Acquire),
+            &ACTIVE_DYN_HOISTED.0,
             count,
         ) {
             PopCredit::InheritInitial => {
@@ -1690,7 +1699,7 @@ extern "system" fn lpt_worker_lock_and_pick(mutex: usize) -> usize {
         }
 
         let fast = fast_pop_enabled();
-        let use_ema = matches!(lpt_mode(), LptMode::Dynamic | LptMode::All);
+        let use_ema = matches!(mode, LptMode::Dynamic | LptMode::All);
         let (allow_dep, _, _) = hoist_dep_cfg();
         let head_phase = (head_ptr as *const usize).read();
         let revision = WEIGHT_REVISION.0.load(Ordering::Acquire);
@@ -1786,16 +1795,6 @@ fn subrender_defer_wake_enabled() -> bool {
     *ON.get_or_init(|| default_on_flag(std::env::var("LARP_SUBRENDER_DEFER_WAKE").ok().as_deref()))
 }
 
-fn lighting_split_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
-}
-
 /// Adapted from VODKA v0.8.0, GPL-3.0-or-later: a request for no wait
 /// (`LARP_LIGHTING_3WAY_SYNC=none`) disables the dependent split, since
 /// running C concurrently with the pre-`0x47` writes is never safe.
@@ -1806,7 +1805,7 @@ fn allow_three_way(sync: ThreeWaySync, toggle: Option<&str>) -> bool {
 fn lighting_split_3way_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        lighting_split_enabled()
+        wanted()
             && allow_three_way(lighting_3way_sync(), std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok().as_deref())
     })
 }
@@ -2360,7 +2359,8 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
 /// `phase=1` (`0x15b4aa0`, `dep_sem == 0`, parallel flag set).
 /// Returns `(split_active, three_way_active, four_way_active)`.
 fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
-    if list == 0 || !lighting_split_enabled() {
+    // begin() requires SPLIT_INSTALLED, published only after wanted() and the hook checks succeed.
+    if list == 0 {
         return (false, false, false);
     }
     let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_3way_enabled();
@@ -3777,7 +3777,7 @@ pub(super) fn install(blake3_hex: &str, s: &Subrender, base: usize, threads: usi
     }
     let mode = lpt_mode();
     let want_lpt = mode != LptMode::Off;
-    let want_light_split = lighting_split_enabled();
+    let want_light_split = wanted();
     let want_p11_split = p11_split_enabled();
     let want_light_boost = lighting_boost_enabled();
     let want_rt_boost = rt_phase_boost_enabled();
@@ -3862,6 +3862,13 @@ pub(super) fn install(blake3_hex: &str, s: &Subrender, base: usize, threads: usi
         }
 
         if lpt_wave_ok {
+            // Resolve the environment and log once, outside the queue mutex.
+            FIFO_RESERVE_OVERRIDE.get_or_init(|| {
+                let fixed = parse_fifo_reserve(std::env::var("LARP_SUBRENDER_FIFO_RESERVE").ok().as_deref());
+                let legacy = fixed == Some(FIFO_RESERVE_LEGACY);
+                tracing::info!("perf: subrender FIFO reserve (LARP_SUBRENDER_FIFO_RESERVE) legacy_two={legacy} fixed={fixed:?}");
+                fixed
+            });
             match install_sites(base, &[(SITE_POP_LOCK, call(lpt_worker_lock_and_pick as *const () as usize))]) {
                 Ok(()) => CREDIT_HOOKS_READY.store(true, Ordering::Release),
                 Err(e) => tracing::warn!("subrender LPT: worker pop-lock hook not placed: {e}"),
@@ -4086,9 +4093,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_when_asked_for() {
-        assert!([Some("1"), Some(" On ")].into_iter().all(asked_for));
-        assert!(![None, Some(""), Some("0"), Some("off")].into_iter().any(asked_for));
+    fn lighting_defaults_to_six_or_more_discrete_lending_workers_and_honours_overrides() {
+        for (workers, automatic) in [(None, false), (Some(5), false), (Some(6), true), (Some(7), true), (Some(8), true)] {
+            assert_eq!(asked_for(None, workers), automatic);
+            for on in ["1", " On ", "YES", "true"] {
+                assert!(asked_for(Some(on), workers));
+            }
+            for off in ["0", " OFF ", "false", "no", "", "invalid"] {
+                assert!(!asked_for(Some(off), workers));
+            }
+        }
     }
 
     #[test]
@@ -4134,7 +4148,7 @@ mod tests {
         ];
         let mut out = [0usize; 8];
 
-        // Dynamic with limit=4 (e.g. 6 workers -> hoist_room=4, keeping 2 FIFO workers):
+        // Dynamic with limit=4 (e.g. 5 workers with the default FIFO reserve):
         // Hoists 103 (9000), 105 (7500), 102 (5000, fifo 2), 104 (5000, fifo 4).
         // Remainder preserves exact FIFO order: 100, 101 (unready), 106, 107.
         let hoisted = lpt_schedule_wave(&tasks, LptMode::Dynamic, 4, &mut out);
@@ -4538,14 +4552,14 @@ mod tests {
                 active: AtomicU32::new(0),
                 initial: AtomicU32::new(0),
                 workers: AtomicU32::new(8),
-                reserve: AtomicU32::new(FIFO_RESERVE_DEFAULT),
+                reserve: AtomicU32::new(FIFO_RESERVE_LEGACY),
                 pops: 0,
             }
         }
 
         /// A wave with the legacy two-worker FIFO reserve.
         fn start_wave(&mut self, mode: LptMode, cap_hoist: usize, workers: u32, tracking: bool) -> usize {
-            self.start_wave_reserving(mode, cap_hoist, workers, FIFO_RESERVE_DEFAULT, tracking)
+            self.start_wave_reserving(mode, cap_hoist, workers, FIFO_RESERVE_LEGACY, tracking)
         }
 
         fn start_wave_reserving(
@@ -4578,7 +4592,7 @@ mod tests {
                 self.initial.load(Ordering::Relaxed),
                 self.workers.load(Ordering::Relaxed),
                 self.reserve.load(Ordering::Relaxed),
-                self.active.load(Ordering::Acquire),
+                &self.active,
                 count,
             );
             self.pops += 1;
@@ -4612,7 +4626,7 @@ mod tests {
         assert_eq!(c.pop(32), PopCredit::Fifo);
         assert_eq!(c.active(), 6);
 
-        // 6 workers (6C/12T default): cap6 clamps to room=4, leaving 2 FIFO workers.
+        // 6 workers with the legacy reserve: cap6 clamps to room=4, leaving 2 FIFO workers.
         let mut c6 = Credits::new();
         assert_eq!(c6.start_wave(LptMode::Dynamic, 6, 6, true), 4);
         for _ in 0..4 {
@@ -4661,7 +4675,7 @@ mod tests {
     }
 
     #[test]
-    fn every_mode_and_worker_count_keeps_two_fifo_workers_for_cycle_safety() {
+    fn legacy_reserve_keeps_two_fifo_workers_in_every_mode() {
         let modes = [LptMode::TopN(4), LptMode::TopN(6), LptMode::TopN(32), LptMode::Dynamic, LptMode::All];
         for workers in 5..=8u32 {
             for mode in modes {
@@ -4754,10 +4768,12 @@ mod tests {
         assert_eq!(segment_prefix_bound(bound, 43, 1), None);
 
         let mut tasks = [13, 22, 17, 12, 93];
-        order_lighting_producer(&mut tasks, 12, 22);
+        assert!(!order_lighting_producer(&mut tasks, 12, 22));
         assert_eq!(tasks, [13, 12, 17, 22, 93]);
-        order_lighting_producer(&mut tasks, 12, 27);
+        assert!(!order_lighting_producer(&mut tasks, 12, 27));
         assert_eq!(tasks, [13, 12, 17, 22, 93]);
+        assert!(order_lighting_producer(&mut tasks, 10, 22));
+        assert_eq!(tasks, [13, 12, 17, 10, 93]);
     }
 
     #[test]
@@ -4858,30 +4874,22 @@ mod tests {
     }
 
     #[test]
-    fn fifo_reserve_keeps_one_fifo_worker_on_five_workers_and_lighting_waves() {
-        assert_eq!(fifo_reserve(5, false, false), 1);
-        assert_eq!(fifo_reserve(5, true, false), 1);
-        assert_eq!(fifo_reserve(4, true, false), 1);
-        assert_eq!(fifo_reserve(6, true, false), 1);
-        assert_eq!(fifo_reserve(6, false, false), 2);
-        assert_eq!(fifo_reserve(7, true, false), 2);
-        assert_eq!(fifo_reserve(8, true, false), 2);
-        assert_eq!(fifo_reserve(8, false, false), 2);
-        assert_eq!(fifo_reserve(3, true, false), 2);
-        // Legacy opt-out always keeps two.
-        for workers in 1..=8 {
-            for lighting in [false, true] {
-                assert_eq!(fifo_reserve(workers, lighting, true), 2);
-            }
+    fn fifo_reserve_defaults_to_one_from_four_workers_and_honours_overrides() {
+        let reserves = |fixed| std::array::from_fn(|n| fifo_reserve(n as u32, fixed));
+        for raw in [None, Some(""), Some(" AUTO "), Some("-1"), Some("bad"), Some("4294967296")] {
+            let fixed = parse_fifo_reserve(raw);
+            assert_eq!(fixed, None);
+            assert_eq!(reserves(fixed), [2, 2, 2, 2, 1, 1, 1, 1, 1]);
         }
-        assert!(!parse_fifo_reserve_legacy(None));
-        assert!(!parse_fifo_reserve_legacy(Some("auto")));
-        assert!(parse_fifo_reserve_legacy(Some("2")));
-        assert!(parse_fifo_reserve_legacy(Some(" Legacy ")));
-        assert!(parse_fifo_reserve_legacy(Some("off")));
+        assert_eq!(reserves(parse_fifo_reserve(Some("1"))), [2, 2, 1, 1, 1, 1, 1, 1, 1]);
+        for raw in ["2", " Legacy ", "0", "OFF", "false", " No "] {
+            let fixed = parse_fifo_reserve(Some(raw));
+            assert_eq!(fixed, Some(2));
+            assert_eq!(reserves(fixed), [2; 9], "{raw}");
+        }
 
         // 5 workers (async compute auto): room for all four lighting parts.
-        assert_eq!(hoist_room(5, fifo_reserve(5, true, false), 0), 4);
+        assert_eq!(hoist_room(5, fifo_reserve(5, None), 0), 4);
         assert_eq!(hoist_room(5, 2, 0), 3);
         // A reserve of 0 still keeps one FIFO worker.
         assert_eq!(hoist_room(5, 0, 0), 4);
@@ -4889,11 +4897,76 @@ mod tests {
     }
 
     #[test]
+    fn numeric_fifo_reserve_is_bounded_by_the_actual_wave() {
+        for requested in 1..=8 {
+            let fixed = parse_fifo_reserve(Some(&format!(" {requested} ")));
+            assert_eq!(fixed, Some(requested));
+            for pending in 0..=9 {
+                let workers = wave_workers(pending, 8);
+                let reserve = fifo_reserve(workers, fixed);
+                let auto = fifo_reserve(workers, None);
+                assert_eq!(reserve, if requested < workers { requested } else { auto });
+                assert!(hoist_room(workers, reserve, 0) <= workers.saturating_sub(1) as usize);
+            }
+        }
+        assert_eq!(fifo_reserve(7, Some(u32::MAX)), 1);
+        assert_eq!(hoist_room(7, fifo_reserve(7, Some(6)), 0), 1);
+    }
+
+    #[test]
+    fn default_dynamic_credits_leave_one_fifo_worker_even_with_the_initial_cap() {
+        let (_, cap, _) = parse_hoist_dep_mode(None);
+        for workers in 4..=8 {
+            let mut credits = Credits::new();
+            let initial = credits.start_wave_reserving(parse_lpt_mode(None), cap, workers, fifo_reserve(workers, None), true);
+            assert_eq!(initial, 6.min(workers as usize - 1));
+            for i in 0..workers as usize {
+                assert_eq!(credits.pop(32 - i), if i < initial { PopCredit::InheritInitial } else { PopCredit::Fifo });
+            }
+            // cap6 limits the initial sort. The eighth worker wave has another
+            // credit for a ready phase once the initial pops are through.
+            if workers == 8 {
+                assert_eq!(credits.pop(24), PopCredit::MayHoist);
+            }
+            assert_eq!(credits.active(), workers - 1);
+            assert_eq!(credits.pop(23), PopCredit::Fifo);
+        }
+    }
+
+    #[test]
+    fn seven_workers_can_hoist_a_sixth_late_job_but_always_drain_fifo() {
+        let workers = wave_workers(7, 7);
+        let (_, cap, _) = parse_hoist_dep_mode(None);
+        let mode = parse_lpt_mode(None);
+        for (raw, expected) in [(None, 6), (Some("1"), 6), (Some("0"), 5), (Some("legacy"), 5), (Some("2"), 5)] {
+            let reserve = fifo_reserve(workers, parse_fifo_reserve(raw));
+            let mut credits = Credits::new();
+            let limit = credits.start_wave_reserving(mode, cap, workers, reserve, true);
+            assert_eq!(limit, expected);
+            let tasks: [_; 80] = std::array::from_fn(|i| (i + 1, if i >= 74 { 5_000 } else { 100 }, i as u8));
+            let mut out = [0; 80];
+            assert_eq!(lpt_schedule_wave(&tasks, mode, limit, &mut out), expected);
+            assert_eq!(&out[..expected], &[75, 76, 77, 78, 79, 80][..expected]);
+            assert_eq!(out[expected], 1);
+            assert!(out[expected..].is_sorted());
+            for i in 0..expected {
+                assert_eq!(credits.pop(80 - i), PopCredit::InheritInitial);
+            }
+            for i in expected..=7 {
+                assert_eq!(credits.pop(80 - i), PopCredit::Fifo);
+            }
+            credits.finish_hoisted();
+            assert_eq!(credits.pop(72), PopCredit::MayHoist);
+            assert_eq!(credits.pop(71), PopCredit::Fifo);
+            assert_eq!(credits.active() as usize, expected);
+        }
+    }
+
+    #[test]
     fn every_reserve_keeps_at_least_one_fifo_worker_and_never_starves_fifo() {
         let modes = [LptMode::TopN(4), LptMode::TopN(32), LptMode::Dynamic, LptMode::All];
         for workers in 1..=8u32 {
-            for lighting in [false, true] {
-                let reserve = fifo_reserve(workers, lighting, false);
+            for reserve in 1..=workers {
                 assert!(reserve >= 1);
                 for mode in modes {
                     for cap_hoist in [4, 6, 128] {
@@ -4910,11 +4983,11 @@ mod tests {
                                 }
                                 assert!(
                                     c.active() <= fifo_floor.max(carried_active),
-                                    "{mode:?} cap={cap_hoist} w={workers} lighting={lighting}"
+                                    "{mode:?} cap={cap_hoist} w={workers} reserve={reserve}"
                                 );
                             }
                             // Some pops of the wave always drain strict FIFO.
-                            assert!(fifo_pops >= 1, "{mode:?} cap={cap_hoist} w={workers} lighting={lighting}");
+                            assert!(fifo_pops >= reserve, "{mode:?} cap={cap_hoist} w={workers} reserve={reserve}");
                         }
                     }
                 }
@@ -4994,7 +5067,7 @@ mod tests {
         // A2 can finish first. Dynamic picks still owe C the queued A1.
         let late = LightingOrder::new(true, true, source, true, true, ThreeWaySync::Past46).unwrap();
         assert_eq!(late.pending(true, true).unwrap().a1, Some(source));
-        // Six workers leave four hoists (two always drain FIFO).
+        // Six workers with the legacy reserve leave four hoists.
         let mut credits = Credits::new();
         let limit = credits.start_wave(LptMode::Dynamic, 6, 6, true);
         assert_eq!(limit, 4);
@@ -5167,7 +5240,7 @@ mod tests {
         };
 
         // Cold-start weights, one FIFO worker, A1 first.
-        let (ring, hoisted) = schedule(fifo_reserve(5, true, false));
+        let (ring, hoisted) = schedule(fifo_reserve(5, None));
         assert_eq!(hoisted, 4);
         assert_eq!(&ring[..4], &[1, 2, 3, 4], "A1 first, then A2 ahead of B and C");
         let (started, parked) = simulate_wave(&ring, 5, dur, waits_on, 1_000).expect("no deadlock");

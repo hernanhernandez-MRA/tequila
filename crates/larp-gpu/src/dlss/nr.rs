@@ -382,7 +382,37 @@ fn work_size(size: [u32; 2], scale: f32) -> [u32; 2] {
     [side(size[0]), side(size[1])]
 }
 
-/// Model defaults shared by creation and evaluation.
+/// What the model is told of its work, each 0 to 1 (`larp_game::settings::NrLevel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Intensity,
+    Structure,
+    Tone,
+    Skin,
+}
+
+/// The levels asked for ([`Level`], floats), at first [`Tuning::DEFAULT`]'s.
+static LEVELS: [AtomicU32; 4] = [
+    AtomicU32::new(Tuning::DEFAULT.intensity.to_bits()),
+    AtomicU32::new(Tuning::DEFAULT.local_structure.to_bits()),
+    AtomicU32::new(Tuning::DEFAULT.local_tone.to_bits()),
+    AtomicU32::new(Tuning::DEFAULT.skin_structure.to_bits()),
+];
+
+/// How the model works from the next frame on, 0 to 1 (skin below 0: as the model likes). Not
+/// chosen: as [`Tuning::DEFAULT`] has it. The rows are Beer 0.15.6's (GPL-3.0-or-later).
+pub fn ask_level(of: Level, value: Option<f64>) {
+    let (least, usual) = match of {
+        Level::Intensity => (0.0, Tuning::DEFAULT.intensity),
+        Level::Structure => (0.0, Tuning::DEFAULT.local_structure),
+        Level::Tone => (0.0, Tuning::DEFAULT.local_tone),
+        Level::Skin => (Tuning::DEFAULT.skin_structure, Tuning::DEFAULT.skin_structure),
+    };
+    let value = value.filter(|v| v.is_finite()).map_or(usual, |v| (v as f32).clamp(least, 1.0));
+    LEVELS[of as usize].store(value.to_bits(), Relaxed);
+}
+
+/// What the model is told, at its creation and at every evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Tuning {
     preset: u32,
@@ -404,6 +434,18 @@ impl Tuning {
         skin_structure: -1.0,
         auto_mask: true,
     };
+
+    /// With the levels asked for now.
+    fn asked() -> Tuning {
+        let level = |of: Level| f32::from_bits(LEVELS[of as usize].load(Relaxed));
+        Tuning {
+            intensity: level(Level::Intensity),
+            local_structure: level(Level::Structure),
+            local_tone: level(Level::Tone),
+            skin_structure: level(Level::Skin),
+            ..Tuning::DEFAULT
+        }
+    }
 
     /// Read by the model when the feature is made, and given again at
     /// every evaluation.
@@ -1972,7 +2014,7 @@ fn make(host: &Host, s: &mut State, made: Made, format: DXGI_FORMAT, evidence: &
             Err(why) => return give_up(why),
         }
     }
-    let tuning = Tuning::DEFAULT;
+    let tuning = Tuning::asked();
     if s.made_for != Some(made) {
         // Another picture or working size: the feature and the textures
         // are made again. Asked while the old textures are still resident
@@ -2069,7 +2111,7 @@ fn apply(
     evidence: &runtime::Evidence,
     enhanced: &mut Option<Arc<HostTexture>>,
 ) {
-    let tuning = Tuning::DEFAULT;
+    let tuning = Tuning::asked();
     let finished = s.reap();
     let next = s.sent + 1;
     if !slot_available(next, finished) {
@@ -2272,6 +2314,28 @@ fn frame_region(frame: &Frame, vectors: bool) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_levels_are_the_models_defaults_until_asked() {
+        assert_eq!(Tuning::asked(), Tuning::DEFAULT);
+        for (of, value) in [
+            (Level::Intensity, 0.35),
+            (Level::Structure, 0.0),
+            (Level::Tone, 7.0),
+            (Level::Skin, 0.5),
+        ] {
+            ask_level(of, Some(value));
+        }
+        let want = Tuning { intensity: 0.35, local_structure: 0.0, local_tone: 1.0, skin_structure: 0.5, ..Tuning::DEFAULT };
+        assert_eq!(Tuning::asked(), want);
+        ask_level(Level::Skin, Some(-1.0));
+        assert_eq!(Tuning::asked().skin_structure, -1.0);
+        ask_level(Level::Intensity, Some(f64::NAN));
+        for of in [Level::Structure, Level::Tone, Level::Skin] {
+            ask_level(of, None);
+        }
+        assert_eq!(Tuning::asked(), Tuning::DEFAULT);
+    }
 
     #[test]
     fn direct_route_is_allowed_unless_turned_off() {

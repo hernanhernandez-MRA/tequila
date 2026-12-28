@@ -355,6 +355,42 @@ impl Recorder {
         Some(Seen { slot, object, tex: self.r.textures.get(object)?, words })
     }
 
+    /// What a program reads as a 2D shader texture at an entry, if it `fits`.
+    /// Decodes the record and checks `fits` before resolving a descriptor slot.
+    ///
+    /// # Safety
+    /// As [`Self::seen`].
+    unsafe fn seen_read(&mut self, n: usize, roots: &Roots, (param, entry): Place, fits: &impl Fn(&Seen) -> bool) -> Option<Seen> {
+        let i = roots.table_at(param)?;
+        let record = self.slot_record(n, i, entry);
+        if record == 0 {
+            return None;
+        }
+        // SAFETY: the caller's: the record is bound now.
+        let says = unsafe { self.r.views.read(record)? };
+        let (object, words) = match says {
+            Says::Shader { resource, desc } => (resource.object, desc),
+            // (What a program writes is no texture it reads: its view is another kind.)
+            Says::Placed { unordered: false, resource, desc } if resource[0] != D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 => {
+                let address = self.r.space.title_address(u64::from(desc[10]) | u64::from(desc[11]) << 32);
+                let object = self.r.textures.target_at(address).or_else(|| self.r.textures.copied_at(address))?;
+                (object, desc[..10].try_into().ok())
+            }
+            _ => return None,
+        };
+        let tex = self.r.textures.get(object)?;
+        if tex.title.volume() || !tex.view(words.as_ref(), false).is_some_and(|(w, _)| w[1] == 4) {
+            return None;
+        }
+        let mut seen = Seen { slot: 0, object, tex, words };
+        if !fits(&seen) {
+            return None;
+        }
+        // SAFETY: the caller's: the record is bound now.
+        seen.slot = unsafe { self.slot_of(n, i, entry) };
+        Some(seen)
+    }
+
     /// The first texture a program reads (two dimensions, no whole numbers) that `fits`.
     ///
     /// # Safety
@@ -369,6 +405,22 @@ impl Recorder {
             }
         }
         None
+    }
+
+    /// The first depth texture a program reads that `fits`. Darner 5ae6208e1d (#1228, GPL-3.0-or-later): on AMD cards a program may reach its textures
+    /// by their place in the heap instead of a register; there, where no register has one, those entries are looked at too. (The pack names each entry
+    /// of a table that a program may read any of.)
+    ///
+    /// # Safety
+    /// As [`Self::seen`].
+    unsafe fn depth_read_by(&mut self, n: usize, roots: &Roots, plan: &Plan, fits: impl Fn(&Seen) -> bool) -> Option<Seen> {
+        // SAFETY: the caller's.
+        let there = unsafe { self.read_by(n, roots, plan, &fits) };
+        if there.is_some() || crate::render::card::radeon().is_none() {
+            return there;
+        }
+        // SAFETY: the caller's.
+        plan.slot_entries.iter().find_map(|&place| unsafe { self.seen_read(n, roots, place, &fits) })
     }
 
     /// (All that the passes read and write is their own, or the engine's program was at it just before, in the same list. The mirror's light says so itself.)
@@ -470,7 +522,7 @@ impl Recorder {
                     self.run_passes(list, &image, image.slot, [wanted.neutral, 0.0], size, &[(Part::Neutral, groups, 1)]);
                 }
                 Role::Resolves => {
-                    let Some(depth) = self.read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
+                    let Some(depth) = self.depth_read_by(1, &roots, plan, |s| s.shows_depth(false) && s.size() == size) else {
                         return self.r.why("light estimate: no depth of the picture's size where the engine resolves its light");
                     };
                     let parts = [GATHERED[0], GATHERED[1], GATHERED[2], (Part::Raise, groups, 1)];
@@ -486,7 +538,7 @@ impl Recorder {
                     // (Its picture is half the scene's.)
                     let twice = |s: &Seen| s.shows_depth(true) && (0..2).all(|i| s.size()[i].abs_diff(2 * size[i]) <= 1);
                     let depth = match self.seen(1, &roots, DEPTH_OF_MISSES).filter(&twice) {
-                        None => self.read_by(1, &roots, plan, twice),
+                        None => self.depth_read_by(1, &roots, plan, twice),
                         there => there,
                     };
                     match depth {

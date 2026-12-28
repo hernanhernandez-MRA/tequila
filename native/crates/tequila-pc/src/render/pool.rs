@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard};
 
-use super::engine::rva;
+use super::{engine::rva, rings};
 use crate::title::get;
 
 /// Bytes of a unit of the map, and units from one multiple of 256 bytes to the next.
@@ -84,31 +84,49 @@ impl Map {
         None
     }
 
-    /// The first unit from `u` on whose address is a multiple of `step` units.
-    fn up(&self, u: u32, step: u32) -> u32 {
-        let address = self.address + UNIT * u64::from(u);
-        u + ((address.next_multiple_of(UNIT * u64::from(step)) - address) / UNIT) as u32
+    /// The first unit from `u` on that nobody has, or `end`.
+    fn free_from(&self, u: u32, end: u32) -> u32 {
+        let (mut word, mut mask) = (u / 32, u32::MAX << (u % 32));
+        while word * 32 < end {
+            let free = self.bits[word as usize].load(Relaxed) & mask;
+            if free != 0 {
+                return end.min(word * 32 + free.trailing_zeros());
+            }
+            (word, mask) = (word + 1, u32::MAX);
+        }
+        end
     }
 
-    /// `need` units in a row that begin on a multiple of `step`: the first behind `from`, else the first of all.
-    fn find(&self, from: u32, need: u32, step: u32) -> Option<u32> {
+    /// The first unit from `u` on whose address is a multiple of `step` units, a power of two.
+    fn up(&self, u: u32, step: u32) -> u32 {
+        let address = self.address + UNIT * u64::from(u);
+        u + ((address.wrapping_neg() & (UNIT * u64::from(step) - 1)) / UNIT) as u32
+    }
+
+    /// `need` units in a row that begin on a multiple of `step`: the first behind `from`, else the first of all. With `whole` the search passes
+    /// over what is taken by whole words, else it stops at every multiple; both find the same.
+    fn find(&self, from: u32, need: u32, step: u32, whole: bool) -> Option<u32> {
         let first = self.up(self.spare, step);
         let from = self.up(from.max(self.spare), step);
         for (mut at, end) in [(from, self.units), (first, self.units.min(from.saturating_add(need)))] {
             while at.saturating_add(need) <= end {
                 match self.taken(at, need) {
                     None => return Some(at),
-                    Some(t) => at = self.up(t + 1, step),
+                    Some(t) => at = self.up(if whole { self.free_from(t + 1, end) } else { t + 1 }, step),
                 }
             }
         }
         None
     }
 
-    fn take(&self, at: u32, need: u32) {
-        for u in at..at + need {
+    fn take(&self, at: u32, need: u32, whole: bool) {
+        let (mut u, end) = (at, at + need);
+        while u < end {
+            let bit = u % 32;
+            let n = if whole { (32 - bit).min(end - u) } else { 1 };
             // (Others give units back meanwhile, in the same words.)
-            self.bits[(u / 32) as usize].fetch_and(!(1 << (u % 32)), Relaxed);
+            self.bits[(u / 32) as usize].fetch_and(!(u32::MAX >> (32 - n) << bit), Relaxed);
+            u += n;
         }
     }
 
@@ -138,9 +156,10 @@ impl Pool {
         let need = u32::try_from(bytes.div_ceil(UNIT)).ok().filter(|&n| n != 0)?;
         // SAFETY: the caller's.
         let map = unsafe { Map::of(base) }?;
+        let whole = rings::opt();
         for (step, count) in [(STEP, &self.aligned), (1, &self.tight)] {
-            if let Some(at) = map.find(*next, need, step) {
-                map.take(at, need);
+            if let Some(at) = map.find(*next, need, step, whole) {
+                map.take(at, need, whole);
                 *next = at + need;
                 count.fetch_add(1, Relaxed);
                 return Some(Room { address: map.address + UNIT * u64::from(at), shared: false });
@@ -260,6 +279,86 @@ mod tests {
         // Before the engine has made the pool there is none.
         f.variables[0] = 0;
         assert_eq!(take(&f, 16), None);
+    }
+
+    #[test]
+    fn whole_words_find_and_mark_what_single_units_do() {
+        let mut state = 7u32;
+        let mut next = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            state >> 8
+        };
+        let map = |f: &Fake| {
+            // SAFETY: the fake's variables lie where the engine's would.
+            unsafe { Map::of(f.base()) }.unwrap()
+        };
+        let bits = |m: &Map| m.bits.iter().map(|b| b.load(Relaxed)).collect::<Vec<_>>();
+        let (mut found, mut full) = (0, 0);
+        for turn in 0..200u32 {
+            // (Pools of any length, that begin anywhere on 16 bytes.)
+            let (address, units) = (0x8000_0000 + UNIT * u64::from(next() % 16), 1000 + next() % 2000);
+            let [one, all] = [(); 2].map(|()| Fake::new(address, units));
+            let (one, all) = (map(&one), (map(&all), all, one));
+            // From nearly empty to full, in runs of all lengths.
+            for _ in 0..turn {
+                let at = next() % units;
+                let need = (1 + next() % 90).min(units - at);
+                one.take(at, need, false);
+                all.0.take(at, need, true);
+            }
+            assert_eq!(bits(&one), bits(&all.0));
+            for _ in 0..40 {
+                let (from, need, step) = (next() % (units + 1), 1 + next() % 80, [1, STEP][next() as usize % 2]);
+                let at = one.find(from, need, step, false);
+                assert_eq!(all.0.find(from, need, step, true), at, "{need} from {from} of {units} on {step}");
+                let Some(at) = at else {
+                    full += 1;
+                    continue;
+                };
+                found += 1;
+                assert_eq!((one.taken(at, need), (address / UNIT + u64::from(at)) % u64::from(step)), (None, 0));
+                one.take(at, need, false);
+                all.0.take(at, need, true);
+                assert_eq!(bits(&one), bits(&all.0));
+            }
+        }
+        assert!(found > 500 && full > 500, "{found} found, {full} not");
+    }
+
+    #[test]
+    fn units_that_come_back_meanwhile_are_not_lost() {
+        // The taker has every other half word, and somebody gives back the halves between.
+        let f = Fake::new(0x8000_0000, 1 << 16);
+        // SAFETY: the fake's variables lie where the engine's would.
+        let map = unsafe { Map::of(f.base()) }.unwrap();
+        map.take(0, 1 << 16, true);
+        for word in map.bits {
+            word.store(0xffff, Relaxed);
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(|| map.bits.iter().for_each(|word| { word.fetch_or(0xffff_0000, Relaxed); }));
+            (0..1 << 11).for_each(|word| map.take(word * 32, 16, true));
+        });
+        assert!(map.bits.iter().all(|word| word.load(Relaxed) == 0xffff_0000));
+    }
+
+    #[test]
+    #[ignore = "a measurement"]
+    fn a_full_pool_is_searched_quickly() {
+        let mut f = Fake::new(0x8000_0000, 4 << 20);
+        f.bits.fill(0);
+        // SAFETY: the fake's variables lie where the engine's would.
+        let map = unsafe { Map::of(f.base()) }.unwrap();
+        for whole in [false, true] {
+            for step in [STEP, 1] {
+                let since = std::time::Instant::now();
+                (0..20).for_each(|_| assert_eq!(std::hint::black_box(&map).find(1 << 20, 12, step, whole), None));
+                println!("whole {whole}, step {step}: {:?}", since.elapsed() / 20);
+            }
+            let since = std::time::Instant::now();
+            (0..100_000).for_each(|n| std::hint::black_box(&map).take(n * 16, 12, whole));
+            println!("whole {whole}, take: {:?}", since.elapsed() / 100_000);
+        }
     }
 
     #[test]

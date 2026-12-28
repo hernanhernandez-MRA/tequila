@@ -936,6 +936,20 @@ fn register_raw_thread(hwnd: *mut std::ffi::c_void) -> bool {
 pub fn window_message(hwnd: *mut std::ffi::c_void, message: u32, lparam: isize) {
     use windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUT;
     GAME_WINDOW.store(hwnd as usize, Ordering::Relaxed);
+    if crate::modules::gameinput::truekeys() {
+        // Its first versions have the host send the mouse to the title's window;
+        // the later ones take it to a thread of their own, from there too.
+        // SAFETY: a plain query.
+        let foreground = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if !hwnd.is_null() && foreground == hwnd && RAW_WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
+            let already_owned = registered_raw_devices()
+                .is_some_and(|devs| devs.iter().any(|d| d.usUsagePage == 0x01 && d.usUsage == 0x02));
+            if !already_owned {
+                register_raw(hwnd);
+            }
+        }
+        return;
+    }
     if !installed() || hwnd.is_null() || RAW_THREAD_ACTIVE.load(Ordering::Acquire) {
         return;
     }

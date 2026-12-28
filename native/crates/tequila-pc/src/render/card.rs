@@ -91,21 +91,94 @@ pub(super) fn get() -> Option<&'static Card> {
 /// What this process has of the card's own memory, and how much it may have: what Windows gives it (beyond that, some of it is put
 /// away elsewhere), or less if the player says so ([`super::limit`]).
 pub(super) fn memory_used() -> Option<[u64; 2]> {
-    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(|[used, room]| [used, super::limit::of(room)])
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL).map(limited)
+}
+
+fn limited([used, room]: [u64; 2]) -> [u64; 2] {
+    [used, super::limit::of(room)]
 }
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
+// Nerr / beef-71 ab44cbd (GPL-3.0-or-later). Reserve extra headroom for caches only.
+// IS_SHORT also governs live effects (including RR), whose quality policy must not change.
+static TRIM_EARLY: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn adaptive_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_VRAM_ADAPTIVE"))
+}
+
+// Sample the active generator on the frame thread. The upload worker must not load a vendor
+// API or poll game state while holding the texture books.
+static FG_RESERVE: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn fg_reserve() -> bool {
+    FG_RESERVE.load(Relaxed)
+}
+
+pub(super) fn trim_short(was: bool, used: u64, room: u64, fg: bool, adaptive: bool) -> bool {
+    let margin = if fg { 1024 << 20 } else { SHORT };
+    let hysteresis = if adaptive && was { 256 << 20 } else { 0 };
+    room.saturating_sub(used) < margin + hysteresis
+}
+
 /// Until when it counts as short whatever Windows says, for memory was refused ([`again`]).
 static REFUSED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Only frame-end polling shares a sample. Allocations and diagnostics still ask DXGI directly.
+#[derive(Default)]
+struct LookCache {
+    sample: Mutex<Option<(Instant, u64, u64)>>,
+    invalid: AtomicBool,
+}
+
+static LOOK_CACHE: LookCache = LookCache { sample: Mutex::new(None), invalid: AtomicBool::new(false) };
+
+impl LookCache {
+    fn poll(&self, now: Instant, enabled: bool, query: impl FnOnce() -> Option<[u64; 2]>) -> Option<[u64; 2]> {
+        if !enabled {
+            return query();
+        }
+        let mut sample = self.sample.lock().unwrap_or_else(PoisonError::into_inner);
+        // Clear before querying so a refusal racing DXGI still forces another poll next frame.
+        if !self.invalid.swap(false, Relaxed)
+            && let Some((at, used, budget)) = *sample
+            && now.duration_since(at) < Duration::from_millis(50)
+        {
+            return Some([used, budget]);
+        }
+        let memory = query();
+        *sample = memory.map(|[used, budget]| (now, used, budget));
+        memory
+    }
+
+    fn invalidate(&self) {
+        // An allocator holding its own lock must never wait for a driver query.
+        self.invalid.store(true, Relaxed);
+    }
+}
+
+pub(super) fn invalidate_look_cache() {
+    LOOK_CACHE.invalidate();
+}
+
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
+    static CACHE: OnceLock<bool> = OnceLock::new();
+    let cache = *CACHE.get_or_init(|| super::dlss_inputs::says("LARP_PC_CARD_POLL_CACHE"));
+    // Apply changes to the player's limit and run the pressure and RR policies every frame, even on a cache hit.
+    let memory = LOOK_CACHE.poll(Instant::now(), cache, || memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)).map(limited);
     let refused = REFUSED.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|until| Instant::now() < until);
-    let memory = memory_used();
-    let short = refused || memory.is_some_and(|[used, room]| used + SHORT > room);
+    let short = refused || memory.is_some_and(|[used, room]| room.saturating_sub(used) < SHORT);
+    static RAISE: OnceLock<bool> = OnceLock::new();
+    let fg = *RAISE.get_or_init(|| super::dlss_inputs::says("LARP_PC_FG_VRAM_RESERVE"))
+        && super::generate::wanted().is_ok_and(|count| count != 0);
+    FG_RESERVE.store(fg, Relaxed);
+    let early = memory.is_some_and(|[used, room]| trim_short(TRIM_EARLY.load(Relaxed), used, room, fg, adaptive_trim()));
+    TRIM_EARLY.store(early, Relaxed);
     IS_SHORT.store(short, Relaxed);
     super::rr::has_room(memory.map_or(0, |[_, room]| room), short);
 }
@@ -121,13 +194,17 @@ pub(super) fn again<T>(mut make: impl FnMut() -> windows::core::Result<T>, give:
     let first = make();
     let Err(why) = &first else { return first };
     let on = || *ON.get_or_init(|| !std::env::var("LARP_COMMIT_GIVE_BACK").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")));
-    if !NONE.contains(&(why.code().0 as u32)) || !on() {
+    if !NONE.contains(&(why.code().0 as u32)) {
+        return first;
+    }
+    invalidate_look_cache();
+    if !on() {
         return first;
     }
     *REFUSED.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now() + KEPT);
     IS_SHORT.store(true, Relaxed);
     give();
-    let second = make();
+    let second = make().inspect_err(|_| invalidate_look_cache());
     if SAID.fetch_add(1, Relaxed) < 8 {
         let memory = memory().map_or(String::new(), |memory| format!("; {}", memory_line(memory)));
         tracing::warn!("PC renderer: memory was refused ({why}); tried once more: {}{memory}", if second.is_ok() { "there" } else { "refused again" });
@@ -146,7 +223,7 @@ const KEPT: Duration = Duration::from_secs(5);
 /// Whether memory nothing has been in since then goes back to the card. (By the clock and not by frames alone: those are longest when there is not
 /// enough memory.)
 pub(super) fn is_done_with(since: Instant) -> bool {
-    short() || since.elapsed() >= KEPT
+    short() || TRIM_EARLY.load(Relaxed) || since.elapsed() >= KEPT
 }
 
 /// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
@@ -174,7 +251,9 @@ pub(super) fn groups() -> Option<[[u64; 2]; 2]> {
 
 /// The same in a few words, for the log.
 pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
-    format!("{} of {} MiB on the card, {} beside it", used >> 20, room >> 20, beside >> 20)
+    let strayed = super::strayed::bytes();
+    let moved = if strayed < super::strayed::WORTH_A_WORD { String::new() } else { format!(" ({} MiB of the card's moved out by Windows)", strayed >> 20) };
+    format!("{} of {} MiB on the card, {} beside it{moved}", used >> 20, room >> 20, beside >> 20)
 }
 
 /// What this process has of one kind of memory, and what Windows gives it.
@@ -345,6 +424,107 @@ pub(super) fn make() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cvv::probe::{order, tests::adapter};
+
+    #[test]
+    fn automatic_selection_prefers_discrete_cards_then_more_vram() {
+        const GIB: usize = 1 << 30;
+        let rtx = adapter("NVIDIA GeForce RTX 3080", 0x10de, 10 * GIB, 16 * GIB, 1);
+        let b580 = adapter("Intel(R) Arc(TM) B580 Graphics", 0x8086, 12 * GIB, 32 * GIB, 2);
+        let a380 = adapter("Intel Arc A380", 0x8086, 6 * GIB, 32 * GIB, 3);
+        let rx = adapter("AMD Radeon RX 6600", 0x1002, 8 * GIB, 16 * GIB, 4);
+        for gib in [2, 4] {
+            let igpu = adapter("Intel(R) Arc(TM) Graphics", 0x8086, gib * GIB, 8 * GIB, 5);
+            assert_eq!(order(&[igpu, rtx], None, None).unwrap(), [1, 0]);
+            assert_eq!(order(&[igpu, b580], None, None).unwrap(), [1, 0]);
+            assert_eq!(order(&[igpu, rx, rtx, b580, a380], None, None).unwrap(), [3, 2, 1, 4, 0]);
+        }
+        // A large UMA reservation can exceed a discrete card's own memory.
+        for (vendor, name) in [
+            (0x1002, "AMD Radeon(TM) Graphics"), (0x1002, "AMD Radeon 780M Graphics"),
+            (0x8086, "Intel(R) Arc(TM) Graphics"), (0x8086, "Intel UHD Graphics"), (0x8086, "Intel Iris Xe Graphics"),
+        ] {
+            let apu = adapter(name, vendor, 8 * GIB, 8 * GIB, 6);
+            assert_eq!(order(&[apu, a380], None, None).unwrap(), [1, 0], "{name}");
+        }
+        let unnamed = adapter("Intel Graphics", 0x8086, 4 * GIB, 16 * GIB, 7);
+        let discrete = adapter("NVIDIA", 0x10de, 4 * GIB, 16 * GIB, 8);
+        assert_eq!(order(&[unnamed, discrete], None, None).unwrap(), [1, 0]);
+        assert_eq!(order(&[rtx, rtx, discrete], None, None).unwrap(), [0, 1, 2]);
+    }
+
+    #[test]
+    fn explicit_adapter_numbers_and_pinned_luids_bypass_automatic_ranking() {
+        let cards = [
+            adapter("Radeon RX 6600", 0x1002, 8 << 30, 0, 1),
+            adapter("Intel Arc Graphics", 0x8086, 4 << 30, 8 << 30, 2),
+            adapter("RTX 3080", 0x10de, 10 << 30, 0, 3),
+        ];
+        let which = cvv::probe::options("adapter = #1", None, Some("#2")).adapter;
+        assert_eq!(order(&cards, None, None).unwrap(), [2, 0, 1]);
+        assert_eq!(order(&cards, which, None).unwrap(), [1, 0, 2]);
+        assert_eq!(order(&cards, which, Some(1)).unwrap(), [0]);
+        assert_eq!(order(&cards, None, Some(2)).unwrap(), [1]);
+        assert!(order(&cards, which, Some(4)).is_err());
+    }
+
+    #[test]
+    fn amds_cards_are_told_apart() {
+        let of = |device| Radeon::of(0x1002, device);
+        assert_eq!([0x73df, 0x73ff, 0x73ef].map(of), [Some(Radeon::Rdna2); 3]);
+        assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
+        assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
+        assert_eq!(Radeon::of(0x10de, 0x73df), None);
+    }
+
+    #[test]
+    fn frame_generation_and_hysteresis_only_raise_the_cache_margin() {
+        let short = |free, fg, was, adaptive| trim_short(was, 7 << 30, (7u64 << 30) + (free << 20), fg, adaptive);
+        assert!(!short(768u64, false, false, true));
+        assert!(short(768, true, false, true));
+        assert!(!short(1024, true, false, true));
+        assert!(short(1024, true, true, true));
+        assert!(!short(1280, true, true, true));
+        assert!(!short(768, false, true, false));
+        assert!(trim_short(false, u64::MAX, 1, false, true));
+    }
+
+    #[test]
+    fn frame_polls_reuse_a_sample_for_fifty_ms_without_extending_its_lifetime() {
+        let cache = LookCache::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        assert_eq!(cache.poll(at(0), true, || Some([1, 8])), Some([1, 8]));
+        assert_eq!(cache.poll(at(49), true, || panic!("queried early")), Some([1, 8]));
+        assert_eq!(cache.poll(at(50), true, || Some([2, 9])), Some([2, 9]));
+        assert_eq!(cache.poll(at(101), true, || None), None);
+        assert_eq!(cache.poll(at(102), true, || Some([3, 7])), Some([3, 7]));
+    }
+
+    #[test]
+    fn a_refusal_invalidates_even_an_in_flight_frame_poll() {
+        let cache = LookCache::default();
+        let now = Instant::now();
+        assert_eq!(cache.poll(now, true, || Some([1, 8])), Some([1, 8]));
+        cache.invalidate();
+        let second = cache.poll(now, true, || {
+            cache.invalidate();
+            Some([2, 8])
+        });
+        assert_eq!(second, Some([2, 8]));
+        assert_eq!(cache.poll(now, true, || Some([3, 8])), Some([3, 8]));
+        assert_eq!(cache.poll(now, true, || panic!("already refreshed")), Some([3, 8]));
+    }
+
+    #[test]
+    fn frame_poll_rollback_queries_every_frame() {
+        let cache = LookCache::default();
+        let now = Instant::now();
+        let enabled = super::super::dlss_inputs::unless_off(Some("0"));
+        for used in 1..=3 {
+            assert_eq!(cache.poll(now, enabled, || Some([used, 8])), Some([used, 8]));
+        }
+    }
 
     #[test]
     fn memory_that_is_refused_is_asked_for_once_more() {
@@ -369,15 +549,6 @@ mod tests {
         assert_eq!(of(&[("large", 16), ("in the processor", 0), ("small", 8), ("large", 16)]), [0, 2]);
         assert_eq!(of(&[("in the processor", 0)]), [0]);
         assert!(of(&[]).is_empty());
-    }
-
-    #[test]
-    fn amds_cards_are_told_apart() {
-        let of = |device| Radeon::of(0x1002, device);
-        assert_eq!([0x73df, 0x73ff, 0x73ef].map(of), [Some(Radeon::Rdna2); 3]);
-        assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
-        assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
-        assert_eq!(Radeon::of(0x10de, 0x73df), None);
     }
 
     #[test]

@@ -35,3 +35,11 @@ extern "system" fn begin() -> usize {
     let large = unsafe { larp_core::large_pages::init(mi_manage_os_memory) };
     tequila_pc::start::begin(large)
 }
+
+/// For a mod that keeps something of its own beside the story's saves: `listener` hears which one the game loaded (1) and which one it wrote (2), with the
+/// slot, its version and two numbers of the hash of the story's data (`tequila_pc::system::story_events`). `mode` 1 registers it, 0 takes it back, which it
+/// has to do before it is unloaded. Answers 1 when that is done.
+#[unsafe(no_mangle)]
+pub extern "system" fn tequila_story_subscribe_v1(listener: Option<tequila_pc::system::story_events::Listener>, mode: u32) -> u32 {
+    tequila_pc::system::story_events::subscribe(listener, mode)
+}

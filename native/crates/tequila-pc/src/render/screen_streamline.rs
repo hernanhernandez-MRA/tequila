@@ -16,7 +16,7 @@
 //! The rules are those of Tequila's `crates/larp-gpu/src/dlssfg.rs` and `slfg.rs` (GPL-3.0-or-later).
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
-use super::super::dlss_inputs::says;
+use super::super::dlss_inputs::{says, screen_opt2};
 use super::super::generate::{Generator, Inputs, MOST, View};
 use super::super::streamline::{Constants, Extent, Recovery, Tag, Tags};
 use super::generated::copy_all;
@@ -26,8 +26,10 @@ use super::*;
 const ENOUGH: u32 = 8;
 /// So many presents behind the last one with DLSS's pictures the card is through with all of them.
 const THROUGH: u32 = 2 * IN_THE_AIR as u32;
-/// So many frames have to come with everything, one after the other, until pictures are made again: in a film or a game of cards they come with and without
-/// it in turn, and Streamline was told something else at each.
+// Adapted from larp-more-better v0.9.0, GPL-3.0-or-later
+// Nerr 783b267 (Skodar): the fourth consecutive successfully tagged frame can enable DLSS-G.
+const READY: u8 = 4;
+/// Legacy delay after a missing picture with LARP_PC_FG_SAFE_RESUME=0.
 const WAITS: u32 = 2;
 /// How often the log hears how it goes.
 const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
@@ -71,7 +73,7 @@ impl Why {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Does {
     Makes,
-    /// They are turned off, for the next present to turn them on again.
+    /// Explicitly turn them off on focus recovery or after a stall.
     Anew,
     Alone(Why),
 }
@@ -99,6 +101,9 @@ struct Flow {
     frees: u32,
     /// The camera of the frame before, if pictures can be made between it and the next.
     earlier: Option<View>,
+    /// Completed, accepted frames of the same render and motion sizes. A swap-chain resize replaces Flow itself.
+    ready_frames: u8,
+    sizes: Option<[[u32; 2]; 2]>,
     pace: generate::Pace,
     recovery: Recovery,
     /// So many frames with everything are still shown alone.
@@ -114,6 +119,21 @@ struct Flow {
 }
 
 impl Flow {
+    /// Take the streak out of the flow until the present succeeds. An abandoned list breaks it too.
+    fn start(&mut self, seen: Seen, sizes: Option<[[u32; 2]; 2]>, reset: bool, eligible: bool, safe: bool) -> Turn {
+        let mut does = self.decides(seen);
+        let previous = std::mem::take(&mut self.ready_frames);
+        let earlier = self.earlier.take();
+        let resized = std::mem::replace(&mut self.sizes, sizes) != sizes;
+        let restart = reset || seen.regained || does == Does::Anew || safe && resized;
+        let previous = if restart { 0 } else { previous };
+        let earlier = earlier.filter(|_| !restart && (!safe || previous == READY));
+        if sizes.is_some() && !eligible {
+            does = Does::Alone(Why::Waits);
+        }
+        Turn { number: 0, count: seen.count, does, frame: None, earlier, previous: eligible.then_some(previous), tagged: false }
+    }
+
     fn decides(&mut self, of: Seen) -> Does {
         let anew = std::mem::take(&mut self.anew) || of.regained;
         let alone = match of {
@@ -145,7 +165,7 @@ impl Flow {
 
     /// A present is over, and Streamline `refused` something of it or not. True: it does so all the time.
     fn ends(&mut self, refused: bool) -> bool {
-        self.refusals = if refused { self.refusals + 1 } else { 0 };
+        self.refusals = if refused { self.refusals.saturating_add(1) } else { 0 };
         self.refusals == ENOUGH
     }
 
@@ -189,6 +209,7 @@ impl Tally {
 
 /// What goes with the window's buffers while they are Streamline's. (It goes before they do: DLSS's pictures have to be off by then.)
 pub(super) struct Through {
+    pub(super) panels: Panels,
     /// What the window shows, without what lies over the picture. There since Streamline was first told of a frame.
     bare: Option<ID3D12Resource>,
     /// Where its view lies.
@@ -196,6 +217,75 @@ pub(super) struct Through {
     /// The engine's picture in a texture of ours, for Frame Warp to turn.
     own: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     flow: Flow,
+}
+
+/// Publish a complete set at a time. A menu can be much larger than the initial
+/// upload page. While the driver allocates it, keep presenting the last complete
+/// set. Always publish the pending set before asking the painter for another.
+#[derive(Default)]
+pub(super) struct Panels {
+    pub(super) shown: Vec<Arc<Pane>>,
+    pending: Option<(Vec<Arc<Pane>>, Receiver<Uploaded>)>,
+}
+
+impl Panels {
+    /// Those that are shown now, for a present, in the memory `before` has.
+    fn lent(&self, mut before: Vec<Arc<Pane>>) -> Vec<Arc<Pane>> {
+        // An empty set needs no storage, even for the first lookup of the reuse option.
+        if self.shown.is_empty() || !screen_opt2() {
+            return self.shown.clone();
+        }
+        before.clear();
+        before.extend_from_slice(&self.shown);
+        before
+    }
+
+    pub(super) fn ready(
+        &mut self,
+        sheets: &mut Vec<Sheet>,
+        growth: &Growth,
+        done: u64,
+        painted: impl FnOnce() -> Vec<Arc<Pane>>,
+    ) -> Result<Vec<Arc<Pane>>, String> {
+        if self.pending.is_none() {
+            let panes = painted();
+            let mut missing = Vec::new();
+            for pane in &panes {
+                if sheets.iter().any(|s| s.holds(pane)) || missing.iter().any(|p| Arc::ptr_eq(p, pane)) {
+                    continue;
+                }
+                // Neither the displayed set nor an earlier member of the next one may be overwritten.
+                let spare = sheets.iter_mut().find(|s| {
+                    s.until <= done && s.texels >= pane.texels.len() && !self.shown.iter().chain(&panes).any(|p| s.holds(p))
+                });
+                if let Some(s) = spare {
+                    s.write(pane)?;
+                } else {
+                    missing.push(pane.clone());
+                }
+            }
+            if missing.is_empty() {
+                let before = std::mem::replace(&mut self.shown, panes);
+                return Ok(self.lent(before));
+            } else {
+                self.pending = Some((panes, Sheets::request(growth, missing)?));
+            }
+        }
+        if let Some((_, ready)) = &self.pending {
+            let made = match ready.try_recv() {
+                Ok(made) => made,
+                Err(mpsc::TryRecvError::Empty) => return Ok(self.shown.clone()),
+                Err(mpsc::TryRecvError::Disconnected) => Err("the panel upload thread stopped".into()),
+            };
+            let Some((panes, _)) = self.pending.take() else { return Ok(self.shown.clone()) };
+            let made = made?;
+            // Keep the previous set as spares for the next repaint, as well as every live list's sheets.
+            sheets.retain(|s| s.offset != 0 || s.until > done || self.shown.iter().chain(&panes).any(|p| s.holds(p)));
+            sheets.extend(made);
+            self.shown = panes;
+        }
+        Ok(self.shown.clone())
+    }
 }
 
 /// A present while DLSS's pictures are asked for.
@@ -207,9 +297,30 @@ pub(super) struct Turn {
     /// What pictures are made of, and the frame's camera; none: Streamline hears nothing of the frame.
     frame: Option<(Inputs, View)>,
     earlier: Option<View>,
+    /// None while settling or out of focus. Such frames still go through Frame Warp.
+    previous: Option<u8>,
+    /// Set only after both Streamline calls succeed.
+    tagged: bool,
 }
 
 impl Turn {
+    /// An eligible frame must have passed both calls, even when the longer warmup is disabled.
+    fn decide_after_tags(&mut self, safe: bool) {
+        if self.previous.is_some() && !self.tagged {
+            self.does = Does::Alone(Why::Refused);
+        } else if self.does == Does::Makes && (!self.tagged || safe && self.previous.is_none_or(|n| n < READY - 1)) {
+            self.does = Does::Alone(Why::Waits);
+        }
+    }
+
+    fn ready_frames(&self, well: bool) -> u8 {
+        if well && self.tagged && self.does != Does::Alone(Why::Refused) {
+            self.previous.map_or(0, |n| n.saturating_add(1).min(READY))
+        } else {
+            0
+        }
+    }
+
     /// Streamline is to hear of the frame.
     pub(super) fn tells(&self) -> bool {
         self.frame.is_some()
@@ -217,8 +328,16 @@ impl Turn {
 
     /// DLSS's pictures are shown with it.
     pub(super) fn makes(&self) -> bool {
-        self.does == Does::Makes
+        self.tagged && self.does == Does::Makes
     }
+}
+
+/// Don't tag textures against stale constants. A failed HUD-less draw also breaks the streak.
+fn tag_frame(constants: bool, tag: impl FnOnce() -> Result<bool, String>) -> Result<(), String> {
+    if !constants {
+        return Err("the camera".into());
+    }
+    if tag()? { Ok(()) } else { Err("what the pictures are made of".into()) }
 }
 
 /// The list that shows a frame, and what is to be shown.
@@ -240,10 +359,29 @@ pub(super) struct Record<'a> {
     /// The interface is not in the picture.
     pub(super) apart: bool,
     pub(super) keeps: &'a mut warp::Keeps,
+    pub(super) holds: &'a mut Holds,
 }
 
 fn part([left, top]: [u32; 2], [width, height]: [u32; 2]) -> Extent {
     Extent { top, left, width, height }
+}
+
+/// Tag matching SDR backbuffers directly as DLSS-G HUDless to avoid an extra full-resolution copy.
+/// Set `LARP_PC_DLSSG_DIRECT_HUDLESS=0` to force the legacy intermediate copy.
+fn direct_hudless() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_DLSSG_DIRECT_HUDLESS"))
+}
+
+/// Streamline sees the resource's native format, not the format of the SRV the window draws from.
+fn matches_window(desc: D3D12_RESOURCE_DESC, format: DXGI_FORMAT, size: [u32; 2], canvas: Canvas, wanted: Wanted) -> bool {
+    matches!(format, DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM)
+        && canvas.at == [0, 0] && canvas.picture == size && canvas.size == size
+        && wanted.exposure == 0.0 && wanted.warmth == 0.0 && wanted.lift == 0.0
+        && desc.Format == format && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Width == u64::from(size[0]) && desc.Height == size[1]
+        && desc.DepthOrArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
 }
 
 /// Whether nothing is made under our menus. (They are part of the window's buffer: between two pictures of one that scrolls the words would be smeared.)
@@ -273,12 +411,13 @@ impl Through {
     /// `view`: a place for one in the heap of the window's.
     pub(super) fn new(view: D3D12_CPU_DESCRIPTOR_HANDLE) -> Through {
         streamline::window_is(true);
-        Through { bare: None, view, own: None, flow: Flow { waits: 1, ..Flow::default() } }
+        Through { panels: Panels::default(), bare: None, view, own: None, flow: Flow { waits: 1, ..Flow::default() } }
     }
 
     /// The buffers are about to be others, and the card is through with all of it.
     pub(super) fn changes(&mut self) {
         streamline::resizing();
+        self.panels = Panels::default();
         (self.bare, self.own) = (None, None);
         // (The next present is told no more than that. It has nothing before it.)
         self.flow = Flow { asked: self.flow.asked, frees: self.flow.frees, waits: 1, ..Flow::default() };
@@ -313,24 +452,25 @@ impl Through {
         let (_, stalled) = self.flow.pace.frame(Instant::now());
         let front = in_front(window);
         let regained = self.flow.recovery.focus(front);
-        // (Whatever ends this early leaves the next frame without one before it.)
-        let earlier = self.flow.earlier.take().filter(|_| !stalled && !regained);
+        let safe = streamline::safe_resume();
         let count = generate::wanted_by(request).unwrap_or(0);
         let menu = rests_under_menus() && crate::panels::open();
         let taken = count > 0 && !looked && !menu;
         // (Frame Warp takes what is left. If it is off, nobody is to find it behind a later frame.)
-        let kept = if taken || !warp::wanted() { generate::take() } else { None };
+        let (kept, dropped) = if taken || !warp::wanted() { generate::take_for_streamline() } else { (None, false) };
         let frame = kept.filter(|k| taken && k.moves).and_then(|k| k.view.map(|view| (k, view)));
-        let mut does = self.flow.decides(Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, regained });
+        let seen = Seen { count, looked, menu, whole: frame.is_some(), numbered: number != 0, regained };
+        let frame = frame.filter(|_| number != 0);
+        let sizes = frame.as_ref().map(|(k, _)| [k.said.render, k.said.vectors_size]);
+        let reset = stalled || safe && (dropped || frame.as_ref().is_some_and(|(k, _)| k.said.reset));
         // Darner 772a180 (GPL-3.0-or-later). Still draw and warp the real frame, but leave Streamline untagged until the world settles.
-        if frame.is_some() && number != 0 && !streamline::settled(front) {
-            does = Does::Alone(Why::Waits);
-        }
-        if does == Does::Alone(Why::NoNumber) {
+        let eligible = frame.is_some() && streamline::settled(front) && (!safe || front);
+        let turn = self.flow.start(seen, sizes, reset, eligible, safe);
+        if turn.does == Does::Alone(Why::NoNumber) {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!("frame generation: a frame has no number of Reflex's: Streamline makes nothing of such ones"));
         }
-        Turn { number, count, does, frame: frame.filter(|_| number != 0), earlier }
+        Turn { number, frame, ..turn }
     }
 
     /// Tells Streamline of a frame that [`Turn::tells`], in the list that shows it, before the window's buffer is drawn into. What is shown in the place of
@@ -340,7 +480,7 @@ impl Through {
     /// As [`Pass::draw`].
     pub(super) unsafe fn records(&mut self, turn: &mut Turn, with: Record) -> Option<ID3D12Resource> {
         let (inputs, view) = turn.frame.as_ref()?;
-        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps } = with;
+        let Record { device, list, n, pass, warp, picture, size, canvas, format, white, apart, keeps, holds } = with;
         let reset = inputs.said.reset || turn.earlier.is_none();
         // The picture is turned before others are made of it, and Streamline is told how. (With black beside it nobody has said what part of the window such
         // a field is of.)
@@ -359,22 +499,29 @@ impl Through {
             warp.before_generated(device, list, turned, inputs, view, reset, apart, keeps)
         });
         let picture = Part { texture: own.as_ref().unwrap_or(picture.texture), ..picture };
-        if turn.does == Does::Alone(Why::Waits) && !streamline::ready_for_tags() {
-            keeps.push(Box::new((inputs.copies.clone(), own.clone())));
+        if turn.previous.is_none() {
+            holds.inputs(keeps, &inputs.copies, own.as_ref());
             return own;
         }
-        let told: Result<(), String> = self.bare(device, canvas.size, format).and_then(|bare| {
-            if !streamline::set_constants(turn.number, &Constants::of(&inputs.said, view, turn.earlier.as_ref().filter(|_| !reset))) {
-                return Err("the camera".into());
-            }
+        // After tagging, Pass::draw only samples the direct picture as an SRV in COMMON.
+        // State::show writes the back buffer and presents on the engine queue before any of
+        // these textures can be written again. The flight retains them through submission.
+        let direct = direct_hudless() && apart && own.is_none() && !picture.bright && white == 0.0 && picture.format == format
+            // SAFETY: the caller keeps the picture alive for the list.
+            && matches_window(unsafe { picture.texture.GetDesc() }, format, size, canvas, (pass.wanted)());
+        let hudless = if direct { Ok(picture.texture.clone()) } else { self.bare(device, canvas.size, format) };
+        let told: Result<(), String> = hudless.and_then(|bare| {
+            let set = streamline::set_constants(turn.number, &Constants::of(&inputs.said, view, turn.earlier.as_ref().filter(|_| !reset)));
             // SAFETY: as above.
-            unsafe {
+            tag_frame(set, || unsafe {
                 // (Drawn as the window's buffer is, so that the two differ in nothing but what lies over the picture.)
-                barrier(list, &bare, Use::Home, Use::Target);
-                let laid = Laid { under: picture, over: None, white, shines: None };
-                let drawn = pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid);
-                barrier(list, &bare, Use::Target, Use::Home);
-                drawn?;
+                if !direct {
+                    barrier(list, &bare, Use::Home, Use::Target);
+                    let laid = Laid { under: picture, over: None, white, shines: None };
+                    let drawn = pass.draw(device, list, (n + IN_THE_AIR) as u32, self.view, canvas, size, format, &laid);
+                    barrier(list, &bare, Use::Target, Use::Home);
+                    drawn?;
+                }
                 let copies = &inputs.copies;
                 let within = part(canvas.at, canvas.picture);
                 let tags = Tags {
@@ -382,21 +529,26 @@ impl Through {
                     vectors: Tag { texture: &copies.vectors, extent: part([0; 2], inputs.said.vectors_size) },
                     hudless: Some(Tag { texture: &bare, extent: within }),
                     distortion: field.as_ref().map(|field| Tag { texture: &field.texture, extent: part([0; 2], field.size) }),
-                    window: (canvas.picture != canvas.size).then_some(within),
+                    window: Some(within),
                 };
                 let told = streamline::tag(turn.number, list, &tags);
-                keeps.push(Box::new((copies.clone(), bare.clone())));
-                if told { Ok(()) } else { Err("what the pictures are made of".into()) }
-            }
+                hold(&mut holds.bare, keeps, bare);
+                if direct && told {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| tracing::info!("frame generation: Streamline accepted a direct HUD-less picture"));
+                }
+                Ok(told)
+            })
         });
-        keeps.push(Box::new(own.clone()));
+        // Frame Warp can already have recorded reads when HUD-less setup or constants fail.
+        holds.inputs(keeps, &inputs.copies, own.as_ref());
+        turn.tagged = told.is_ok();
         if let Err(what) = told {
             tracing::debug!("frame generation: Streamline does not take {what} of frame {}", turn.number);
             if field.is_some() {
                 // (It may be the field: the next goes without.)
                 warp.refuses(size);
             }
-            turn.does = Does::Alone(Why::Refused);
         }
         own
     }
@@ -406,8 +558,11 @@ impl Through {
         let Some(turn) = turn else {
             streamline::dlssg(false, 1);
             self.flow.waits = 0;
+            self.flow.ready_frames = 0;
+            self.flow.earlier = None;
             return;
         };
+        turn.decide_after_tags(streamline::safe_resume());
         let taken = match turn.does {
             Does::Makes => {
                 let count = streamline::dlssg(true, turn.count);
@@ -426,10 +581,7 @@ impl Through {
                 tracing::info!("frame generation: DLSS's pictures are turned on anew{}", if taken { "" } else { ": refused" });
                 taken
             }
-            Does::Alone(_) => {
-                streamline::dlssg(false, turn.count.max(1));
-                true
-            }
+            Does::Alone(_) => streamline::dlssg(false, turn.count.max(1)).is_some(),
         };
         if !taken {
             turn.does = Does::Alone(Why::Refused);
@@ -448,14 +600,18 @@ impl Through {
         if self.flow.ends(refused || !well) {
             streamline::leave(&format!("{ENOUGH} frames in a row were {}", if well { "refused" } else { "not shown" }));
         }
+        // Populate the capability cache after the first present even if generation is off.
+        // Query at most once per present, as the call also consumes the frame count.
+        let makes = well && turn.as_ref().is_some_and(Turn::makes);
+        let state = if well && (makes || streamline::dlssg_vsync_supported().is_none()) { streamline::dlssg_state() } else { None };
         let Some(turn) = turn else {
             if well {
                 streamline::presented(false);
             }
             return 0;
         };
-        let (now, makes) = (Instant::now(), turn.makes() && well);
-        let state = if makes { streamline::dlssg_state() } else { None };
+        let now = Instant::now();
+        self.flow.ready_frames = turn.ready_frames(well);
         let (status, shown) = state.map_or((u32::MAX, 1), |(status, shown, _)| (status, shown));
         if well {
             streamline::presented(makes && status == 0);
@@ -526,9 +682,9 @@ impl Drop for Through {
     fn drop(&mut self) {
         // (The card is through with every present: [`State::settle`].)
         streamline::resizing();
-        if !self.flow.asked || !streamline::active() {
-            streamline::free();
-        }
+        // Chain::retire can run before the new request reaches asked(). This chain
+        // will never present again, so its delayed release cannot run either.
+        streamline::free();
         streamline::window_is(false);
     }
 }
@@ -538,6 +694,211 @@ mod tests {
     use super::*;
 
     const WHOLE: Seen = Seen { count: 3, looked: false, menu: false, whole: true, numbered: true, regained: false };
+    const SIZES: [[u32; 2]; 2] = [[1280, 720], [1920, 1080]];
+    const WAIT: Does = Does::Alone(Why::Waits);
+
+    // Exercise the same split between recording, setting options and presenting without loading the DLL.
+    fn finish(flow: &mut Flow, mut turn: Turn, constants: bool, tags: bool, well: bool) -> Does {
+        if turn.previous.is_some() {
+            turn.tagged = tag_frame(constants, || {
+                assert!(constants, "never call tag after a failed camera update");
+                Ok(tags)
+            }).is_ok();
+        }
+        turn.decide_after_tags(true);
+        flow.ready_frames = turn.ready_frames(well);
+        if turn.makes() && well {
+            flow.earlier = Some(generate::tests::view_at(3.0));
+        }
+        turn.does
+    }
+
+    fn valid(flow: &mut Flow) -> Does {
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        finish(flow, turn, true, true, true)
+    }
+
+    fn warm_up(flow: &mut Flow) {
+        for expected in [WAIT, WAIT, WAIT, Does::Makes] {
+            let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+            assert!(turn.earlier.is_none(), "even the first enabled frame must set reset");
+            assert_eq!(finish(flow, turn, true, true, true), expected);
+        }
+        let next = flow.start(WHOLE, Some(SIZES), false, true, true);
+        assert!(next.earlier.is_some());
+        assert_eq!(finish(flow, next, true, true, true), Does::Makes);
+    }
+
+    #[test]
+    fn a_slow_panel_upload_never_blocks_streamline_or_drops_a_painted_set() {
+        let Some(gpu) = super::super::super::testgpu::Gpu::get() else { return };
+        let mut slots = PanelSlots::default();
+        let mut sheets = Sheets::default();
+        slots.prewarm(&gpu.device, &mut sheets).unwrap();
+        let mut panels = Panels::default();
+        // Hold the allocation request indefinitely on the test thread.
+        let (growth, jobs) = mpsc::channel();
+        let hud = Arc::new(Pane { size: [64, 32], at: [0; 2], texels: vec![0xff00_ff00; 64 * 32] });
+        let menu = Arc::new(Pane { size: [320, 180], at: [0; 2], texels: vec![0x8000_0080; 320 * 180] });
+        let shown = panels.ready(&mut sheets.all, &growth, 0, || vec![hud.clone()]).unwrap();
+        assert!(Arc::ptr_eq(&shown[0], &hud));
+        let at = Sheet::of(&mut sheets, &gpu.device, &hud, 0).unwrap();
+        // SAFETY: one live upload page with the sheet behind all the CBVs.
+        assert_eq!(at, unsafe { slots.pages[0].0.GetGPUVirtualAddress() } + SHEET_OFFSET as u64);
+        sheets.all[0].until = 1;
+        let shown = panels.ready(&mut sheets.all, &growth, 0, || vec![menu.clone(), hud.clone()]).unwrap();
+        assert_eq!(shown.len(), 1);
+        let (requested, send) = jobs.try_recv().unwrap();
+        assert_eq!(requested.len(), 1);
+        assert!(Arc::ptr_eq(&requested[0], &menu));
+        for _ in 0..100 {
+            let shown = panels.ready(&mut sheets.all, &growth, 1, || unreachable!()).unwrap();
+            assert_eq!(shown.len(), 1);
+            assert!(Arc::ptr_eq(&shown[0], &hud));
+        }
+        let made = Sheets::request(sheets.growth.as_ref().unwrap(), requested).unwrap().recv().unwrap();
+        send.send(made).unwrap();
+        let shown = panels.ready(&mut sheets.all, &growth, 1, || unreachable!()).unwrap();
+        assert_eq!(shown.len(), 2);
+        assert!(Arc::ptr_eq(&shown[0], &menu) && Arc::ptr_eq(&shown[1], &hud));
+        assert!(shown.iter().all(|p| sheets.all.iter().any(|s| s.holds(p))));
+        assert!(panels.ready(&mut sheets.all, &growth, 1, Vec::new).unwrap().is_empty());
+        assert!(jobs.try_recv().is_err());
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn four_accepted_frames_after_every_interruption() {
+        let mut flow = Flow::default();
+        warm_up(&mut flow);
+        for (seen, why) in [
+            (Seen { count: 0, ..WHOLE }, Why::Rests),
+            (Seen { menu: true, ..WHOLE }, Why::Menu),
+            (Seen { looked: true, ..WHOLE }, Why::Looked),
+            (Seen { whole: false, ..WHOLE }, Why::Nothing),
+            (Seen { numbered: false, ..WHOLE }, Why::NoNumber),
+        ] {
+            let turn = flow.start(seen, None, false, false, true);
+            assert_eq!(finish(&mut flow, turn, true, true, true), Does::Alone(why));
+            assert_eq!(flow.ready_frames, 0);
+            warm_up(&mut flow);
+        }
+        for _ in 0..100_000 {
+            assert_eq!(valid(&mut flow), Does::Makes);
+        }
+        assert_eq!(flow.ready_frames, READY);
+    }
+
+    #[test]
+    fn untagged_settle_frames_and_abandoned_lists_never_count() {
+        let mut flow = Flow::default();
+        for _ in 0..20 {
+            let turn = flow.start(WHOLE, Some(SIZES), false, false, true);
+            assert_eq!(finish(&mut flow, turn, true, true, true), WAIT);
+            assert_eq!(flow.ready_frames, 0);
+        }
+        warm_up(&mut flow);
+        let _abandoned = flow.start(WHOLE, Some(SIZES), false, true, true);
+        warm_up(&mut flow);
+        let mut skipped = flow.start(WHOLE, Some(SIZES), false, true, true);
+        skipped.decide_after_tags(true);
+        assert_eq!(skipped.does, Does::Alone(Why::Refused));
+        assert!(!skipped.makes());
+        warm_up(&mut flow);
+    }
+
+    #[test]
+    fn focus_stalls_and_input_resizes_start_a_fresh_streak() {
+        let mut flow = Flow::default();
+        warm_up(&mut flow);
+        for (regained, reset, sizes) in [
+            (true, false, SIZES),
+            (false, true, SIZES),
+            (false, false, [[960, 540], SIZES[1]]),
+            (false, false, [SIZES[0], [1280, 720]]),
+        ] {
+            let turn = flow.start(Seen { regained, ..WHOLE }, Some(sizes), reset, true, true);
+            assert!(turn.earlier.is_none());
+            assert_eq!(finish(&mut flow, turn, true, true, true), if regained { Does::Anew } else { WAIT });
+            assert_eq!(flow.ready_frames, 1);
+            for expected in [WAIT, WAIT, Does::Makes] {
+                let turn = flow.start(WHOLE, Some(sizes), false, true, true);
+                assert!(turn.earlier.is_none());
+                assert_eq!(finish(&mut flow, turn, true, true, true), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_refused_camera_or_tag_breaks_warmup_and_active_generation() {
+        assert!(tag_frame(true, || Err("draw failed".into())).is_err());
+        for accepted in [0, 1, 3, 4, 7] {
+            for (constants, tags) in [(false, true), (true, false), (false, false)] {
+                let mut flow = Flow::default();
+                for _ in 0..accepted {
+                    valid(&mut flow);
+                }
+                let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+                assert_eq!(finish(&mut flow, turn, constants, tags, true), Does::Alone(Why::Refused));
+                assert_eq!(flow.ready_frames, 0);
+                warm_up(&mut flow);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_present_or_options_call_loses_the_streak() {
+        let mut flow = Flow::default();
+        for _ in 0..3 {
+            valid(&mut flow);
+        }
+        let turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        finish(&mut flow, turn, true, true, false);
+        warm_up(&mut flow);
+        let mut turn = flow.start(WHOLE, Some(SIZES), false, true, true);
+        turn.tagged = true;
+        turn.does = Does::Alone(Why::Refused);
+        assert_eq!(turn.ready_frames(true), 0);
+        warm_up(&mut flow);
+    }
+
+    #[test]
+    fn opting_out_keeps_the_old_delay_but_still_requires_tags() {
+        let mut flow = Flow::default();
+        flow.decides(Seen { whole: false, ..WHOLE });
+        for expected in [WAIT, WAIT, Does::Makes] {
+            let mut turn = flow.start(WHOLE, Some(SIZES), false, true, false);
+            turn.tagged = true;
+            turn.decide_after_tags(false);
+            assert_eq!(turn.does, expected);
+        }
+        let mut turn = flow.start(WHOLE, Some(SIZES), false, true, false);
+        turn.decide_after_tags(false);
+        assert_eq!(turn.does, Does::Alone(Why::Refused));
+    }
+
+    #[test]
+    fn direct_tag_requires_the_same_native_sdr_picture() {
+        let size = [1920, 1080];
+        let canvas = Canvas { size, picture: size, at: [0; 2] };
+        let wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: false };
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1920, Height: 1080, MipLevels: 1, DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Format: format, ..Default::default()
+        };
+        assert!(matches_window(desc, format, size, canvas, wanted));
+        for other in [DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM] {
+            let resource = D3D12_RESOURCE_DESC { Format: other, ..desc };
+            assert!(!matches_window(resource, format, size, canvas, wanted));
+            assert!(!matches_window(resource, other, size, canvas, wanted));
+        }
+        assert!(!matches_window(desc, format, size, Canvas { at: [0, 1], ..canvas }, wanted));
+        assert!(!matches_window(desc, format, size, Canvas { picture: [1920, 960], ..canvas }, wanted));
+        assert!(!matches_window(desc, format, size, canvas, Wanted { exposure: 1.0, ..wanted }));
+        assert!(!matches_window(desc, format, size, canvas, Wanted { warmth: -0.2, ..wanted }));
+        assert!(!matches_window(desc, format, size, canvas, Wanted { lift: 0.1, ..wanted }));
+    }
 
     #[test]
     fn a_frame_with_everything_has_pictures_and_any_other_is_shown_alone() {

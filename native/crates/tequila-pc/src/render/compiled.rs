@@ -8,23 +8,27 @@
 //!
 //! Both are written at their ends only, a blob before its entry. So what a run leaves that is killed is whole up to some entry, and what
 //! stands behind that one is cut off when the files are opened next. Of two entries with a name the later counts.
-use std::collections::{HashMap, HashSet};
+//! Concurrent pipeline index lookups adapted from Ememas07/tequila (GPL-3.0-or-later).
 use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY, UnmapViewOfFile};
 use windows::core::{Interface, w};
 
-use super::fast::Sum;
+use super::fast::{Map, Sum};
+use super::prepare::Access;
 use crate::system::{Patience, roomy};
 
 pub(super) const CODE: &str = "pipelines.bin";
@@ -36,6 +40,11 @@ pub(super) const HEAD: usize = 64;
 const ENTRY: usize = 48;
 /// Blobs that wait to be written, at the most. Whoever has one more waits.
 const WAITING: usize = 256;
+const FAST_WAITING: usize = 2048;
+const QUEUED_BYTES: usize = 64 << 20;
+const READ_ENTRIES: usize = 65_536;
+const BATCH_BYTES: usize = 4 << 20;
+const BATCH_ENTRIES: usize = 256;
 /// Others may read the files, not write them.
 const SHARE_READ: u32 = 1;
 
@@ -48,16 +57,148 @@ struct Place {
     sum: u64,
 }
 
+/// The validated prefix at startup. Both writer modes append beyond this view, even for replacements.
+struct Prefix {
+    view: MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+}
+
+// SAFETY: the view is read-only, the file denies other writers and only its owner unmaps it.
+unsafe impl Send for Prefix {}
+// SAFETY: all readers borrow the view and the writer never modifies the mapped bytes.
+unsafe impl Sync for Prefix {}
+
+impl Prefix {
+    fn map(code: &File, end: u64) -> windows::core::Result<Self> {
+        // SAFETY: after recovery the file is exactly `end` bytes long. Use the writer's handle
+        // so SHARE_READ can still exclude any other writer. The view retains the mapping.
+        unsafe {
+            let mapping = CreateFileMappingW(HANDLE(code.as_raw_handle()), None, PAGE_READONLY, 0, 0, None)?;
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, end as usize);
+            let error = view.Value.is_null().then(windows::core::Error::from_thread);
+            let _ = CloseHandle(mapping);
+            if let Some(why) = error {
+                return Err(why);
+            }
+            Ok(Self { view, len: end as usize })
+        }
+    }
+
+    fn get(&self, place: Place) -> Option<&[u8]> {
+        let end = place.at.checked_add(place.len)?;
+        if end > self.len as u64 {
+            return None;
+        }
+        // SAFETY: this range is wholly within the immutable view, which outlives the borrow.
+        Some(unsafe { std::slice::from_raw_parts(self.view.Value.cast::<u8>().add(place.at as usize), place.len as usize) })
+    }
+}
+
+impl Drop for Prefix {
+    fn drop(&mut self) {
+        // SAFETY: the writer has joined and the view has no remaining readers.
+        if let Err(why) = unsafe { UnmapViewOfFile(self.view) } {
+            tracing::warn!(%why, "PC renderer: could not unmap the pipeline cache");
+        }
+    }
+}
+
 /// See the module.
 pub(crate) struct Compiled {
+    prefix: Option<Prefix>,
     code: Arc<File>,
-    known: Arc<Mutex<HashMap<Name, Place>>>,
+    known: Arc<RwLock<Map<Name, Place>>>,
+    shared_reads: bool,
     /// Names of blobs that wait to be written.
-    coming: Arc<Mutex<HashSet<Name>>>,
+    coming: Arc<Coming>,
     /// (Gone first when this goes: then the writer writes what waits and ends.)
-    to_write: Option<SyncSender<(Name, Vec<u8>)>>,
+    to_write: Option<Sink>,
     writer: Option<JoinHandle<()>>,
     counts: Arc<Counts>,
+}
+
+enum Sink {
+    Direct(SyncSender<(Name, Vec<u8>)>),
+    Batched(SyncSender<Pending>, Arc<Budget>),
+}
+
+#[derive(Default)]
+struct Budget {
+    bytes: Mutex<usize>,
+    room: Condvar,
+}
+
+struct Permit(Arc<Budget>, usize);
+
+impl Budget {
+    fn reserve(self: &Arc<Self>, capacity: usize) -> Permit {
+        // An exceptionally large blob must be able to go through by itself.
+        let charge = capacity.min(QUEUED_BYTES);
+        let mut used = self.room.wait_while(lock(&self.bytes), |used| *used + charge > QUEUED_BYTES).unwrap_or_else(PoisonError::into_inner);
+        *used += charge;
+        Permit(self.clone(), charge)
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        *lock(&self.0.bytes) -= self.1;
+        self.0.room.notify_all();
+    }
+}
+
+struct Pending {
+    name: Name,
+    blob: Vec<u8>,
+    sum: u64,
+    _permit: Permit,
+}
+
+/// A replacement can arrive before the previous blob of the same name has been written.
+struct Coming {
+    names: Access<Map<Name, usize>>,
+    coming_len: AtomicUsize,
+}
+
+impl Coming {
+    fn new(fast: bool) -> Self {
+        Self { names: Access::new(Map::default(), fast), coming_len: AtomicUsize::new(0) }
+    }
+
+    fn begin(&self, name: Name) {
+        self.names.write(|names| {
+            *names.entry(name).or_default() += 1;
+            self.coming_len.fetch_add(1, Release);
+        });
+    }
+
+    fn end(&self, name: Name) {
+        self.finish(std::iter::once(name));
+    }
+
+    fn finish(&self, done: impl Iterator<Item = Name>) {
+        self.names.write(|names| {
+            let mut drained = 0;
+            for name in done {
+                let Some(count) = names.get_mut(&name) else {
+                    // It was never counted in, so the number of those that wait must not go down for it either.
+                    tracing::warn!("PC renderer: a pipeline was written that nobody waited for: {name:032x}");
+                    continue;
+                };
+                drained += 1;
+                *count -= 1;
+                if *count == 0 {
+                    names.remove(&name);
+                }
+            }
+            // Publish a drained queue only after the writer has updated the on-disk index.
+            self.coming_len.fetch_sub(drained, Release);
+        });
+    }
+
+    fn contains(&self, name: Name, shared_reads: bool) -> bool {
+        (!shared_reads || self.coming_len.load(Acquire) != 0) && self.names.read(|names| names.contains_key(&name))
+    }
 }
 
 #[derive(Default)]
@@ -130,9 +271,10 @@ fn entry(name: Name, p: Place) -> [u8; ENTRY] {
 }
 
 fn read_entry(e: &[u8; ENTRY]) -> Option<(Name, Place)> {
-    let word = |at: usize| u64::from_le_bytes(e[at..at + 8].try_into().expect("eight bytes"));
-    let name = Name::from_le_bytes(e[..16].try_into().expect("sixteen bytes"));
-    (word(40) == sum(&e[..40])).then(|| (name, Place { at: word(16), len: word(24), sum: word(32) }))
+    let (name, rest) = e.split_first_chunk()?;
+    let [at, len, of_blob, all] = *rest.as_chunks().0 else { return None };
+    let place = Place { at: u64::from_le_bytes(at), len: u64::from_le_bytes(len), sum: u64::from_le_bytes(of_blob) };
+    (u64::from_le_bytes(all) == sum(&e[..40])).then(|| (Name::from_le_bytes(*name), place))
 }
 
 fn write_all(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
@@ -162,9 +304,88 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+struct Files<'a> {
+    code: &'a File,
+    list: &'a File,
+    end: u64,
+    list_end: u64,
+}
+
+impl Files<'_> {
+    fn write_batches(&mut self, waiting: Receiver<Pending>, folder: &Path, known: &RwLock<Map<Name, Place>>, coming: &Coming, counts: &Counts) {
+        let mut code = Vec::with_capacity(BATCH_BYTES);
+        let mut list = Vec::with_capacity(ENTRY * BATCH_ENTRIES);
+        let mut places = Vec::with_capacity(BATCH_ENTRIES);
+        let mut next = None;
+        let (mut room, mut since_check, mut intact) = (true, 16, true);
+        while let Some(first) = next.take().or_else(|| waiting.recv().ok()) {
+            code.clear();
+            list.clear();
+            places.clear();
+            let mut add = |item: &Pending, at: u64| {
+                let place = Place { at, len: item.blob.len() as u64, sum: item.sum };
+                list.extend_from_slice(&entry(item.name, place));
+                places.push((item.name, place));
+            };
+            add(&first, self.end);
+            let bytes = if first.blob.len() >= BATCH_BYTES {
+                // Oversize blobs go straight to disk, never grow the scratch buffer.
+                &first.blob[..]
+            } else {
+                code.extend_from_slice(&first.blob);
+                // Coalesce even on a fast disk. Bound the delay from the
+                // first item, never wait for a full batch, and drain on close.
+                let until = Instant::now() + Duration::from_millis(8);
+                for _ in 1..BATCH_ENTRIES {
+                    let item = waiting.try_recv().ok().or_else(|| waiting.recv_timeout(until.saturating_duration_since(Instant::now())).ok());
+                    let Some(item) = item else { break };
+                    if item.blob.len() > BATCH_BYTES - code.len() {
+                        next = Some(item);
+                        break;
+                    }
+                    add(&item, self.end + code.len() as u64);
+                    code.extend_from_slice(&item.blob);
+                }
+                &code[..]
+            };
+            if since_check >= 16 {
+                room = roomy(folder);
+                since_check = 0;
+            }
+            since_check += places.len();
+            // A killed writer leaves at most an unindexed suffix of code and
+            // a partial final entry. Never publish an offset before both writes.
+            let written = intact && room && match write_all(self.code, bytes, self.end).and_then(|()| write_all(self.list, &list, self.list_end)) {
+                Ok(()) => true,
+                Err(why) => {
+                    tracing::warn!(%why, "PC renderer: could not write a pipeline batch");
+                    // Before reusing offsets, discard any prefix of the failed
+                    // list append. Otherwise a later short write could expose it.
+                    intact = self.list.set_len(self.list_end).is_ok();
+                    false
+                }
+            };
+            if written {
+                self.end += bytes.len() as u64;
+                self.list_end += list.len() as u64;
+                known.write().unwrap_or_else(PoisonError::into_inner).extend(places.iter().copied());
+                counts.written.fetch_add(places.len() as u64, Relaxed);
+                counts.bytes.fetch_add(bytes.len() as u64, Relaxed);
+            } else {
+                counts.not_written.fetch_add(places.len() as u64, Relaxed);
+            }
+            coming.finish(places.iter().map(|&(name, _)| name));
+        }
+    }
+}
+
 impl Compiled {
     /// The files of a folder, for the card and driver `head` names ([`card`]). An error: somebody else writes them, or they cannot be.
     pub(crate) fn open(folder: &Path, head: [u8; HEAD]) -> Result<Compiled, String> {
+        Self::open_with(folder, head, super::prepare::fast())
+    }
+
+    fn open_with(folder: &Path, head: [u8; HEAD], fast: bool) -> Result<Compiled, String> {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let patience = Patience::of(Duration::from_secs(2));
         let file = |name: &str| {
@@ -174,32 +395,68 @@ impl Compiled {
         };
         let (code, list) = (file(CODE)?, file(LIST)?);
         let of = |e: std::io::Error| format!("the kept pipelines in {}: {e}", folder.display());
-        let heads = [&code, &list].map(|f| {
+        let matches = |f: &File| {
             let mut have = [0; HEAD];
-            read_all(f, &mut have, 0).is_ok() && have == head
-        });
-        if heads != [true; 2] {
+            match read_all(f, &mut have, 0) {
+                Ok(()) => Ok(have == head),
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+                Err(e) => Err(of(e)),
+            }
+        };
+        // An I/O error is not evidence of a different driver. Leave both files alone in that case.
+        if [matches(&code)?, matches(&list)?] != [true; 2] {
             for f in [&code, &list] {
                 f.set_len(0).and_then(|()| write_all(f, &head, 0)).map_err(of)?;
             }
         }
         let code_len = code.metadata().map_err(of)?.len();
-        let mut entries = vec![0; (list.metadata().map_err(of)?.len() as usize).saturating_sub(HEAD)];
-        read_all(&list, &mut entries, HEAD as u64).map_err(of)?;
-        let mut known = HashMap::new();
-        let (mut whole, mut end) = (0, HEAD as u64);
-        for e in entries.as_chunks::<ENTRY>().0 {
-            let Some((name, p)) = read_entry(e).filter(|(_, p)| p.at >= HEAD as u64 && p.at.checked_add(p.len).is_some_and(|to| to <= code_len)) else { break };
-            known.insert(name, p);
-            (whole, end) = (whole + 1, end.max(p.at + p.len));
+        let list_len = list.metadata().map_err(of)?.len();
+        let (mut list_end, mut end) = (HEAD as u64, HEAD as u64);
+        let count = (list_len - list_end) / ENTRY as u64;
+        // Pre-size for the whole index, but bound speculative allocation for a damaged or sparse list.
+        let capacity = count.min(code_len - end).min(1 << 20) as usize;
+        let mut known = Map::with_capacity_and_hasher(capacity, Default::default());
+        let mut entries = vec![0; count.min(READ_ENTRIES as u64) as usize * ENTRY];
+        'scan: while list_len.saturating_sub(list_end) >= ENTRY as u64 {
+            let bytes = (list_len - list_end).min(entries.len() as u64) as usize;
+            let batch = &mut entries[..bytes - bytes % ENTRY];
+            read_all(&list, batch, list_end).map_err(of)?;
+            for e in batch.as_chunks::<ENTRY>().0 {
+                let Some((name, p)) = read_entry(e) else { break 'scan };
+                if p.at != end || p.len == 0 || p.len > code_len.saturating_sub(end) {
+                    break 'scan;
+                }
+                known.insert(name, p);
+                end += p.len;
+                list_end += ENTRY as u64;
+            }
         }
-        let mut list_end = (HEAD + whole * ENTRY) as u64;
+        if (list_end, end) != (list_len, code_len) {
+            tracing::warn!("PC renderer: incomplete pipeline cache in {}, keeping {} whole entries", folder.display(), (list_end - HEAD as u64) / ENTRY as u64);
+        }
         code.set_len(end).and_then(|()| list.set_len(list_end)).map_err(of)?;
+        let prefix = if end >= 4096 && end <= isize::MAX as u64 && super::dlss_inputs::says("LARP_PC_COMPILED_MMAP") {
+            Prefix::map(&code, end).inspect_err(|why| {
+                tracing::warn!(%why, "PC renderer: could not map the pipeline cache, using file reads");
+            }).ok()
+        } else {
+            None
+        };
 
-        let (code, known, counts) = (Arc::new(code), Arc::new(Mutex::new(known)), Arc::<Counts>::default());
-        let coming = Arc::<Mutex<HashSet<Name>>>::default();
-        let (to_write, waiting) = sync_channel::<(Name, Vec<u8>)>(WAITING);
-        let writer = {
+        let (code, known, counts) = (Arc::new(code), Arc::new(RwLock::new(known)), Arc::<Counts>::default());
+        let coming = Arc::new(Coming::new(fast));
+        let thread = std::thread::Builder::new().name("pipelines kept".into());
+        let (to_write, writer) = if fast {
+            let (send, waiting) = sync_channel(FAST_WAITING);
+            let (code, known, coming, counts) = (code.clone(), known.clone(), coming.clone(), counts.clone());
+            let folder = folder.to_owned();
+            let write = move || {
+                let mut files = Files { code: &code, list: &list, end, list_end };
+                files.write_batches(waiting, &folder, &known, &coming, &counts);
+            };
+            (Sink::Batched(send, Arc::default()), thread.spawn(write))
+        } else {
+            let (send, waiting) = sync_channel::<(Name, Vec<u8>)>(WAITING);
             let (code, known, coming, counts) = (code.clone(), known.clone(), coming.clone(), counts.clone());
             let folder = folder.to_owned();
             let write = move || {
@@ -211,31 +468,53 @@ impl Compiled {
                     let place = Place { at: end, len: blob.len() as u64, sum: sum(&blob) };
                     if room && write_all(&code, &blob, end).and_then(|()| write_all(&list, &entry(name, place), list_end)).is_ok() {
                         (end, list_end) = (end + place.len, list_end + ENTRY as u64);
-                        lock(&known).insert(name, place);
+                        known.write().unwrap_or_else(|e| e.into_inner()).insert(name, place);
                         counts.written.fetch_add(1, Relaxed);
                         counts.bytes.fetch_add(place.len, Relaxed);
                     } else {
                         // (No room, most likely. The next one goes to the same place.)
                         counts.not_written.fetch_add(1, Relaxed);
                     }
-                    lock(&coming).remove(&name);
+                    coming.end(name);
                 }
             };
-            std::thread::Builder::new().name("pipelines kept".into()).spawn(write).map_err(|e| format!("a thread for pipelines: {e}"))?
+            (Sink::Direct(send), thread.spawn(write))
         };
-        Ok(Compiled { code, known, coming, to_write: Some(to_write), writer: Some(writer), counts })
+        let writer = writer.map_err(|e| format!("a thread for pipelines: {e}"))?;
+        let shared_reads = super::dlss_inputs::says("LARP_PC_PSO_SHARED_READS");
+        Ok(Compiled { prefix, code, known, shared_reads, coming, to_write: Some(to_write), writer: Some(writer), counts })
+    }
+
+    // Keep the index locked only for the lookup. File reads and checksums can run concurrently in both modes.
+    fn lookup<T>(&self, read: impl FnOnce(&Map<Name, Place>) -> T) -> T {
+        if self.shared_reads {
+            read(&self.known.read().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            read(&self.known.write().unwrap_or_else(|e| e.into_inner()))
+        }
     }
 
     /// Something is kept under a name, or will be soon.
     pub(crate) fn has(&self, name: Name) -> bool {
-        lock(&self.coming).contains(&name) || lock(&self.known).contains_key(&name)
+        self.coming.contains(name, self.shared_reads) || self.lookup(|known| known.contains_key(&name))
     }
 
     /// What was made under a name.
     pub(super) fn get(&self, name: Name) -> Option<Vec<u8>> {
-        let place = *lock(&self.known).get(&name)?;
-        let mut blob = vec![0; place.len as usize];
-        if read_all(&self.code, &mut blob, place.at).is_err() || sum(&blob) != place.sum {
+        let place = self.lookup(|known| known.get(&name).copied())?;
+        let mut blob = Vec::new();
+        if let Err(why) = blob.try_reserve_exact(place.len as usize) {
+            tracing::warn!("PC renderer: cannot read {} bytes of a kept pipeline: {why}", place.len);
+            return None;
+        }
+        let read = if let Some(bytes) = self.prefix.as_ref().and_then(|p| p.get(place)) {
+            blob.extend_from_slice(bytes);
+            true
+        } else {
+            blob.resize(place.len as usize, 0);
+            read_all(&self.code, &mut blob, place.at).is_ok()
+        };
+        if !read || sum(&blob) != place.sum {
             self.counts.damaged.fetch_add(1, Relaxed);
             return None;
         }
@@ -254,15 +533,24 @@ impl Compiled {
             self.counts.not_written.fetch_add(1, Relaxed);
             return;
         }
-        lock(&self.coming).insert(name);
-        if self.to_write.as_ref().is_none_or(|w| w.send((name, blob)).is_err()) {
-            lock(&self.coming).remove(&name);
+        self.coming.begin(name);
+        let sent = match &self.to_write {
+            Some(Sink::Direct(send)) => send.send((name, blob)).is_ok(),
+            Some(Sink::Batched(send, budget)) => {
+                let checksum = sum(&blob);
+                let permit = budget.reserve(blob.capacity());
+                send.send(Pending { name, blob, sum: checksum, _permit: permit }).is_ok()
+            }
+            None => false,
+        };
+        if !sent {
+            self.coming.end(name);
             self.counts.not_written.fetch_add(1, Relaxed);
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        lock(&self.known).len()
+        self.lookup(Map::len)
     }
 
     pub(super) fn not_written(&self) -> u64 {
@@ -283,14 +571,21 @@ impl Compiled {
             n(&c.not_written)
         )
     }
+
+    /// No producers remain. Include failures from the last buffered batch.
+    pub(super) fn close(&mut self) -> bool {
+        drop(self.to_write.take());
+        if let Some(w) = self.writer.take() && w.join().is_err() {
+            tracing::warn!("PC renderer: pipeline writer panicked");
+            return false;
+        }
+        self.not_written() == 0
+    }
 }
 
 impl Drop for Compiled {
     fn drop(&mut self) {
-        drop(self.to_write.take());
-        if let Some(w) = self.writer.take() {
-            let _ = w.join();
-        }
+        self.close();
     }
 }
 
@@ -307,6 +602,210 @@ pub(super) mod tests {
 
     fn blob(n: u8, len: usize) -> Vec<u8> {
         (0..len).map(|i| (i as u8).wrapping_mul(13) ^ n).collect()
+    }
+
+    #[test]
+    fn startup_prefix_survives_appends_and_releases_the_file_on_drop() {
+        use std::io::Seek;
+        let at = folder("compiled-mapped");
+        let head = [3; HEAD];
+        let old = blob(1, 65_537);
+        let end = (HEAD + old.len()) as u64;
+        let mapped = super::super::dlss_inputs::says("LARP_PC_COMPILED_MMAP");
+        for fast in [false, true] {
+            let open = || Compiled::open_with(&at, head, fast).unwrap();
+            {
+                let cache = open();
+                assert!(cache.prefix.is_none());
+                cache.put(1, old.clone());
+            }
+            let mut cache = open();
+            assert_eq!(cache.prefix.as_ref().map(|p| p.len as u64), mapped.then_some(end));
+            // On Windows seek_read advances this handle's file pointer. A mapped hit must not.
+            let mut handle = &*cache.code;
+            handle.rewind().unwrap();
+            assert_eq!(cache.get(1).as_ref(), Some(&old));
+            assert_eq!(handle.stream_position().unwrap(), if mapped { 0 } else { end });
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    for n in 2..=64 {
+                        cache.put(n, blob(n as u8, 4097));
+                    }
+                });
+                for _ in 0..32 {
+                    assert_eq!(cache.get(1).as_ref(), Some(&old));
+                }
+            });
+            cache.put(1, blob(99, 39));
+            assert!(cache.close());
+            assert_eq!(cache.prefix.as_ref().map(|p| p.len as u64), mapped.then_some(end));
+            assert_eq!(cache.get(1), Some(blob(99, 39)));
+            assert!((2..=64).all(|n| cache.get(n) == Some(blob(n as u8, 4097))));
+            drop(cache);
+            {
+                let cache = open();
+                assert_eq!(cache.get(1), Some(blob(99, 39)));
+                assert_eq!(cache.get(64), Some(blob(64, 4097)));
+            }
+            // Windows refuses truncation while a view is still mapped.
+            File::create(at.join(CODE)).unwrap();
+            std::fs::remove_dir_all(&at).unwrap();
+        }
+    }
+
+    #[test]
+    fn batched_appends_match_direct_bytes_and_recover_only_complete_entries() {
+        let direct = folder("compiled-direct");
+        let fast = folder("compiled-fast");
+        let head = [9; HEAD];
+        let last = 2 * BATCH_ENTRIES as Name + 3;
+        for (at, mode) in [(&direct, false), (&fast, true)] {
+            let cache = Compiled::open_with(at, head, mode).unwrap();
+            for n in 0..last {
+                cache.put(n, blob(n as u8, 97 + n as usize));
+            }
+            cache.put(7, vec![77; BATCH_BYTES + 1]);
+            cache.put(8, vec![88; 37]);
+        }
+        for file in [CODE, LIST] {
+            assert!(std::fs::read(direct.join(file)).unwrap() == std::fs::read(fast.join(file)).unwrap());
+        }
+        let cut = |file: &str, bytes: usize| {
+            let f = OpenOptions::new().write(true).open(fast.join(file)).unwrap();
+            f.set_len(f.metadata().unwrap().len() - bytes as u64).unwrap();
+        };
+        let open = || Compiled::open_with(&fast, head, true).unwrap();
+        cut(LIST, 1);
+        {
+            let cache = open();
+            assert_eq!(cache.len(), last as usize);
+            assert_eq!(cache.get(7).unwrap().len(), BATCH_BYTES + 1);
+            assert_eq!(cache.get(8), Some(blob(8, 105)));
+        }
+        cut(CODE, 1);
+        {
+            let cache = open();
+            assert_eq!(cache.get(7), Some(blob(7, 104)));
+            cache.put(8, vec![9; 33]);
+        }
+        assert_eq!(open().get(8), Some(vec![9; 33]));
+        std::fs::remove_dir_all(direct).unwrap();
+        std::fs::remove_dir_all(fast).unwrap();
+    }
+
+    #[test]
+    fn concurrent_coming_never_loses_a_name_during_batch_publication() {
+        let at = folder("compiled-coming");
+        let mut cache = Compiled::open_with(&at, [9; HEAD], true).unwrap();
+        std::thread::scope(|s| {
+            let cache = &cache;
+            for worker in 0..8 {
+                s.spawn(move || {
+                    for i in 0..512 {
+                        let name = worker * 512 + i;
+                        cache.put(name, name.to_le_bytes().to_vec());
+                        cache.put(5000, vec![worker as u8]);
+                        assert!(cache.has(name) && cache.has(5000));
+                    }
+                });
+            }
+        });
+        assert!(cache.close());
+        assert_eq!(cache.coming.coming_len.load(Acquire), 0);
+        assert!(cache.coming.names.read(Map::is_empty));
+        assert_eq!((cache.len(), cache.not_written()), (4097, 0));
+        assert_eq!(cache.counts.written.load(Relaxed), 8192);
+        assert!((0..4096).all(|name: Name| cache.get(name).as_deref() == Some(&name.to_le_bytes()[..])));
+        drop(cache);
+        std::fs::remove_dir_all(at).unwrap();
+    }
+
+    #[test]
+    fn the_byte_limit_allows_one_oversize_blob_and_releases_on_disconnect() {
+        let budget = Arc::<Budget>::default();
+        let permit = budget.reserve(QUEUED_BYTES + 1);
+        assert_eq!(*lock(&budget.bytes), QUEUED_BYTES);
+        drop(permit);
+        let (send, receive) = sync_channel(1);
+        send.send(budget.reserve(1024)).unwrap();
+        drop(receive);
+        assert_eq!(*lock(&budget.bytes), 0);
+    }
+
+    #[test]
+    fn replacements_stay_pending_until_the_last_completion_even_on_send_failure() {
+        let at = folder("compiled-pending");
+        let mut cache = Compiled::open(&at, [7; HEAD]).unwrap();
+        drop(cache.to_write.take());
+        cache.writer.take().unwrap().join().unwrap();
+        for shared in [true, false] {
+            cache.shared_reads = shared;
+            cache.coming.begin(1);
+            cache.coming.begin(1);
+            cache.coming.end(1);
+            cache.put(1, vec![3]);
+            assert_eq!(cache.coming.coming_len.load(Acquire), 1);
+            assert!(cache.has(1) && !cache.has(2));
+            cache.coming.end(1);
+            assert_eq!(cache.coming.coming_len.load(Acquire), 0);
+            assert!(!cache.has(1));
+        }
+        assert_eq!(cache.not_written(), 2);
+        assert!(!cache.close());
+        drop(cache);
+        std::fs::remove_dir_all(at).unwrap();
+    }
+
+    #[test]
+    fn both_index_modes_publish_the_same_blobs() {
+        let at = folder("compiled-index");
+        {
+            let cache = Compiled::open(&at, [7; HEAD]).unwrap();
+            cache.put(1, vec![3; 256]);
+        }
+        let mut cache = Compiled::open(&at, [7; HEAD]).unwrap();
+        for shared in [false, true] {
+            cache.shared_reads = shared;
+            assert_eq!(cache.len(), 1);
+            assert!(cache.has(1) && !cache.has(2));
+            assert_eq!(cache.get(1), Some(vec![3; 256]));
+            if shared {
+                cache.lookup(|_| assert!(cache.known.try_read().is_ok()));
+            }
+        }
+        drop(cache);
+        std::fs::remove_dir_all(at).unwrap();
+    }
+
+    #[test]
+    fn a_bad_append_after_a_full_batch_cannot_replace_a_valid_pipeline() {
+        let at = folder("compiled-batches");
+        let head = [7; HEAD];
+        let open = || Compiled::open(&at, head).unwrap();
+        drop(open());
+        let mut code = head.to_vec();
+        let mut list = head.to_vec();
+        let last = READ_ENTRIES as Name;
+        for n in 0..=last {
+            let blob = (n as u32).to_le_bytes();
+            list.extend(entry(n, Place { at: code.len() as u64, len: 4, sum: sum(&blob) }));
+            code.extend(blob);
+        }
+        let end = code.len() as u64;
+        for bad in [
+            Place { at: end, len: 0, sum: sum(&[]) },
+            Place { at: HEAD as u64, len: 4, sum: sum(&[0; 4]) },
+            Place { at: end, len: u64::MAX, sum: 0 },
+        ] {
+            std::fs::write(at.join(CODE), &code).unwrap();
+            std::fs::write(at.join(LIST), [&list[..], &entry(last, bad), &[1; 9]].concat()).unwrap();
+            let kept = open();
+            assert_eq!(kept.len(), READ_ENTRIES + 1);
+            assert_eq!(kept.get(last), Some((last as u32).to_le_bytes().to_vec()));
+            assert_eq!(std::fs::metadata(at.join(LIST)).unwrap().len(), list.len() as u64);
+            assert_eq!(std::fs::metadata(at.join(CODE)).unwrap().len(), end);
+        }
+        std::fs::remove_dir_all(at).unwrap();
     }
 
     #[test]
@@ -354,9 +853,11 @@ pub(super) mod tests {
         all(&open(1), 20);
 
         // A blob that is not what was written is none.
+        let place = open(1).lookup(|all| all[&7]);
+        let code = OpenOptions::new().write(true).open(at.join(CODE)).unwrap();
+        write_all(&code, &[1, 2, 3], place.at + 500).unwrap();
+        drop(code);
         let kept = open(1);
-        let place = lock(&kept.known)[&7];
-        write_all(&kept.code, &[1, 2, 3], place.at + 500).unwrap();
         assert!(kept.get(7).is_none() && kept.get(8).is_some() && kept.counts.damaged.load(Relaxed) == 1);
         drop(kept);
         // Another driver: nothing of it is of use.

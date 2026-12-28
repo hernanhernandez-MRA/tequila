@@ -86,6 +86,8 @@ impl Drop for Section {
 pub(super) struct Ahead {
     /// The views first, for they are of the section. The one used last is the last.
     views: Mutex<VecDeque<(u64, Arc<View>)>>,
+    /// Only misses compete here. A prefetch hint is expendable, the actual read is not.
+    mapping: Mutex<()>,
     section: OnceLock<Option<Section>>,
 }
 
@@ -97,7 +99,7 @@ fn stretches(size: u64, at: u64, bytes: u64) -> impl Iterator<Item = (u64, u64, 
     std::iter::from_fn(move || {
         (at < end).then(|| {
             let (from, view) = (at, at - at % SPAN);
-            at = end.min(view + SPAN);
+            at = end.min(view.saturating_add(SPAN));
             (view, from, at - from)
         })
     })
@@ -127,7 +129,10 @@ impl Ahead {
     }
 
     fn known(&self, from: u64) -> Option<Arc<View>> {
-        let mut views = self.views();
+        Self::find(&mut self.views(), from)
+    }
+
+    fn find(views: &mut VecDeque<(u64, Arc<View>)>, from: u64) -> Option<Arc<View>> {
         let at = views.iter().rposition(|view| view.0 == from)?;
         if at + 1 != views.len() {
             let view = views.remove(at)?;
@@ -140,6 +145,18 @@ impl Ahead {
         if let Some(view) = self.known(from) {
             return Some(view);
         }
+        // Avoid a wave of MapViewOfFile3/UnmapViewOfFile pairs for the same cold file.
+        // The view cache stays available to hits during both the mapping and the hint.
+        static SINGLE: OnceLock<bool> = OnceLock::new();
+        let _mapping = if *SINGLE.get_or_init(|| super::reads::enabled("LARP_PC_PREFETCH_VIEWS")) {
+            let guard = self.mapping.try_lock().ok()?;
+            if let Some(view) = self.known(from) {
+                return Some(view);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let section = self.section.get_or_init(|| {
             // SAFETY: the file is open; as many bytes as it has.
             let section = unsafe { CreateFileMappingW(file, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) };
@@ -147,10 +164,11 @@ impl Ahead {
         });
         // (Outside the lock: it can take a while.)
         let view = Arc::new(View::new(section.as_ref()?.0, from, (size - from).min(SPAN))?);
-        if let Some(first) = self.known(from) {
+        let mut views = self.views();
+        // Recheck and insert under one lock, including with concurrent mapping enabled.
+        if let Some(first) = Self::find(&mut views, from) {
             return Some(first);
         }
-        let mut views = self.views();
         let gone = if views.len() >= OF_A_FILE { views.pop_front() } else { None };
         views.push_back((from, view.clone()));
         drop(views);
@@ -177,6 +195,25 @@ mod tests {
         assert_eq!(of(1 << 30, SPAN - 10, 30), [(0, SPAN - 10, 10), (SPAN, SPAN, 20)]);
         assert_eq!(of(1 << 30, 0, 5 * MOST), [(0, 0, MOST)]);
         assert!(of(100, 50, 51).is_empty() && of(100, 50, 0).is_empty() && of(100, u64::MAX, 2).is_empty());
+        assert_eq!(of(u64::MAX, u64::MAX - 1, 1), [(u64::MAX - SPAN + 1, u64::MAX - 1, 1)]);
+    }
+
+    #[test]
+    fn simultaneous_hints_keep_one_mapping() {
+        let file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let size = file.metadata().unwrap().len();
+        let ahead = Ahead::default();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    start.wait();
+                    ahead.ask(file.as_raw_handle(), size, 0, 4096);
+                });
+            }
+        });
+        assert_eq!(ahead.views().len(), 1);
+        assert!(ahead.known(0).is_some());
     }
 
     #[test]

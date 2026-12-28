@@ -6,6 +6,11 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
+//! The title passes `headphones = 1` for every endpoint, which turns a 5.1/7.1
+//! receiver into two-channel headphone output. The flag is therefore derived
+//! from the endpoint before the first call ([`effective_headphones`]);
+//! `LARP_AUDIO_HEADPHONES=auto|0|1` overrides it.
+//!
 //! Try the original initializer first. On failure, check which endpoints can
 //! enumerate spatial formats and let the title select the actual format.
 //! Retry the selected endpoint in stereo, then try other active outputs in
@@ -15,6 +20,7 @@
 
 use std::cmp::Reverse;
 use std::ffi::c_void;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Signature of the title's spatial audio initializer (`0x1E7_F580` on 1.0.2.1).
@@ -100,6 +106,78 @@ fn headphones_flag_for_form_factor(form_factor: Option<u32>, original_headphones
     }
 }
 
+/// Parses `LARP_AUDIO_HEADPHONES`: `1` forces headphones, `0` forces speakers,
+/// and anything else (`auto`) goes by the endpoint.
+fn headphones_override(value: Option<&str>) -> Option<bool> {
+    match value.map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// What decides whether an endpoint is worn on the head.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EndpointKind {
+    /// `EndpointFormFactor`, if readable.
+    form_factor: Option<u32>,
+    /// `nChannels` of the shared-mode mix format, if readable.
+    channels: Option<u16>,
+}
+
+/// The `headphones` argument for an endpoint: the override, then the form
+/// factor, then speakers if the mix format has more than two channels, then
+/// the title's own value.
+fn effective_headphones(forced: Option<bool>, kind: EndpointKind, title_headphones: u32) -> u32 {
+    if let Some(forced) = forced {
+        return u32::from(forced);
+    }
+    let unknown = if kind.channels.is_some_and(|channels| channels > 2) {
+        0
+    } else {
+        title_headphones
+    };
+    headphones_flag_for_form_factor(kind.form_factor, unknown)
+}
+
+fn form_factor_name(form_factor: Option<u32>) -> &'static str {
+    match form_factor {
+        Some(0) => "RemoteNetworkDevice",
+        Some(1) => "Speakers",
+        Some(2) => "LineLevel",
+        Some(3) => "Headphones",
+        Some(4) => "Microphone",
+        Some(5) => "Headset",
+        Some(6) => "Handset",
+        Some(7) => "UnknownDigitalPassthrough",
+        Some(8) => "SPDIF",
+        Some(9) => "DigitalAudioDisplayDevice",
+        _ => "Unknown",
+    }
+}
+
+/// Logs the detected endpoint and the chosen mode, once until they change: the
+/// title repeats the call while it has no output.
+fn log_mode(forced: Option<bool>, kind: EndpointKind, headphones: bool) {
+    static LAST: Mutex<Option<(Option<bool>, EndpointKind, bool)>> = Mutex::new(None);
+    let now = Some((forced, kind, headphones));
+    let last = std::mem::replace(&mut *LAST.lock().unwrap_or_else(|e| e.into_inner()), now);
+    if last != now {
+        tracing::info!(
+            form_factor = form_factor_name(kind.form_factor),
+            form_factor_value = ?kind.form_factor,
+            channels = ?kind.channels,
+            mode = if headphones { "headphones" } else { "speakers" },
+            setting = match forced {
+                None => "auto",
+                Some(false) => "0",
+                Some(true) => "1",
+            },
+            "audio: endpoint form factor and output mode (LARP_AUDIO_HEADPHONES)"
+        );
+    }
+}
+
 /// Filters and orders active render endpoint candidates for spatial fallback.
 ///
 /// Skips:
@@ -162,7 +240,7 @@ where
 }
 
 // Only the low byte of each flag is meaningful to diagnostics. Leave the
-// full register values untouched when forwarding calls to the title.
+// full register values untouched when forwarding the title's own flags.
 fn logged_flag(raw: u32) -> u8 {
     raw as u8
 }
@@ -181,9 +259,52 @@ unsafe extern "system" fn hook_spatial_init(
     // SAFETY: `ORIGINAL` holds the trampoline created by `larp_loader::detour`
     // for `SpatialInitFn`.
     let orig: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
+    let forced = headphones_override(std::env::var("LARP_AUDIO_HEADPHONES").ok().as_deref());
+    #[cfg(windows)]
+    let kind = std::panic::catch_unwind(|| {
+        // SAFETY: the title owns this IMMDevice for the duration of the call.
+        unsafe { endpoint_kind_raw(device) }
+    })
+    .unwrap_or_default();
+    #[cfg(not(windows))]
+    let kind = EndpointKind::default();
+    // SAFETY: the title's function and its live arguments.
+    unsafe {
+        init_endpoint(
+            orig,
+            forced,
+            kind,
+            this,
+            device,
+            headphones,
+            device_changed,
+            config,
+        )
+    }
+}
+
+/// Initializes the selected endpoint as what it is, then falls back.
+///
+/// # Safety
+/// `orig` is the title's initializer; the rest are its live arguments, with
+/// `title_headphones` the flag the title passed.
+#[allow(clippy::too_many_arguments)]
+unsafe fn init_endpoint(
+    orig: SpatialInitFn,
+    forced: Option<bool>,
+    kind: EndpointKind,
+    this: *mut c_void,
+    device: *mut c_void,
+    title_headphones: u32,
+    device_changed: u32,
+    config: *const c_void,
+) -> u32 {
+    let headphones = effective_headphones(forced, kind, title_headphones);
+    let _ = std::panic::catch_unwind(|| log_mode(forced, kind, logged_flag(headphones) != 0));
 
     let started = std::time::Instant::now();
-    // SAFETY: forwarding the title's exact arguments to the original function.
+    // SAFETY: forwarding the title's arguments to the original function; only
+    // the headphones flag may differ.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
     if ret & 0xFF != 0 {
         // Said each time (the start, and each change of playback device): a
@@ -203,7 +324,18 @@ unsafe extern "system" fn hook_spatial_init(
     {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: inside the title's audio init call with valid arguments.
-            unsafe { recover_spatial_init(orig, this, device, headphones, device_changed, config, started) }
+            unsafe {
+                recover_spatial_init(
+                    orig,
+                    this,
+                    device,
+                    headphones,
+                    &|kind| effective_headphones(forced, kind, title_headphones),
+                    device_changed,
+                    config,
+                    started,
+                )
+            }
         })) {
             Ok(recovered) => recovered,
             Err(_) => {
@@ -264,7 +396,7 @@ mod win_probe {
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
-        DEVICE_STATE_ACTIVE, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
+        DEVICE_STATE_ACTIVE, IAudioClient, IMMDevice, IMMDeviceEnumerator, ISpatialAudioClient,
         MMDeviceEnumerator, eRender,
     };
     use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -273,8 +405,8 @@ mod win_probe {
     use windows::core::{GUID, Interface};
 
     use super::{
-        CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
-        headphones_flag_for_form_factor, rank_fallback_candidates, retry_with_force_stereo,
+        CandidateInfo, EndpointKind, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
+        rank_fallback_candidates, retry_with_force_stereo,
     };
 
     /// `PKEY_Device_FriendlyName`.
@@ -296,6 +428,46 @@ mod win_probe {
         spatial: SpatialStep,
     }
 
+    /// Reads `PKEY_AudioEndpoint_FormFactor`.
+    fn endpoint_form_factor(device: &IMMDevice) -> Option<u32> {
+        // SAFETY: read-only property store; the PROPVARIANT is initialized by
+        // `GetValue`, read as the type it names, and cleared.
+        unsafe {
+            let store = device.OpenPropertyStore(STGM_READ).ok()?;
+            let mut val = store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR).ok()?;
+            let inner = &val.Anonymous.Anonymous;
+            let form_factor = (inner.vt == VT_UI4).then(|| inner.Anonymous.ulVal);
+            let _ = PropVariantClear(&mut val);
+            form_factor
+        }
+    }
+
+    /// Channel count of the endpoint's shared-mode mix format.
+    fn mix_channels(device: &IMMDevice) -> Option<u16> {
+        // SAFETY: valid COM interface; the format is allocated with
+        // CoTaskMemAlloc and freed after reading. No stream is initialized.
+        unsafe {
+            let client = device.Activate::<IAudioClient>(CLSCTX_ALL, None).ok()?;
+            let format = client.GetMixFormat().ok()?;
+            let channels = (!format.is_null()).then(|| (*format).nChannels);
+            CoTaskMemFree(Some(format as *const c_void));
+            channels
+        }
+    }
+
+    /// # Safety
+    /// `device` is null or a valid COM `IMMDevice` interface pointer.
+    pub(super) unsafe fn endpoint_kind_raw(device: *mut c_void) -> EndpointKind {
+        // SAFETY: by contract.
+        match unsafe { IMMDevice::from_raw_borrowed(&device) } {
+            Some(device) => EndpointKind {
+                form_factor: endpoint_form_factor(device),
+                channels: mix_channels(device),
+            },
+            None => EndpointKind::default(),
+        }
+    }
+
     /// Probes an `IMMDevice` for diagnostics and spatial capability.
     ///
     /// # Safety
@@ -314,28 +486,17 @@ mod win_probe {
         };
 
         let mut friendly_name = None;
-        let mut form_factor = None;
         // SAFETY: read-only property store; PROPVARIANTs cleared after reading.
-        if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) } {
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
-                        friendly_name = inner.Anonymous.pwszVal.to_string().ok();
-                    }
-                    let _ = PropVariantClear(&mut val);
+        if let Ok(store) = unsafe { device.OpenPropertyStore(STGM_READ) }
+            && let Ok(mut val) = unsafe { store.GetValue(&PKEY_DEVICE_FRIENDLY_NAME) }
+        {
+            // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
+            unsafe {
+                let inner = &val.Anonymous.Anonymous;
+                if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
+                    friendly_name = inner.Anonymous.pwszVal.to_string().ok();
                 }
-            }
-            if let Ok(mut val) = unsafe { store.GetValue(&PKEY_AUDIO_ENDPOINT_FORM_FACTOR) } {
-                // SAFETY: `val` is an initialized PROPVARIANT returned by `GetValue`.
-                unsafe {
-                    let inner = &val.Anonymous.Anonymous;
-                    if inner.vt == VT_UI4 {
-                        form_factor = Some(inner.Anonymous.ulVal);
-                    }
-                    let _ = PropVariantClear(&mut val);
-                }
+                let _ = PropVariantClear(&mut val);
             }
         }
 
@@ -359,7 +520,7 @@ mod win_probe {
         DeviceProbe {
             id,
             friendly_name,
-            form_factor,
+            form_factor: endpoint_form_factor(device),
             spatial,
         }
     }
@@ -368,12 +529,16 @@ mod win_probe {
     /// force-stereo retry and active physical endpoint fallback.
     ///
     /// # Safety
-    /// Called from `hook_spatial_init` with the title's live arguments.
+    /// Called from `init_endpoint` with the title's live arguments.
+    /// `headphones` is the flag the selected endpoint was tried with, and
+    /// `headphones_for` gives the one for any other endpoint.
+    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn recover_spatial_init(
         orig: SpatialInitFn,
         this: *mut c_void,
         device: *mut c_void,
         headphones: u32,
+        headphones_for: &dyn Fn(EndpointKind) -> u32,
         device_changed: u32,
         config: *const c_void,
         started: std::time::Instant,
@@ -467,7 +632,10 @@ mod win_probe {
         for idx in order {
             let dev = &devices[idx];
             let info = &candidates[idx];
-            let fallback_headphones = headphones_flag_for_form_factor(info.form_factor, headphones);
+            let fallback_headphones = headphones_for(EndpointKind {
+                form_factor: info.form_factor,
+                channels: mix_channels(dev),
+            });
             let raw = dev.as_raw();
             // SAFETY: `dev` stays alive for the duration of `orig`; if the
             // title retains it, COM AddRef owns its reference.
@@ -508,7 +676,7 @@ mod win_probe {
 }
 
 #[cfg(windows)]
-use win_probe::recover_spatial_init;
+use win_probe::{endpoint_kind_raw, recover_spatial_init};
 
 #[cfg(test)]
 mod tests {
@@ -556,6 +724,102 @@ mod tests {
         ORIGINAL.store(saved, Ordering::Release);
         assert_eq!(result, 0x101);
         assert_eq!(calls, 1);
+    }
+
+    fn kind(form_factor: Option<u32>, channels: Option<u16>) -> EndpointKind {
+        EndpointKind {
+            form_factor,
+            channels,
+        }
+    }
+
+    #[test]
+    fn auto_goes_by_form_factor_then_channels_then_the_title() {
+        let auto = |form_factor, channels, title| {
+            effective_headphones(None, kind(form_factor, channels), title)
+        };
+        // Headphones and headsets, virtual 7.1 ones included.
+        for form_factor in [Some(3), Some(5)] {
+            for channels in [None, Some(2), Some(8)] {
+                assert_eq!(auto(form_factor, channels, 0), 1);
+            }
+        }
+        // Speakers, LineLevel, passthrough, SPDIF, HDMI.
+        for form_factor in [Some(1), Some(2), Some(7), Some(8), Some(9)] {
+            for channels in [None, Some(2), Some(6), Some(8)] {
+                assert_eq!(auto(form_factor, channels, 1), 0);
+            }
+        }
+        for form_factor in [None, Some(0), Some(6), Some(10)] {
+            assert_eq!(auto(form_factor, Some(6), 1), 0);
+            for channels in [None, Some(1), Some(2)] {
+                assert_eq!(auto(form_factor, channels, 0x1234_5601), 0x1234_5601);
+                assert_eq!(auto(form_factor, channels, 0), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_headphones_setting_overrides_every_endpoint() {
+        assert_eq!(headphones_override(None), None);
+        for auto in ["auto", "", "yes", "2"] {
+            assert_eq!(headphones_override(Some(auto)), None);
+        }
+        assert_eq!(headphones_override(Some(" 1 ")), Some(true));
+        assert_eq!(headphones_override(Some("0")), Some(false));
+        for form_factor in [None, Some(1), Some(3), Some(5), Some(9), Some(10)] {
+            for channels in [None, Some(2), Some(6)] {
+                let kind = kind(form_factor, channels);
+                assert_eq!(
+                    effective_headphones(headphones_override(Some("1")), kind, 0),
+                    1
+                );
+                assert_eq!(
+                    effective_headphones(headphones_override(Some("0")), kind, 1),
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_call_already_has_the_derived_flag() {
+        unsafe extern "system" fn init(
+            this: *mut c_void,
+            _: *mut c_void,
+            headphones: u32,
+            _: u32,
+            _: *const c_void,
+        ) -> u32 {
+            // SAFETY: the test passes its own list for the duration of the call.
+            unsafe { (*this.cast::<Vec<u32>>()).push(headphones) };
+            1
+        }
+        let calls = |forced, kind, title| {
+            let mut calls: Vec<u32> = Vec::new();
+            // SAFETY: the test initializer accepts the list and null arguments.
+            let ret = unsafe {
+                init_endpoint(
+                    init,
+                    forced,
+                    kind,
+                    (&raw mut calls).cast(),
+                    std::ptr::null_mut(),
+                    title,
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            assert_eq!(ret, 1);
+            calls
+        };
+        assert_eq!(calls(None, kind(Some(9), Some(6)), 1), [0]);
+        assert_eq!(calls(None, kind(Some(1), Some(6)), 1), [0]);
+        assert_eq!(calls(None, kind(Some(10), Some(6)), 1), [0]);
+        assert_eq!(calls(None, kind(Some(3), Some(2)), 0), [1]);
+        assert_eq!(calls(None, kind(Some(5), Some(2)), 0), [1]);
+        assert_eq!(calls(Some(true), kind(Some(9), Some(6)), 0), [1]);
+        assert_eq!(calls(Some(false), kind(Some(3), Some(2)), 1), [0]);
     }
 
     fn cand(

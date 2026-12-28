@@ -45,6 +45,32 @@ pub(crate) fn around(address: usize) -> Option<Piece> {
     pieces.range(..=address).next_back().map(|(_, piece)| piece).filter(|piece| address < piece.to).cloned()
 }
 
+// Nerr 7.1 / beef-71 (GPL-3.0-or-later). Only cache successful lookups of process-lifetime memory.
+/// The end of the piece containing this byte. Do not take a COM reference just to check an extent.
+pub(crate) fn end(address: usize) -> Option<usize> {
+    thread_local! {
+        static LAST: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    let (from, to) = LAST.get();
+    if (from..to).contains(&address) {
+        return Some(to);
+    }
+    let pieces = PIECES.read().unwrap_or_else(PoisonError::into_inner);
+    let (_, piece) = pieces.range(..=address).next_back().filter(|(_, p)| address < p.to)?;
+    LAST.set((piece.from, piece.to));
+    Some(piece.to)
+}
+
+/// Adjacent permanent pieces are readable even when no single one covers the entire request.
+pub(crate) fn committed(mut from: usize, len: usize) -> bool {
+    let Some(to) = from.checked_add(len) else { return false };
+    while from < to {
+        let Some(next) = end(from) else { return false };
+        from = next;
+    }
+    true
+}
+
 /// New memory in one piece, whole pages of 64 KiB. Its addresses begin on `align` (0: on such a page).
 pub(crate) fn new(bytes: usize, align: usize) -> Option<usize> {
     let bytes = bytes.next_multiple_of(PAGE);
@@ -112,5 +138,21 @@ mod tests {
         assert!(around(at + 9 * PAGE).is_none() && around(at + 14 * PAGE).is_none());
         // SAFETY: as above.
         assert!([0, 1, 3, 6, 8, 15].iter().all(|&first| unsafe { ((at + first * PAGE) as *const usize).read() } == first));
+    }
+
+    #[test]
+    fn committed_checks_single_adjacent_and_gaps() {
+        let at = range(6 * PAGE, 0, false).unwrap();
+        assert!(committed(at, 0));
+        assert!(!committed(at, PAGE));
+        assert!(fill(at, 2 * PAGE));
+        assert!(fill(at + 2 * PAGE, 2 * PAGE));
+        assert!(fill(at + 5 * PAGE, PAGE));
+        assert!(committed(at, 2 * PAGE));
+        assert!(committed(at + PAGE, 3 * PAGE));
+        assert!(committed(at + 5 * PAGE, PAGE));
+        assert!(!committed(at, 5 * PAGE));
+        assert!(!committed(at + 3 * PAGE, 3 * PAGE));
+        assert!(!committed(usize::MAX - 8, 16));
     }
 }

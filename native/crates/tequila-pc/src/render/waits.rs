@@ -32,6 +32,60 @@ const VERTICES: u32 = (D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCE
 const COPIES: u32 = (D3D12_BARRIER_ACCESS_COPY_DEST.0 | D3D12_BARRIER_ACCESS_COPY_SOURCE.0) as u32;
 const NO_ACCESS: u32 = D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32;
 
+pub(super) fn home_scope() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| super::dlss_inputs::says("LARP_PC_RENDER_HOME_SCOPE"))
+}
+
+/// Global accesses not already covered by the texture-specific returns. Include
+/// readers too: the following list may overwrite a buffer in the same execution.
+#[derive(Clone, Copy, Default, Debug)]
+pub(super) struct Dirty {
+    sync: u32,
+    access: u32,
+    pub(super) unknown: bool,
+}
+
+impl Dirty {
+    #[inline]
+    pub(super) fn shaders(&mut self, graphics: bool, vertices: bool, indices: bool, indirect: bool, uav: bool, rays: bool) {
+        self.sync |= if graphics { VERTEX | PIXEL } else { COMPUTE };
+        self.access |= READ | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 as u32;
+        if vertices {
+            self.access |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 as u32;
+        }
+        if indices {
+            self.sync |= INDEX_INPUT;
+            self.access |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0 as u32;
+        }
+        if indirect {
+            self.sync |= INDIRECT;
+            self.access |= NUMBERS;
+        }
+        if uav {
+            self.access |= WRITTEN;
+        }
+        if rays {
+            self.access |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0 as u32;
+        }
+    }
+
+    pub(super) fn copied(&mut self) {
+        self.sync |= COPY;
+        self.access |= COPIES;
+    }
+
+    /// The next list is independently recorded and may use *any* stage or
+    /// access (including copies or AS builds). It can share this Execute call.
+    pub(super) fn finish(self, waits: &mut Waits) {
+        if self.unknown {
+            waits.all();
+        } else if self.sync != 0 {
+            waits.add(Wait { sync: [self.sync, ALL], access: [self.access, COMMON] });
+        }
+    }
+}
+
 /// The stages and accesses the engine has words for.
 const STAGES: u32 = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000;
 const ACCESSES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x1_0000;
@@ -133,7 +187,9 @@ impl Wait {
             return after == COMMON && before != NO_ACCESS;
         }
         if before == NO_ACCESS || after == NO_ACCESS {
-            return false;
+            // An explicit ordering edge, never a substitute for an incompatible
+            // access pair or a texture transition. Keep both execution scopes.
+            return before == NO_ACCESS && after == NO_ACCESS && home_scope();
         }
         let of_textures = (before | after) & TOGETHER.iter().fold(0, |all, l| all | l);
         TOGETHER.iter().any(|l| of_textures & !l == 0)
@@ -149,7 +205,7 @@ impl Wait {
 
     /// The two in one, where it asks for no pair of stages that neither does.
     fn with(&self, o: &Wait) -> Option<Wait> {
-        if self.sync != o.sync {
+        if self.sync != o.sync || self.access.contains(&NO_ACCESS) || o.access.contains(&NO_ACCESS) {
             return None;
         }
         let either = |i: usize| if self.access[i] == COMMON || o.access[i] == COMMON { COMMON } else { self.access[i] | o.access[i] };
@@ -234,6 +290,38 @@ mod tests {
         assert_eq!((numbers.sync[1], numbers.access[1]), (INDIRECT | COMPUTE, NUMBERS | READ));
         let indices = w(COMPUTE, INDEX_INPUT, WRITTEN, 0x4).unwrap();
         assert_eq!((indices.sync[1], indices.access[1]), (INDEX_INPUT | VERTEX, 0x4 | READ));
+    }
+
+    #[test]
+    fn ordering_alone_never_combines_no_access_with_cache_bits() {
+        let edge = Wait::of([COMPUTE, PIXEL], [NO_ACCESS; 2]).unwrap();
+        assert_eq!(edge.access, if home_scope() { [NO_ACCESS; 2] } else { [COMMON; 2] });
+        assert_eq!(Wait::of([COMPUTE, PIXEL], [NO_ACCESS, READ]).unwrap().access, [COMMON; 2]);
+        let mut waits = Waits::default();
+        waits.add(edge);
+        waits.add(Wait::of(edge.sync, [WRITTEN, READ]).unwrap());
+        assert!(waits.0.iter().all(|w| w.access.iter().all(|&a| a == NO_ACCESS || a & NO_ACCESS == 0)));
+        assert!(waits.0.iter().any(|w| w.covers(&Wait { sync: edge.sync, access: [WRITTEN, READ] })));
+    }
+
+    #[test]
+    fn closing_scope_includes_readers_writers_and_unknown_work() {
+        let mut dirty = Dirty::default();
+        let mut waits = Waits::default();
+        dirty.finish(&mut waits);
+        assert!(waits.none());
+        dirty.shaders(false, false, false, true, true, false);
+        dirty.finish(&mut waits);
+        assert_eq!(waits.0, [Wait { sync: [COMPUTE | INDIRECT, ALL], access: [READ | WRITTEN | NUMBERS | 2, COMMON] }]);
+        dirty.shaders(true, true, true, false, false, false);
+        dirty.copied();
+        dirty.finish(&mut waits);
+        assert_eq!(waits.0.len(), 1);
+        assert_eq!(waits.0[0].sync[0], VERTEX | PIXEL | INDEX_INPUT | COMPUTE | INDIRECT | COPY);
+        assert_eq!(waits.0[0].access[0], READ | WRITTEN | NUMBERS | 2 | VERTICES | COPIES);
+        dirty.unknown = true;
+        dirty.finish(&mut waits);
+        assert_eq!(waits.0, [Wait::FULL]);
     }
 
     #[test]

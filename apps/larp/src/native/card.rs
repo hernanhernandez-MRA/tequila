@@ -2,6 +2,7 @@
 //! process and Native's render/cvv.rs. This module must have no launcher or game state.
 //! From Darner's native/card.rs and nvapi.rs (GPL-3.0-or-later).
 
+use std::cmp::Reverse;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -90,7 +91,7 @@ pub(crate) fn listed(cards: &[(String, u64)]) -> Vec<usize> {
     if large.is_empty() { (0..cards.len()).filter(|&i| first(i)).collect() } else { large }
 }
 
-pub(crate) fn named(cards: &[(IDXGIAdapter1, DXGI_ADAPTER_DESC1)]) -> Vec<(String, u64)> {
+pub(crate) fn named<T>(cards: &[(T, DXGI_ADAPTER_DESC1)]) -> Vec<(String, u64)> {
     cards.iter().map(|(_, said)| (name_of(said), said.DedicatedVideoMemory as u64)).collect()
 }
 
@@ -101,22 +102,50 @@ pub(crate) fn name_of(said: &DXGI_ADAPTER_DESC1) -> String {
     String::from_utf16_lossy(&desc[..len]).trim().to_owned()
 }
 
+/// DXGI can list an integrated GPU ahead of an external one, even for HIGH_PERFORMANCE.
+/// Use only the descriptor here: probing UMA with a device would open the wrong GPU first.
+fn preference(desc: &DXGI_ADAPTER_DESC1) -> (bool, Reverse<usize>) {
+    let vram = desc.DedicatedVideoMemory;
+    let name = || name_of(desc).to_ascii_lowercase().replace("(tm)", "").replace('™', "");
+    let integrated = match desc.VendorId {
+        0x8086 => {
+            let name = name();
+            // Shared memory grows with system RAM even on discrete Arc A/B cards.
+            name.contains("uhd") || name.contains("iris") || name.contains("arc graphics")
+                || (vram < 6 << 30 && (name.contains("arc") || vram <= desc.SharedSystemMemory / 2))
+        }
+        0x1002 => {
+            let name = name();
+            name.contains("radeon graphics") || name.contains("radeon vega") && name.ends_with(" graphics")
+                || name.split_once("radeon ").is_some_and(|(_, model)| {
+                    // Integrated models such as 680M and 780M. RX and Pro names keep their tier.
+                    matches!(model.as_bytes(), [b'0'..=b'9', b'0'..=b'9', b'0'..=b'9', b'm', ..])
+                })
+        }
+        _ => false,
+    };
+    (integrated || vram < 2 << 30, Reverse(vram))
+}
+
 /// Keep the menu's numbering in DXGI order. A preference is a first try, while
 /// a LUID from a successful preflight is binding, even if enumeration changed.
-fn order(cards: &[(String, u64)], ids: &[u64], which: Option<usize>, pin: Option<u64>) -> Result<Vec<usize>, String> {
+pub(crate) fn order<T>(cards: &[(T, DXGI_ADAPTER_DESC1)], which: Option<usize>, pin: Option<u64>) -> Result<Vec<usize>, String> {
     if let Some(id) = pin {
-        return ids.iter().position(|&found| found == id).map(|i| vec![i])
+        return cards.iter().position(|(_, desc)| luid(desc.AdapterLuid) == id).map(|i| vec![i])
             .ok_or_else(|| format!("the selected adapter (LUID {id:016x}) is no longer available"));
     }
     let mut order: Vec<_> = (0..cards.len()).collect();
-    // Prefer substantial dedicated memory, preserving Windows' ordering within each group.
-    order.sort_by_key(|&i| cards[i].1 < 2 << 30);
     if let Some(n) = which {
-        let choice = n.checked_sub(1).and_then(|i| listed(cards).get(i).copied());
+        // Preserve the previous fallback order, including for an unavailable preference.
+        order.sort_by_key(|&i| cards[i].1.DedicatedVideoMemory < 2 << 30);
+        let choice = n.checked_sub(1).and_then(|i| listed(&named(cards)).get(i).copied());
         match choice.and_then(|choice| order.iter().position(|&i| i == choice)) {
             Some(i) => order[..=i].rotate_right(1),
             None => tracing::warn!("PC renderer: no card #{n} on this PC, trying the available adapters"),
         }
+    } else {
+        // Stable for equal cards: keep Windows' preference as the final tie-breaker.
+        order.sort_by_cached_key(|&i| preference(&cards[i].1));
     }
     Ok(order)
 }
@@ -137,9 +166,8 @@ pub(crate) fn cards() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String
 
 pub(crate) fn in_turn(which: Option<usize>) -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
     let all = cards()?;
-    let ids: Vec<_> = all.iter().map(|(_, desc)| luid(desc.AdapterLuid)).collect();
     let pin = std::env::var_os(ADAPTER_LUID).map(|s| parse_luid(&s.to_string_lossy())).transpose()?;
-    let order = order(&named(&all), &ids, which, pin)?;
+    let order = order(&all, which, pin)?;
     Ok(order.into_iter().map(|i| all[i].clone()).collect())
 }
 
@@ -238,6 +266,28 @@ fn visible(status: i32, bytes: u64) -> Result<u64, Refusal> {
     }
 }
 
+/// Whether it is Resizable BAR that is not active: a Windows that has such memory by itself does not have it here, or NVIDIA's driver shows no more
+/// of the card than the usual window. (An older Windows has it from neither, whatever the BIOS says.)
+fn without_rebar(build: Option<u32>, windows: WindowsUpload, why: &Refusal) -> bool {
+    matches!(windows, WindowsUpload::Missing) && (matches!(why, Refusal::Small(_)) || build.is_some_and(|build| build >= ITSELF))
+}
+
+/// What to do about it, for the player: it goes behind the card's name.
+fn turn_rebar_on(vendor: u32) -> String {
+    let (see, card) = match vendor {
+        NVIDIA => (
+            "NVIDIA Control Panel, Help, System Information has to say \"Resizable BAR: Yes\"",
+            " RTX 30 cards may need NVIDIA's firmware update for it as well, and RTX 20 cards and older do not have it.",
+        ),
+        0x1002 => ("AMD Software calls it Smart Access Memory and has to show it as on", " Radeon RX 5000 cards and older may not have it."),
+        _ => ("the graphics driver's own program shows whether it is on", ""),
+    };
+    format!(
+        "runs without Resizable BAR, and the Native version needs it. Turn it on in the BIOS: Resizable BAR and Above 4G Decoding on, CSM off. \
+         Then look whether it works: {see}. If it is on in the BIOS and does not work, update the BIOS.{card} Until then the game runs in Classic."
+    )
+}
+
 /// What a card without such memory is told. `refused`: an older Windows was asked for it, and its Developer Mode is off.
 fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Refusal) -> String {
     let mut text = String::new();
@@ -260,7 +310,7 @@ fn diagnostic(build: Option<u32>, refused: bool, windows: WindowsUpload, why: Re
         Refusal::Driver(error) => text.push_str(&format!("NVIDIA's driver could not be asked for it ({error}).")),
         Refusal::Status(-104) => text.push_str("NVIDIA's driver does not offer it either: NVAPI_NOT_SUPPORTED (-104)."),
         Refusal::Status(code) => text.push_str(&format!("NVIDIA's driver does not offer it either: NvAPI_D3D12_QueryCpuVisibleVidmem returned {code}.")),
-        Refusal::Small(bytes) => text.push_str(&format!("NVIDIA's driver shows only {} MiB of the card's memory (more than 256 MiB required): Resizable BAR is off in the BIOS.", bytes >> 20)),
+        Refusal::Small(bytes) => text.push_str(&format!("NVIDIA's driver shows only {} MiB of the card's memory (more than 256 MiB required): Resizable BAR is not active. It has to be on in the BIOS, and the card's own firmware has to support it.", bytes >> 20)),
     }
     text.push_str(" You can continue in Classic.");
     text
@@ -367,17 +417,24 @@ fn probe(windows: WindowsUpload, vendor: u32, asked: bool, query: impl FnOnce() 
     query().map(Upload::Nvidia)
 }
 
-fn upload(device: &ID3D12Device, vendor: u32, asked: bool) -> Result<Upload, String> {
+/// Why a card has no such memory, and whether that is for want of Resizable BAR.
+struct NoUpload {
+    rebar: bool,
+    why: String,
+}
+
+fn upload(device: &ID3D12Device, vendor: u32, asked: bool) -> Result<Upload, NoUpload> {
     let windows = windows_upload(device);
     match probe(windows, vendor, asked, || seen(device)) {
         Ok(method) => Ok(method),
         Err(why) => {
+            let rebar = without_rebar(windows_build(), windows, &why);
             let why = diagnostic(windows_build(), REFUSED.load(Relaxed), windows, why);
             if shared() {
                 tracing::warn!("PC renderer: {why} Drawing out of shared system memory, which is very slow (LARP_PC_RENDER_SHARED=1)");
                 Ok(Upload::Shared)
             } else {
-                Err(why)
+                Err(NoUpload { rebar, why })
             }
         }
     }
@@ -396,10 +453,14 @@ pub(crate) fn check(device: &ID3D12Device, desc: &DXGI_ADAPTER_DESC1, asked: boo
     let can = Can::of(device, upload.is_ok());
     let lacks = can.lacks();
     if !lacks.is_empty() {
-        let detail = upload.err().map_or(String::new(), |why| format!(". {why}"));
-        return Err(format!("lacks {}{detail}", lacks.join(", ")));
+        return Err(match upload {
+            // (The rest is for a report of a fault.)
+            Err(no) if no.rebar && lacks.len() == 1 => format!("{} [{}]", turn_rebar_on(desc.VendorId), no.why),
+            Err(no) => format!("lacks {}. {}", lacks.join(", "), no.why),
+            Ok(_) => format!("lacks {}", lacks.join(", ")),
+        });
     }
-    Ok((can, upload?))
+    Ok((can, upload.map_err(|no| no.why)?))
 }
 
 /// What this renderer cannot do without, as far as a device says it can.
@@ -468,8 +529,23 @@ impl Can {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn adapter(name: &str, vendor: u32, vram: usize, shared: usize, id: u64) -> ((), DXGI_ADAPTER_DESC1) {
+        let mut desc = DXGI_ADAPTER_DESC1 {
+            VendorId: vendor,
+            DedicatedVideoMemory: vram,
+            SharedSystemMemory: shared,
+            ..Default::default()
+        };
+        desc.AdapterLuid.LowPart = id as u32;
+        desc.AdapterLuid.HighPart = (id >> 32) as i32;
+        for (dst, c) in desc.Description.iter_mut().zip(name.encode_utf16()) {
+            *dst = c;
+        }
+        ((), desc)
+    }
 
     #[test]
     fn shared_memory_has_to_be_asked_for() {
@@ -581,6 +657,23 @@ mod tests {
     }
 
     #[test]
+    fn a_player_without_resizable_bar_is_told_what_to_do() {
+        use WindowsUpload::*;
+        // (As in the reports: an RTX 4060 on Windows 26300, and an RTX 3070 whose driver shows 224 MiB.)
+        assert!(without_rebar(Some(26300), Missing, &Refusal::Status(-104)));
+        assert!(without_rebar(Some(19045), Missing, &Refusal::Small(224 << 20)));
+        assert!(without_rebar(Some(26100), Missing, &Refusal::OtherVendor));
+        // An older Windows may be the reason, and the switches are the player's own.
+        assert!(!without_rebar(Some(19045), Missing, &Refusal::Status(-104)) && !without_rebar(None, Missing, &Refusal::Status(-104)));
+        assert!(!without_rebar(Some(26300), Masked, &Refusal::Status(-104)) && !without_rebar(Some(26300), QueryFailed(-1), &Refusal::Status(-104)));
+        let text = turn_rebar_on(NVIDIA);
+        assert!(["BIOS", "Above 4G Decoding", "Resizable BAR: Yes", "RTX 20", "Classic"].iter().all(|part| text.contains(part)));
+        // One line: the launcher takes the reason from a line of the log.
+        assert!([NVIDIA, 0x1002, 0x8086].iter().all(|&vendor| !turn_rebar_on(vendor).contains(['\n', '\r'])));
+        assert!(!turn_rebar_on(0x1002).contains("NVIDIA"));
+    }
+
+    #[test]
     fn the_selected_luid_survives_reordering_and_duplicate_model_names() {
         let id = luid(windows::Win32::Foundation::LUID { HighPart: -2, LowPart: 0x1234 });
         assert_eq!(format!("{id:016x}"), "fffffffe00001234");
@@ -588,16 +681,17 @@ mod tests {
         for bad in ["", "#2", "1", "000000000000000g", "+000000000000001", "00000000000000000"] {
             assert!(parse_luid(bad).is_err());
         }
-        let cards = [("integrated".into(), 128 << 20), ("RTX".into(), 8 << 30), ("RTX".into(), 8 << 30), ("other".into(), 4 << 30)];
-        let ids = [1, 2, id, 4];
-        assert_eq!(order(&cards, &ids, None, None).unwrap(), [1, 2, 3, 0]);
-        assert_eq!(order(&cards, &ids, Some(2), None).unwrap(), [3, 1, 2, 0]);
-        assert_eq!(order(&cards, &ids, Some(2), Some(id)).unwrap(), [2]);
-        assert_eq!(order(&cards, &[1, id, 2, 4], Some(2), Some(id)).unwrap(), [1]);
-        assert!(order(&cards, &ids, Some(1), Some(42)).unwrap_err().contains("no longer available"));
+        let card = |name, vram, id| adapter(name, NVIDIA, vram, 0, id);
+        let mut cards = [card("integrated", 128 << 20, 1), card("RTX", 8 << 30, 2), card("RTX", 8 << 30, id), card("other", 4 << 30, 4)];
+        assert_eq!(order(&cards, None, None).unwrap(), [1, 2, 3, 0]);
+        assert_eq!(order(&cards, Some(2), None).unwrap(), [3, 1, 2, 0]);
+        assert_eq!(order(&cards, Some(2), Some(id)).unwrap(), [2]);
+        assert!(order(&cards, Some(1), Some(42)).unwrap_err().contains("no longer available"));
         // A preferred adapter that cannot draw must leave capable alternatives in the search.
         let capable = [false, false, true, false];
-        let winner = order(&cards, &ids, Some(2), None).unwrap().into_iter().find(|&i| capable[i]);
-        assert_eq!(winner.map(|i| ids[i]), Some(id));
+        let winner = order(&cards, Some(2), None).unwrap().into_iter().find(|&i| capable[i]);
+        assert_eq!(winner.map(|i| luid(cards[i].1.AdapterLuid)), Some(id));
+        cards.swap(1, 2);
+        assert_eq!(order(&cards, Some(2), Some(id)).unwrap(), [1]);
     }
 }

@@ -1,11 +1,9 @@
-use std::sync::MutexGuard;
-
 use super::pe::sample;
 use super::*;
 
 /// `CHANGES` refuses a second change, so the tests that change something take
 /// turns.
-fn turn() -> MutexGuard<'static, ()> {
+pub(crate) fn turn() -> MutexGuard<'static, ()> {
     static TURN: Mutex<()> = Mutex::new(());
     TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }

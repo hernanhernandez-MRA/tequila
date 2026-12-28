@@ -1,8 +1,15 @@
+export type PathTracing = 'off' | 'lite' | 'full'
 export type Values = Record<string, string>
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Trophies' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Mods' | 'Marketplace' | 'Trophies' | 'Console'
 
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
+export type SettingsTab = 'graphics' | 'upscaling' | 'sound' | 'keybinds' | 'game' | 'advanced'
+/** An output of Windows': its name for it, and the one people see. */
+export interface AudioOutput {
+  id: string
+  name: string
+}
+
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
@@ -30,11 +37,14 @@ export interface LaunchOptions {
   texturePolicy: string | null
   quadPrewarm: boolean
   rainBarriers: string | null
+  amdFoliageFix: boolean
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
+  rrPreset: 'default' | 'D' | 'E' | 'F'
   dlssInt8: string
   rt: string
+  rrForce: boolean
   mipBias: number | null
   subrenderWorkers: number
   cpuProfile: string
@@ -51,13 +61,15 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  steadyLight: boolean
+  rtFarObjects: boolean
+  sharpShadows: boolean
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string
   xboxLed: string
   dsHaptics: boolean
-  dsSpeaker: boolean
-  dsPoliceRadio: boolean
+  dsSpeaker: 'off' | 'police' | 'all'
   dsPs5Feel: string
   dsHapticsGainDb: number | null
   dsSpeakerGainDb: number | null
@@ -307,14 +319,14 @@ export interface SaveSource {
   newest: number
 }
 
-export interface VodkaImportOptions {
+export interface VkImportOptions {
   saves: boolean
   settings: boolean
   bindings: boolean
   launcherOptions: boolean
 }
 
-export interface VodkaProfilePreview {
+export interface VkProfilePreview {
   found: boolean
   autoDetected: boolean
   sourceDir: string
@@ -332,7 +344,7 @@ export interface VodkaProfilePreview {
   detectedOptionsSummary: string
 }
 
-export interface VodkaImportReport {
+export interface VkImportReport {
   filesCopied: number
   backupPath: string
   importedSections: string[]
@@ -379,4 +391,17 @@ export interface TequilaImportReport {
   backupPath: string
   importedSections: string[]
   config: Config
+}
+
+export interface ReportEntry {
+  name: string
+  size: number
+}
+
+export interface ProblemReport {
+  name: string
+  size: number
+  files: ReportEntry[]
+  sessions: (number | null)[]
+  summary: string
 }

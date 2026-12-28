@@ -22,7 +22,7 @@ pub struct Hardware {
     pub cpu_profiles: Vec<Profile>,
 }
 
-// Adapted from VODKA 94ca6b8 (GPL-3.0-or-later). Match larp-ultrawide's
+// Adapted from VK 94ca6b8 (GPL-3.0-or-later). Match larp-ultrawide's
 // physical primary screen size even when Windows display scaling is active.
 #[cfg(windows)]
 fn primary_display() -> Option<(u32, u32)> {

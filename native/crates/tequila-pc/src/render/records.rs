@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use super::fast::Sum;
 use super::resources::Name;
@@ -41,30 +41,78 @@ const STRUCTURE: u32 = 11;
 
 pub(crate) type Words = [u32; 8];
 
+type Shape = [u32; 14];
+const BUFFER_SHAPE: Shape = [BUFFER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Views can outlive the read that produced them. Share one allocation per numbered shape.
+/// Buffers need no lookup, allocation or reference count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SharedShape(Option<Arc<Shape>>);
+
+impl From<Shape> for SharedShape {
+    fn from(shape: Shape) -> Self {
+        Self((shape[0] != BUFFER).then(|| Arc::new(shape)))
+    }
+}
+
+impl std::ops::Deref for SharedShape {
+    type Target = Shape;
+
+    fn deref(&self) -> &Shape {
+        self.0.as_deref().unwrap_or(&BUFFER_SHAPE)
+    }
+}
+
 /// What a record says. `desc`: the view's description, in D3D12's words (`None`: all of the object as it is).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Says {
+pub(crate) enum Decoded<R, const N: usize> {
     Constant { address: u64, size: u32 },
     /// Of the engine's object `resource` ([`super::resources`]).
     Shader { resource: Name, desc: Option<[u32; 10]> },
     Unordered { resource: Name, desc: Option<[u32; 10]> },
     /// Of memory without an object: `resource` describes what lies there; its address is in words 10 and 11 of `desc`.
-    Placed { unordered: bool, resource: [u32; 14], desc: [u32; 16] },
+    Placed { unordered: bool, resource: R, desc: [u32; N] },
 }
 
+// The last four placed words were always zero padding. The layout is fixed at build time.
+const COMPACT: bool = !matches!(option_env!("LARP_PC_RECORDS_OPT"), Some(v) if matches!(v.as_bytes(), b"0"));
+pub(crate) struct Layout<const SHARED: bool>;
+pub(crate) trait Storage {
+    type Resource;
+    type Record;
+}
+impl Storage for Layout<false> {
+    type Resource = Shape;
+    type Record = Decoded<Shape, 16>;
+}
+impl Storage for Layout<true> {
+    type Resource = SharedShape;
+    type Record = Decoded<SharedShape, 12>;
+}
+type Resource = <Layout<COMPACT> as Storage>::Resource;
+type NativeRecord = <Layout<COMPACT> as Storage>::Record;
+const _: () = assert!(size_of::<<Layout<true> as Storage>::Record>() <= 64);
+
+#[cfg(not(test))]
+pub(crate) type Says = NativeRecord;
+// Two test fixtures in views and recorder construct Placed with inline array literals.
+// Expand only at the test boundary, after running the same decoder and shape table as the library.
+#[cfg(test)]
+pub(crate) type Says = <Layout<false> as Storage>::Record;
+
 /// Descriptions that a record has no room for, by the numbers records name them with.
-pub(crate) struct Numbers<K> {
+pub(crate) struct Numbers<K, V = K> {
     numbers: RwLock<HashMap<K, u16>>,
-    list: Box<[OnceLock<K>]>,
+    list: Box<[OnceLock<V>]>,
 }
 
 /// Those of textures the title placed in memory.
-pub(crate) type Shapes = Numbers<[u32; 14]>;
+pub(crate) type Shapes = Numbers<Shape, Resource>;
 /// Room for as many of them as differ. (A game has some thousands: a size, a format, a number of levels.)
 pub(crate) const SHAPES: usize = 1 << 14;
 
-impl<K: Copy + Eq + Hash> Numbers<K> {
-    pub(crate) fn new(room: usize) -> Numbers<K> {
+impl<K: Copy + Eq + Hash, V: From<K>> Numbers<K, V> {
+    pub(crate) fn new(room: usize) -> Self {
         Numbers { numbers: RwLock::default(), list: (0..room.min(1 << 16)).map(|_| OnceLock::new()).collect() }
     }
 
@@ -79,12 +127,12 @@ impl<K: Copy + Eq + Hash> Numbers<K> {
         }
         let n = numbers.len();
         // (The number is given out once the description is there.)
-        self.list.get(n)?.get_or_init(|| *of);
+        self.list.get(n)?.get_or_init(|| V::from(*of));
         numbers.insert(*of, n as u16);
         Some(n as u16)
     }
 
-    pub(crate) fn at(&self, number: usize) -> Option<&K> {
+    pub(crate) fn at(&self, number: usize) -> Option<&V> {
         self.list.get(number)?.get()
     }
 
@@ -223,7 +271,7 @@ pub(crate) fn of_object(unordered: bool, resource: Name, desc: Option<&[u32; 10]
 }
 
 /// The record of a view of memory the title placed something in itself: `resource` describes that, `desc` the view, with the address behind it.
-pub(crate) fn placed(shapes: &Shapes, unordered: bool, resource: &[u32; 14], desc: &[u32; 16], origin: u32) -> Option<Words> {
+pub(crate) fn placed<R: From<Shape>>(shapes: &Numbers<Shape, R>, unordered: bool, resource: &Shape, desc: &[u32; 16], origin: u32) -> Option<Words> {
     let ([a, b, c, d], says) = describe(unordered, desc[..10].try_into().expect("ten"))?;
     let at = fold(u64::from(desc[10]) | u64::from(desc[11]) << 32)?;
     // (What is in the gaps of the description says nothing.)
@@ -278,6 +326,22 @@ fn named(at: u64, w: &Words) -> Name {
 
 /// What one of our records says.
 pub(crate) fn read(shapes: &Shapes, w: &Words) -> Option<Says> {
+    let record: NativeRecord = decode(shapes, w)?;
+    #[cfg(test)]
+    let record = match record {
+        NativeRecord::Constant { address, size } => Says::Constant { address, size },
+        NativeRecord::Shader { resource, desc } => Says::Shader { resource, desc },
+        NativeRecord::Unordered { resource, desc } => Says::Unordered { resource, desc },
+        NativeRecord::Placed { unordered, resource, desc } => {
+            let mut words = [0; 16];
+            words[..desc.len()].copy_from_slice(&desc);
+            Says::Placed { unordered, resource: resource[..].try_into().expect("shape"), desc: words }
+        }
+    };
+    Some(record)
+}
+
+fn decode<R: Clone + From<Shape>, const N: usize>(shapes: &Numbers<Shape, R>, w: &Words) -> Option<Decoded<R, N>> {
     if w[0] != TAG {
         return None;
     }
@@ -286,25 +350,19 @@ pub(crate) fn read(shapes: &Shapes, w: &Words) -> Option<Says> {
     Some(match w[1] & 7 {
         CONSTANTS => {
             let (address, size) = constants_of(w)?;
-            Says::Constant { address, size }
+            Decoded::Constant { address, size }
         }
-        SHADER => Says::Shader { resource: named(at, w), desc: has.then(|| described(false, w)) },
-        UNORDERED => Says::Unordered { resource: named(at, w), desc: has.then(|| described(true, w)) },
+        SHADER => Decoded::Shader { resource: named(at, w), desc: has.then(|| described(false, w)) },
+        UNORDERED => Decoded::Unordered { resource: named(at, w), desc: has.then(|| described(true, w)) },
         kind @ (PLACED_SHADER | PLACED_UNORDERED) => {
             let unordered = kind == PLACED_UNORDERED;
             let view = described(unordered, w);
-            let resource = if view[1] == BUFFER {
-                let mut r = [0; 14];
-                r[0] = BUFFER;
-                r
-            } else {
-                *shapes.at((w[3] >> 16) as usize)?
-            };
-            let mut desc = [0; 16];
+            let resource = if view[1] == BUFFER { R::from(BUFFER_SHAPE) } else { shapes.at((w[3] >> 16) as usize)?.clone() };
+            let mut desc = [0; N];
             desc[..10].copy_from_slice(&view);
             let at = unfold(at);
             (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
-            Says::Placed { unordered, resource, desc }
+            Decoded::Placed { unordered, resource, desc }
         }
         _ => return None,
     })
@@ -340,6 +398,33 @@ mod tests {
             (true, [42, 5, 3, 4, u32::MAX, 1, 0, 0, 0, 0]),
             (true, [42, 8, 3, 4, u32::MAX, 0, 0, 0, 0, 0]),
         ]
+    }
+
+    #[test]
+    fn compact_records_fit_one_cache_line_and_share_placed_shapes() {
+        type Compact = <Layout<true> as Storage>::Record;
+        assert!(size_of::<Compact>() <= 64);
+        assert!(size_of::<Option<Compact>>() <= 64);
+        let shapes = Numbers::<Shape, SharedShape>::new(2);
+        let object = Name { object: 0x1234, turn: 1 };
+        for (unordered, d) in descriptions() {
+            let w = of_object(unordered, object, Some(&d), 1).unwrap();
+            let expected = if unordered { Compact::Unordered { resource: object, desc: Some(d) } } else { Compact::Shader { resource: object, desc: Some(d) } };
+            assert_eq!(decode(&shapes, &w), Some(expected));
+            let shape = if d[1] == BUFFER { BUFFER_SHAPE } else { [3, 0, 0, 0, 640, 0, 480, 1, 28, 1, 0, 0, 0, 0] };
+            let mut desc = [0; 16];
+            desc[..10].copy_from_slice(&d);
+            (desc[10], desc[11]) = (0x8765_4321, 1 << 30 | 0xff);
+            let w = placed(&shapes, unordered, &shape, &desc, 1).unwrap();
+            let Some(Compact::Placed { resource, desc: got, unordered: kind }) = decode(&shapes, &w) else { panic!("missing placed view") };
+            assert_eq!((kind, *resource, &got[..]), (unordered, shape, &desc[..12]));
+            if shape[0] == BUFFER {
+                assert!(resource.0.is_none());
+            } else {
+                assert!(std::ptr::eq(&*resource, &**shapes.at(0).unwrap()));
+            }
+        }
+        assert_eq!(decode(&shapes, &constants(100, 16, 0)), Some(Compact::Constant { address: 100, size: 16 }));
     }
 
     #[test]
@@ -414,7 +499,7 @@ mod tests {
         assert!(numbers.windows(2).all(|w| w[0] == w[1]));
         assert_eq!(shapes.len(), 2000);
         for (n, number) in numbers[0].iter().enumerate() {
-            assert_eq!(shapes.at(number.unwrap().into()), Some(&shape(n as u32)));
+            assert_eq!(shapes.at(number.unwrap().into()).map(|s| &s[..]), Some(&shape(n as u32)[..]));
         }
         for n in 2000..SHAPES as u32 {
             assert!(shapes.number(&shape(n)).is_some());

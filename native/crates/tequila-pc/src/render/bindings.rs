@@ -7,6 +7,7 @@
 //! A word misread here would draw from the wrong buffer and nothing would say so: the digest at the end is keyed by the tool, we cannot
 //! check it. So the reader takes only what it understands whole. A length that does not fit, a register outside its block or without its
 //! entry, a source we have no value for, two views with one place for their shifts or a byte left over refuse the program, with the reason.
+use super::decode;
 use super::desc::Stage;
 use super::plan::{Source, TableView};
 
@@ -127,11 +128,16 @@ impl Bindings {
 
     /// The views with a descriptor table each, and those that share one.
     pub fn split_srvs(&self) -> (&[(u8, TableView)], &[(u8, TableView)]) {
-        self.srvs.split_at(self.srvs.len() - self.bundle)
+        self.srvs.split_at(self.srvs.len().saturating_sub(self.bundle))
     }
 
     /// Reads the data as the pack has it.
     pub fn read(data: &[u8]) -> Result<Self, String> {
+        Self::read_with(data, decode::optimized())
+    }
+
+    /// `sets`: registers and words are told apart by a bit for each, not by sorted copies of their lists.
+    fn read_with(data: &[u8], sets: bool) -> Result<Self, String> {
         let body = data.strip_prefix(TAG).ok_or("binding data without its tag")?;
         let body = body.len().checked_sub(DIGEST).map(|n| &body[..n]).ok_or("binding data without its digest")?;
         let mut r = Reader(body);
@@ -147,9 +153,9 @@ impl Bindings {
         }
         let user_data = r.rows::<4>()?;
         let _console_samplers = r.rows::<4>()?;
-        let static_samplers = r.rows::<10>()?.into_iter().map(static_sampler).collect();
-        let [root_cbvs, root_srvs, root_uavs] = [r.bytes()?.to_vec(), r.bytes()?.to_vec(), r.bytes()?.to_vec()];
-        if !r.rows::<5>()?.is_empty() {
+        let static_samplers = r.rows::<10>()?.map(static_sampler).collect();
+        let [root_cbvs, root_srvs, root_uavs] = [r.bytes()?, r.bytes()?, r.bytes()?];
+        if r.rows::<5>()?.len() != 0 {
             return Err("a view chosen by a root constant".to_owned());
         }
         let halves = r.rows::<2>()?;
@@ -172,43 +178,43 @@ impl Bindings {
             return Err(format!("flags {flags:#x}"));
         }
 
-        let words = words(&user_data, flags & 1 != 0)?;
+        let words = words(user_data, flags & 1 != 0, sets)?;
         // (The table, the word an entry of eight begins at, the end of what is read, and how many reads the code computes the place of.)
         let end = |slot: u32, entry: u32| {
-            let read = constant_reads.iter().find(|read| read[0] == slot && Some(read[1]) == entry.checked_mul(8));
+            let read = constant_reads.clone().find(|read| read[0] == slot && Some(read[1]) == entry.checked_mul(8));
             read.map_or(0, |read| if read[2] <= 0x1_0000 { read[2] } else { 0 })
         };
         let cbvs = taken_cbvs
-            .iter()
-            .map(|&[b, slot, entry]| Ok(Constants { register: byte(b, "a register")?, slot: byte(slot, "a table")?, entry, end: end(slot, entry) }))
+            .map(|[b, slot, entry]| Ok(Constants { register: byte(b, "a register")?, slot: byte(slot, "a table")?, entry, end: end(slot, entry) }))
             .collect::<Result<Vec<_>, String>>()?;
-        let (structures, taken_srvs): (Vec<_>, Vec<_>) = taken_srvs.into_iter().partition(|r| (u32::from(FIRST_STRUCTURE)..u32::from(FIRST_SYSTEM)).contains(&r[0]));
-        let structures = structures
-            .iter()
-            .map(|&[t, slot, entry, places]| match places {
+        let for_rays = |r: &[u32; 4]| (u32::from(FIRST_STRUCTURE)..u32::from(FIRST_SYSTEM)).contains(&r[0]);
+        let structures = taken_srvs
+            .clone()
+            .filter(for_rays)
+            .map(|[t, slot, entry, places]| match places {
                 0 | 1 => Ok(Structure { register: byte(t, "a register")?, slot: byte(slot, "a table")?, entry, places: places == 1 }),
                 n => Err(format!("a structure for rays that wants {n}")),
             })
             .collect::<Result<Vec<_>, String>>()?;
         let raw_srvs = taken_srvs
-            .iter()
-            .map(|&[t, slot, entry, max_bytes]| Ok(RawBuffer { register: byte(t, "a register")?, slot: byte(slot, "a table")?, entry, max_bytes }))
+            .filter(|r| !for_rays(r))
+            .map(|[t, slot, entry, max_bytes]| Ok(RawBuffer { register: byte(t, "a register")?, slot: byte(slot, "a table")?, entry, max_bytes }))
             .collect::<Result<Vec<_>, String>>()?;
-        let root_cbvs = without_taken_out(root_cbvs, cbvs.iter().map(|c| c.register), u8::MAX, "b")?;
-        let root_srvs = without_taken_out(root_srvs, raw_srvs.iter().map(|s| s.register).chain(structures.iter().map(|s| s.register)), FIRST_SYSTEM - 1, "t")?;
+        let root_cbvs = without_taken_out(root_cbvs, cbvs.iter().map(|c| c.register), u8::MAX, "b", sets)?;
+        let mut root_srvs = without_taken_out(root_srvs, raw_srvs.iter().map(|s| s.register).chain(structures.iter().map(|s| s.register)), FIRST_SYSTEM - 1, "t", sets)?;
         let looked_up = structures.iter().filter(|s| s.places).map(|s| s.register);
         let pool = structures.iter().any(|s| s.places).then_some(POOL);
-        let root_uavs = without_taken_out(root_uavs, looked_up.chain(pool), u8::MAX, "u")?;
+        let root_uavs = without_taken_out(root_uavs, looked_up.chain(pool), u8::MAX, "u", sets)?;
         let system = root_srvs.iter().any(|&t| t >= FIRST_SYSTEM);
-        let root_srvs: Vec<u8> = root_srvs.into_iter().filter(|&t| t < FIRST_SYSTEM).collect();
+        root_srvs.retain(|&t| t < FIRST_SYSTEM);
 
         let mut shifts = 0u32;
         for s in &raw_srvs {
             shift_place(s.register - FIRST_TAKEN_OUT, &mut shifts)?;
         }
-        let mut views = |rows: &[[u32; 4]], base: u8, what: &str| -> Result<Vec<(u8, TableView)>, String> {
+        let mut views = |rows: Rows<4>, base: u8, what: &str| -> Result<Vec<(u8, TableView)>, String> {
             let mut out: Vec<(u8, TableView)> = Vec::with_capacity(rows.len());
-            for &[register, slot, entry, shape] in rows {
+            for [register, slot, entry, shape] in rows {
                 let (register, shape) = (byte(register, "a register")?, byte(shape, "a view's shape")?);
                 if out.last().is_some_and(|before| before.0 >= register) {
                     return Err(format!("{what}{register} in space 2 behind a higher register"));
@@ -225,14 +231,13 @@ impl Bindings {
             }
             Ok(out)
         };
-        let srvs = views(&table_srvs, 0, "t")?;
-        let uavs = views(&table_uavs, unordered_shift_base, "u")?;
+        let srvs = views(table_srvs, 0, "t")?;
+        let uavs = views(table_uavs, unordered_shift_base, "u")?;
         // The tool says how many views share a table; one alone has a table of its own like any other.
         let bundle = if bundle > srvs.len() { return Err(format!("{bundle} views of {} in one table", srvs.len())) } else if bundle < 2 { 0 } else { bundle };
 
         let samplers = samplers
-            .iter()
-            .map(|&[s, slot, first, count]| Ok(SamplerRun { register: byte(s, "a register")?, slot: byte(slot, "a table")?, first, count: byte(count, "a number of samplers")? }))
+            .map(|[s, slot, first, count]| Ok(SamplerRun { register: byte(s, "a register")?, slot: byte(slot, "a table")?, first, count: byte(count, "a number of samplers")? }))
             .collect::<Result<Vec<_>, String>>()?;
         let mut taken = 0u32;
         for s in &samplers {
@@ -242,11 +247,11 @@ impl Bindings {
             taken = u32::from(s.register) + u32::from(s.count);
         }
 
-        let halves = entries(halves.iter().map(|&[slot, word]| {
+        let halves = entries(halves.map(|[slot, word]| {
             // (This list counts in words of the table, a record has eight.)
             if word % 8 == 0 { Ok((byte(slot, "a table")?, word / 8)) } else { Err(format!("a half view at word {word} of a table")) }
         }))?;
-        let slot_entries = entries(slot_views.iter().map(|&[slot, entry]| {
+        let slot_entries = entries(slot_views.map(|[slot, entry]| {
             if entry == EVERY_ENTRY { Err("a table read at places the program works out, as numbers of views".to_owned()) } else { Ok((byte(slot, "a table")?, entry)) }
         }))?;
         Ok(Self { stage, words, static_samplers, root_cbvs, root_srvs, root_uavs, system, cbvs, raw_srvs, structures, srvs, bundle, uavs, samplers, halves, slot_entries })
@@ -254,9 +259,11 @@ impl Bindings {
 }
 
 /// Where the words of `b0, space0` come from.
-fn words(rows: &[[u32; 4]], packed: bool) -> Result<Vec<(u32, Source)>, String> {
+fn words(rows: Rows<4>, packed: bool, sets: bool) -> Result<Vec<(u32, Source)>, String> {
     let mut out: Vec<(u32, Source)> = Vec::with_capacity(rows.len());
-    for &[index, slot, from, dword] in rows {
+    // (A bit for each word there was.)
+    let mut seen = 0u64;
+    for [index, slot, from, dword] in rows {
         let source = match from {
             FROM_CONSTANTS => Source::Constant { slot: byte(slot, "a root parameter")?, dword },
             FROM_TABLE if dword == 0 => Source::Table { slot: byte(slot, "a table")?, packed },
@@ -270,9 +277,10 @@ fn words(rows: &[[u32; 4]], packed: bool) -> Result<Vec<(u32, Source)>, String> 
             _ => return Err(format!("word {index} from a source of kind {from} at {dword}")),
         };
         // A root signature has 64 words in all.
-        if index >= 64 || out.iter().any(|w| w.0 == index) {
+        if index >= 64 || if sets { seen >> index & 1 != 0 } else { out.iter().any(|w| w.0 == index) } {
             return Err(format!("word {index} of the constants twice or out of reach"));
         }
+        seen |= 1 << index;
         out.push((index, source));
     }
     Ok(out)
@@ -292,8 +300,12 @@ fn static_sampler([filter, u, v, w, lod_bias, max_anisotropy, comparison, border
 }
 
 /// `registers` of space 1 less those `taken_out` of a table, which must be the ones from [`FIRST_TAKEN_OUT`] to `last`, each once.
-fn without_taken_out(registers: Vec<u8>, taken_out: impl Iterator<Item = u8>, last: u8, what: &str) -> Result<Vec<u8>, String> {
-    let (mut named, own): (Vec<u8>, Vec<u8>) = registers.into_iter().partition(|r| (FIRST_TAKEN_OUT..=last).contains(r));
+fn without_taken_out(registers: &[u8], taken_out: impl Iterator<Item = u8> + Clone, last: u8, what: &str, sets: bool) -> Result<Vec<u8>, String> {
+    // (What does not fit goes the longer way, which says what is wrong.)
+    if sets && let Some(own) = own_registers(registers, taken_out.clone(), last) {
+        return Ok(own);
+    }
+    let (mut named, own): (Vec<u8>, Vec<u8>) = registers.iter().copied().partition(|r| (FIRST_TAKEN_OUT..=last).contains(r));
     let mut entries: Vec<u8> = taken_out.collect();
     named.sort_unstable();
     entries.sort_unstable();
@@ -306,6 +318,44 @@ fn without_taken_out(registers: Vec<u8>, taken_out: impl Iterator<Item = u8>, la
         return Err(format!("a register of {what}{each:?} in space 1 twice"));
     }
     Ok(own)
+}
+
+/// The same with a bit for each register; `None`: they do not fit together.
+fn own_registers(registers: &[u8], mut taken_out: impl Iterator<Item = u8>, last: u8) -> Option<Vec<u8>> {
+    let (mut named, mut entries) = (Registers::default(), Registers::default());
+    if !registers.iter().all(|&r| named.takes(r)) || !taken_out.all(|r| entries.takes(r)) {
+        return None;
+    }
+    let taken = |r: &u8| (FIRST_TAKEN_OUT..=last).contains(r);
+    // As many as are named, each of them named, are the same ones.
+    let count = registers.iter().filter(|r| taken(r)).count();
+    if entries.count() != count || !registers.iter().filter(|r| taken(r)).all(|&r| entries.has(r)) {
+        return None;
+    }
+    let mut own = Vec::with_capacity(registers.len() - count);
+    own.extend(registers.iter().filter(|r| !taken(r)));
+    Some(own)
+}
+
+/// A bit for each register of a space.
+#[derive(Default)]
+struct Registers([u128; 2]);
+
+impl Registers {
+    fn has(&self, r: u8) -> bool {
+        self.0[usize::from(r >> 7)] >> (r & 127) & 1 != 0
+    }
+
+    /// Whether it was not there yet.
+    fn takes(&mut self, r: u8) -> bool {
+        let new = !self.has(r);
+        self.0[usize::from(r >> 7)] |= 1 << (r & 127);
+        new
+    }
+
+    fn count(&self) -> usize {
+        (self.0[0].count_ones() + self.0[1].count_ones()) as usize
+    }
 }
 
 /// Takes place `at` for a raw view's shift.
@@ -330,15 +380,39 @@ fn byte(v: u32, what: &str) -> Result<u8, String> {
 
 struct Reader<'a>(&'a [u8]);
 
+/// Rows of `N` words as they stand in the data: read where they are, no copy of the list is made.
+#[derive(Clone)]
+struct Rows<'a, const N: usize>(std::slice::Iter<'a, [[u8; 4]; N]>);
+
+impl<const N: usize> Iterator for Rows<'_, N> {
+    type Item = [u32; N];
+
+    fn next(&mut self) -> Option<[u32; N]> {
+        self.0.next().map(|row| row.map(u32::from_le_bytes))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl<const N: usize> ExactSizeIterator for Rows<'_, N> {}
+
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
-        let (head, rest) = self.0.split_at_checked(n).ok_or_else(|| format!("binding data that ends {} bytes too early", n - self.0.len()))?;
+        let (head, rest) = self.0.split_at_checked(n).ok_or_else(|| self.ends_early(n))?;
         self.0 = rest;
         Ok(head)
     }
 
     fn word(&mut self) -> Result<u32, String> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
+        let (word, rest) = self.0.split_first_chunk().ok_or_else(|| self.ends_early(4))?;
+        self.0 = rest;
+        Ok(u32::from_le_bytes(*word))
+    }
+
+    fn ends_early(&self, wanted: usize) -> String {
+        format!("binding data that ends {} bytes too early", wanted - self.0.len())
     }
 
     fn byte(&mut self, what: &str) -> Result<u8, String> {
@@ -352,10 +426,9 @@ impl<'a> Reader<'a> {
     }
 
     /// A list of rows of `N` words behind its length. (The bytes are taken first: an absurd length costs no memory.)
-    fn rows<const N: usize>(&mut self) -> Result<Vec<[u32; N]>, String> {
+    fn rows<const N: usize>(&mut self) -> Result<Rows<'a, N>, String> {
         let n = self.word()? as usize;
-        let words = |row: &[u8]| std::array::from_fn(|i| u32::from_le_bytes(row[4 * i..4 * i + 4].try_into().expect("four bytes")));
-        Ok(self.take(n * 4 * N)?.chunks_exact(4 * N).map(words).collect())
+        Ok(Rows(self.take(n * 4 * N)?.as_chunks::<4>().0.as_chunks::<N>().0.iter()))
     }
 }
 
@@ -543,7 +616,48 @@ pub(crate) mod tests {
             for v in [u32::MAX, 0x8000_0000, 0x4000_0001, 256, 64] {
                 let mut data = whole.clone();
                 data[at..at + 4].copy_from_slice(&v.to_le_bytes());
-                let _ = Bindings::read(&data);
+                same_either_way(&data);
+            }
+        }
+    }
+
+    /// With a bit for each register and word or with sorted lists: the same program, or the same reason against it.
+    fn same_either_way(data: &[u8]) {
+        let (sets, lists) = (Bindings::read_with(data, true), Bindings::read_with(data, false));
+        // (As text: a wrong word can be a number of a sampler's that is none, which equals nothing.)
+        assert_eq!(format!("{sets:?}"), format!("{lists:?}"));
+    }
+
+    #[test]
+    fn registers_are_told_apart_the_same_either_way() {
+        for whole in [full().written(), tracing().written(), Data::of(COMPUTE).written(), Data::of(MESH).with_words(64).written()] {
+            assert!(Bindings::read_with(&whole, true).is_ok());
+            same_either_way(&whole);
+            for n in 0..whole.len() {
+                same_either_way(&whole[..n]);
+            }
+            // Any single byte another, at the borders of what registers are for: those of the root views are bytes.
+            for at in 4..whole.len() - DIGEST {
+                for v in [0, 1, 3, 6, 11, 127, 128, 129, 130, 248, 252, 254, 255] {
+                    let mut data = whole.clone();
+                    data[at] = v;
+                    same_either_way(&data);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn registers_taken_out_are_known_from_their_bits() {
+        let cases: [(&[u8], &[u8]); 12] = [
+            (&[], &[]), (&[6, 128, 3, 129], &[129, 128]), (&[127, 0, 255], &[255]), (&[128, 128], &[128]), (&[128, 128], &[128, 128]),
+            (&[128], &[128, 128]), (&[5, 5], &[]), (&[128], &[]), (&[], &[128]), (&[128, 129], &[128, 130]), (&[3], &[3]), (&[252, 1, 252], &[]),
+        ];
+        for (registers, entries) in cases {
+            for last in [FIRST_SYSTEM - 1, u8::MAX] {
+                let of = |sets| without_taken_out(registers, entries.iter().copied(), last, "t", sets);
+                assert_eq!(of(true), of(false), "{registers:?} {entries:?} to {last}");
+                assert_eq!(own_registers(registers, entries.iter().copied(), last), of(false).ok(), "{registers:?} {entries:?} to {last}");
             }
         }
     }

@@ -218,8 +218,13 @@ void comp_main()
 {
     uint4 _85 = asuint(_62_m0[1u]);
     uint _87 = gl_WorkGroupID.x + _85.w;
+#ifdef LARP_PC_SHADOW_TILE
+    // SV_GroupIndex is in [0,31] for this one-wave group.
+    uint _95 = WaveGetLaneIndex();
+#else
     uint _90 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _95 = (_90 & 4294967264u) + WaveGetLaneIndex();
+#endif
     uint _101 = _85.y;
     uint _109 = rt_table_offset(_101 + 128u);
     uint _133 = _85.x;
@@ -227,10 +232,17 @@ void comp_main()
     uint _137 = _136.x;
     uint _138 = _136.y;
     uint _139 = _136.z;
+#ifdef LARP_PC_SHADOW_TILE
+    // As in fb515ca9, let only the first active lane fetch the packed
+    // tile. Broadcast the one word before splitting its two bytes and flags.
+    uint tile = 0u;
+    if (WaveIsFirstLane())
+#else
     uint _231;
     uint _232;
     uint _233;
     if (firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+#endif
     {
         uint _151 = table_lists.Load(rt_table_offset(_101 + 448u));
         bool _153 = (_151 >> 31u) != 0u;
@@ -240,7 +252,11 @@ void comp_main()
         uint _202 = rt_view_shift(_191);
         uint _204 = (asuint(asfloat(heap_ByteAddressBuffer(_158).Load<uint>((min((_153 ? (_151 << 4u) : 0u), 2147483584u) >> 2u) * 4 + 0))) & 31u) << 3u;
         uint _205 = _204 + _202;
-        uint _220 = WaveReadLaneFirst(asuint(heap_RWBuffer_float4(min(table_lists.Load(rt_table_offset(_133 + 1920u)), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_192).Load<uint>((min(((_205 < _202) ? _204 : _205), 2147483584u) >> 2u) * 4 + 0))) + (_87 >> 3u)), 134217727u)].xxxx.x));
+        uint packedTile = asuint(heap_RWBuffer_float4(min(table_lists.Load(rt_table_offset(_133 + 1920u)), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_192).Load<uint>((min(((_205 < _202) ? _204 : _205), 2147483584u) >> 2u) * 4 + 0))) + (_87 >> 3u)), 134217727u)].xxxx.x);
+#ifdef LARP_PC_SHADOW_TILE
+        tile = packedTile;
+#else
+        uint _220 = WaveReadLaneFirst(packedTile);
         _231 = (_220 >> 16u) & 65535u;
         _232 = ((_220 >> 8u) & 255u) << 4u;
         _233 = (_220 & 255u) << 4u;
@@ -250,6 +266,7 @@ void comp_main()
         _231 = 0u;
         _232 = 0u;
         _233 = 0u;
+#endif
     }
     uint _238 = table_lists.Load(_109);
     uint _246 = rt_view_shift(_238);
@@ -261,17 +278,27 @@ void comp_main()
     float _269 = _267.y;
     float _270 = _267.z;
     float _271 = _267.w;
+#ifdef LARP_PC_SHADOW_TILE
+    tile = WaveReadLaneFirst(tile);
+    uint _275 = (tile & 255u) << 4u;
+    uint _276 = ((tile >> 8u) & 255u) << 4u;
+#else
     uint4 _272 = WaveActiveBallot(true);
     uint _274 = firstbitlow(_272.x);
     uint _275 = WaveReadLaneAt(_233, _274);
     uint _276 = WaveReadLaneAt(_232, _274);
+#endif
     uint _277 = _275 + (((_87 << 3u) & 8u) + (_95 % 8u));
     uint _278 = _276 + (((_87 << 1u) & 12u) + ((_95 / 8u) % 4u));
     float _279 = float(_277);
     uint _280 = asuint(_279);
     float _281 = float(_278);
     uint _282 = asuint(_281);
+#ifdef LARP_PC_SHADOW_TILE
+    uint _283 = tile >> 16u;
+#else
     uint _283 = WaveReadLaneAt(_231, _274);
+#endif
     if ((_279 < _268) && (_281 < _269))
     {
         uint _291 = rt_table_offset(_101 + 352u);

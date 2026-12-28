@@ -59,6 +59,8 @@ pub enum Target {
     /// The size its model works at, each side as a part of the picture's
     /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
     NeuralRenderingScale,
+    /// How DLSS 5's model works on the picture, each 0 to 1.
+    NrLevel(NrLevel),
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -81,7 +83,8 @@ pub enum Target {
     /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
     /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
     DisplayMode,
-    /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
+    /// HDR output (`larp_gpu::hdr::ask`): 0 off (SDR), 1 on (HDR10), 2 RenoDX
+    /// HDR (HDR10 with a grading of the scene before the interface).
     Hdr,
     /// Nits the title's interface planes and the layer's overlays are
     /// shown at on an HDR10 output (`larp_gpu::hdr::ask_paper_white`).
@@ -93,6 +96,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// How much of the title's warm tint stays, 0 to 1 (`larp_hle::color_filter`).
+    ColorFilter,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// F9 performance overlay background opacity (how much of the game shows through).
@@ -119,6 +124,7 @@ impl Target {
             Target::BeerRr => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
+            Target::NrLevel(of) => Some(of.usual()),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -134,7 +140,7 @@ impl Target {
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
             Target::PerfAlerts => Some("auto"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::ColorFilter | Target::PanelScale => Some("100%"),
             Target::PanelOpacity => Some("80%"),
         }
     }
@@ -155,6 +161,7 @@ impl Target {
             | Target::BeerRr
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
+            | Target::NrLevel(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -166,10 +173,36 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::ColorFilter
             | Target::PanelScale
             | Target::PanelOpacity
             | Target::RainFix
             | Target::PerfAlerts => false,
+        }
+    }
+}
+
+/// What DLSS 5's model is told of its work ([`Target::NrLevel`]). From Beer 0.15.6's rows for it
+/// (`dlss_nr_intensity`, `_structure`, `_tone`, `_skin`; GPL-3.0-or-later), with the defaults Tequila always gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NrLevel {
+    /// How much of its change the picture gets.
+    Intensity,
+    /// Fine detail.
+    Structure,
+    /// Light and dark, area by area.
+    Tone,
+    /// Fine detail of skin; below 0: as the model likes.
+    Skin,
+}
+
+impl NrLevel {
+    /// The text of what it is if nothing is chosen.
+    pub const fn usual(self) -> &'static str {
+        match self {
+            NrLevel::Intensity | NrLevel::Structure => "100%",
+            NrLevel::Tone => "0%",
+            NrLevel::Skin => "auto",
         }
     }
 }
@@ -387,6 +420,19 @@ pub struct Setting<T: SettingTarget = Target> {
 }
 
 impl Setting {
+    /// The choice another word for it means: `hdr` takes `hdr10` for `on`,
+    /// and the usual words of a switch. Any other value as it is.
+    pub fn choice_word<'a>(&self, value: &'a str) -> &'a str {
+        if self.target != Target::Hdr {
+            return value;
+        }
+        match value.trim() {
+            v if ["hdr10", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)) => "on",
+            v if ["false", "no"].iter().any(|w| v.eq_ignore_ascii_case(w)) => "off",
+            v => v,
+        }
+    }
+
     /// The launcher calls the profile-dependent upscaler default Auto.
     pub fn is_default_value(&self, value: &str) -> bool {
         value.eq_ignore_ascii_case("default")
@@ -513,6 +559,8 @@ pub const PRESENTATION_SETTINGS: &[Setting<PresentationTarget>] = &[
 ];
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// Ray Reconstruction that is never paused for low memory (`LARP_RR_FORCE=1`).
+pub const RR_FORCE: &str = "force on";
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -577,6 +625,25 @@ const PANEL_SCALES: &[Choice] = &[
 
 /// `perf_alerts`, in the order the launcher and F10 offer them.
 const PERF_ALERTS: &[Choice] = &[c("auto", 1.0), c("always", 2.0), c("off", 0.0)];
+
+/// Shares of the whole.
+const PERCENT: &[Choice] = &[
+    c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
+    c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
+    c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
+];
+/// Levels of DLSS 5's model.
+const NR_LEVELS: &[Choice] = &[
+    c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
+    c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
+    c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
+];
+const NR_SKIN: &[Choice] = &[
+    c("auto", -1.0),
+    c("0%", 0.00), c("5%", 0.05), c("10%", 0.10), c("15%", 0.15), c("20%", 0.20), c("25%", 0.25), c("30%", 0.30),
+    c("35%", 0.35), c("40%", 0.40), c("45%", 0.45), c("50%", 0.50), c("55%", 0.55), c("60%", 0.60), c("65%", 0.65),
+    c("70%", 0.70), c("75%", 0.75), c("80%", 0.80), c("85%", 0.85), c("90%", 0.90), c("95%", 0.95), c("100%", 1.00),
+];
 
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
@@ -687,10 +754,10 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "hdr",
         page: Page::Picture,
-        label: "HDR10",
-        about: "HDR10 output (BT.2020 PQ). Requires Windows HDR turned on for your display; falls back cleanly to SDR otherwise.",
+        label: "HDR",
+        about: "HDR10: the game's own picture. RenoDX HDR: softer highlights that keep their colour, deeper shadows. Needs HDR on in Windows, else SDR.",
         target: Target::Hdr,
-        choices: TitleChoices::Fixed(&[c("off", 0.0), c("on", 1.0)]),
+        choices: TitleChoices::Fixed(&[c("off", 0.0), c("on", 1.0), c("renodx", 2.0)]),
         when: When::Start("the title queries HDR capability once at startup"),
         env: Some("LARP_HDR"),
     },
@@ -760,10 +827,11 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply. Above 60 the title still asks for a 60 Hz device
         // clock; the layer's frame clock runs at the cap instead (larp-gpu
-        // frame.rs effective_interval_us), as for 40.
+        // frame.rs effective_interval_us), as for 25 and 40.
         target: field(0x660, Kind::U32),
         choices: TitleChoices::Fixed(&[
             c("20", 20.0),
+            c("25", 25.0),
             c("30", 30.0),
             c("40", 40.0),
             c("60", 60.0),
@@ -839,9 +907,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "ray_reconstruction",
         page: Page::Picture,
         label: "Ray Reconstruction",
-        about: "Use DLSS to denoise ray-traced reflections and shadows. Requires nvngx_dlssd.dll. The title's spatial filters are configured at startup.",
+        about: "DLSS cleans up ray tracing. Force on: not paused at low VRAM, also for Max RT (next start). Can overfill VRAM and stutter.",
         target: Target::RayReconstruction,
-        choices: TitleChoices::Fixed(&[c("off", 0.0), c("on", 1.0)]),
+        choices: TitleChoices::Fixed(&[c("off", 0.0), c("on", 1.0), c(RR_FORCE, 2.0)]),
         when: When::Now,
         env: Some("LARP_RR"),
     },
@@ -924,6 +992,46 @@ pub const SETTINGS: &[Setting] = &[
         choices: TitleChoices::Fixed(&[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)]),
         when: When::Now,
         env: Some("LARP_FRAME_WARP_MAX_DEG"),
+    },
+    Setting {
+        key: "nr_intensity",
+        page: Page::Picture,
+        label: "NR Intensity",
+        about: "How strongly DLSS 5 changes the picture. 100% is its full effect, 0% leaves the picture as it was.",
+        target: Target::NrLevel(NrLevel::Intensity),
+        choices: TitleChoices::Fixed(NR_LEVELS),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_structure",
+        page: Page::Picture,
+        label: "NR Local Structure",
+        about: "How much DLSS 5 works on fine detail such as textures, edges and hair. Lower is softer. Skin has its own row.",
+        target: Target::NrLevel(NrLevel::Structure),
+        choices: TitleChoices::Fixed(NR_LEVELS),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_tone",
+        page: Page::Picture,
+        label: "NR Local Tone",
+        about: "How much DLSS 5 lightens and darkens parts of the picture. 0% leaves that to the game's own lighting.",
+        target: Target::NrLevel(NrLevel::Tone),
+        choices: TitleChoices::Fixed(NR_LEVELS),
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "nr_skin",
+        page: Page::Picture,
+        label: "NR Skin Structure",
+        about: "The same as NR Local Structure, for skin alone. Auto leaves it to NVIDIA's model.",
+        target: Target::NrLevel(NrLevel::Skin),
+        choices: TitleChoices::Fixed(NR_SKIN),
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "texture_detail",
@@ -1010,6 +1118,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: TitleChoices::Fixed(SWITCH),
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "yellow_filter",
+        page: Page::Picture,
+        label: "Yellow filter",
+        about: "How much of the game's warm yellow-green tint stays. 100% is the game's own look, 0% has none. (1.0.2.1)",
+        target: Target::ColorFilter,
+        choices: TitleChoices::Fixed(PERCENT),
+        when: When::Now,
+        env: Some("LARP_YELLOW_FILTER"),
     },
     Setting {
         key: "draw_scale",
@@ -1280,6 +1398,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_frame_rate_cap_offers_the_rates_the_launcher_does() {
+        let def = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap();
+        let rates: Vec<f64> = def.choices.iter().map(|c| c.value).collect();
+        assert_eq!(rates, [20.0, 25.0, 30.0, 40.0, 60.0, 80.0, 100.0, 120.0, 144.0, 240.0]);
+        for c in def.choices {
+            assert_eq!(c.text.parse::<f64>().unwrap(), c.value);
+        }
+    }
+
+    #[test]
     fn taa_zero_follows_the_live_upscaler_without_changing_the_saved_pick() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1415,6 +1543,18 @@ mod tests {
     }
 
     #[test]
+    fn the_levels_of_dlss_5_are_live_and_start_as_they_were() {
+        for (key, usual) in [("nr_intensity", "100%"), ("nr_structure", "100%"), ("nr_tone", "0%"), ("nr_skin", "auto")] {
+            let s = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert!(matches!(s.target, Target::NrLevel(_)) && s.when == When::Now && !s.target.in_block(), "{key}");
+            assert_eq!(s.target.layer_default(), Some(usual), "{key}");
+            assert!(s.choices.iter().any(|c| c.text == usual), "{key}");
+            assert!(s.choices.iter().all(|c| (0.0..=1.0).contains(&c.value) || (key == "nr_skin" && c.text == "auto")), "{key}");
+            assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
+        }
+    }
+
+    #[test]
     fn rain_fix_is_a_live_override_with_an_editable_default() {
         let def = SETTINGS.iter().find(|s| s.key == "rain_fix").unwrap();
         assert_eq!(def.page, Page::Picture);
@@ -1494,6 +1634,23 @@ mod tests {
         let hdr = SETTINGS.iter().position(|s| s.key == "hdr").unwrap();
         let keys: Vec<_> = SETTINGS[hdr + 1..hdr + 5].iter().map(|s| s.key).collect();
         assert_eq!(keys, ["hdr_peak_brightness", "hdr_black_level", "hdr_brightness", "hdr_paper_white"]);
+    }
+
+    #[test]
+    fn hdr_is_off_hdr10_or_renodx() {
+        let def = SETTINGS.iter().find(|s| s.key == "hdr").unwrap();
+        let choices: Vec<_> = def.choices.iter().map(|c| (c.text, c.value)).collect();
+        assert_eq!(choices, [("off", 0.0), ("on", 1.0), ("renodx", 2.0)]);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert_eq!(def.env, Some("LARP_HDR"));
+        assert!(lines(def.about, 74) <= 2, "{}", def.about);
+        for (word, choice) in [
+            ("hdr10", "on"), (" HDR10 ", "on"), ("true", "on"), ("no", "off"), ("renodx", "renodx"), ("2", "2"), ("on", "on"),
+        ] {
+            assert_eq!(def.choice_word(word), choice, "{word}");
+        }
+        let other = SETTINGS.iter().find(|s| s.key == "reflex").unwrap();
+        assert_eq!(other.choice_word("hdr10"), "hdr10");
     }
 
     #[test]

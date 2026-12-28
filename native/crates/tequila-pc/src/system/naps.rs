@@ -202,15 +202,33 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     }
 }
 
+/// One of the short waits that Windows would round up. What is ready already needs no timer: a wait of no time takes it (once, as any other wait
+/// would), and only one that found nothing goes on to [`wait_for`]. `None`: a Windows without such timers.
+fn short_wait(what: HANDLE, ms: u32) -> Option<u32> {
+    // SAFETY: the handle the engine gave for a wait of its own.
+    unsafe {
+        let error = GetLastError();
+        let answer = WaitForSingleObject(what, 0);
+        if answer == WAIT_FAILED {
+            return Some(answer);
+        }
+        SetLastError(error);
+        if answer != WAIT_TIMEOUT {
+            return Some(answer);
+        }
+    }
+    wait_for(what, ms * 1000)
+}
+
 extern "system" fn wait(what: HANDLE, ms: u32) -> u32 {
     // SAFETY: as the engine asked.
-    is_short(ms).then(|| wait_for(what, ms * 1000)).flatten().unwrap_or_else(|| unsafe { WaitForSingleObject(what, ms) })
+    is_short(ms).then(|| short_wait(what, ms)).flatten().unwrap_or_else(|| unsafe { WaitForSingleObject(what, ms) })
 }
 
 extern "system" fn wait_ex(what: HANDLE, ms: u32, alertable: i32) -> u32 {
     let ours = alertable == 0 && is_short(ms);
     // SAFETY: as the engine asked.
-    ours.then(|| wait_for(what, ms * 1000)).flatten().unwrap_or_else(|| unsafe { WaitForSingleObjectEx(what, ms, alertable) })
+    ours.then(|| short_wait(what, ms)).flatten().unwrap_or_else(|| unsafe { WaitForSingleObjectEx(what, ms, alertable) })
 }
 
 #[cfg(test)]
@@ -231,6 +249,22 @@ mod tests {
         assert!(is_short(1) && is_short(2) && !is_short(0) && !is_short(3) && !is_short(INFINITE));
         assert_eq!((load_us(None), load_us(Some("?")), load_us(Some("0")), load_us(Some(" 400 ")), load_us(Some("5000"))), (800, 800, 1000, 400, 1000));
         assert!(short(None) && short(Some(" ON ")) && !short(Some("0")) && !short(Some("")));
+    }
+
+    #[test]
+    fn a_wait_for_what_is_ready_takes_exactly_one_signal() {
+        let [event, _other] = two_events().unwrap();
+        let handle = event.as_raw_handle();
+        for (ms, ex) in [(1, None), (2, Some(0)), (1, Some(1)), (1000, None), (1000, Some(0))] {
+            // SAFETY: an event of the test's that resets itself, set before every wait.
+            unsafe {
+                assert_ne!(SetEvent(handle), 0);
+                SetLastError(4567);
+                let result = ex.map_or_else(|| wait(handle, ms), |alertable| wait_ex(handle, ms, alertable));
+                assert_eq!((result, GetLastError()), (WAIT_OBJECT_0, 4567));
+                assert_eq!(WaitForSingleObject(handle, 0), WAIT_TIMEOUT);
+            }
+        }
     }
 
     #[test]

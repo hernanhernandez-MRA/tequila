@@ -368,11 +368,6 @@ fn reset_pick(key: &str, choices: &[&str]) -> Option<Option<usize>> {
     }
 }
 
-/// The local time as a file name can hold it: `2026-11-27 23-45-10`.
-fn stamp() -> String {
-    crate::panels::f1::base::save_share::stamp()
-}
-
 /// EXPORT SAVE: the game's save into a new zip in `Saves`.
 pub(super) fn export_save(s: &mut State) {
     match crate::player::export_save() {
@@ -659,6 +654,8 @@ const OFFER_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// recorded ([`rig::OFFERED_KEY`] in the menu's own file) and the question never comes back; F1's
 /// AUTO-DETECT applies the picks later. Call before the console is chosen and before the
 /// settings file is read ([`super::load`]).
+// (Kept as Darner has it: no start calls it here yet.)
+#[allow(dead_code)]
 pub fn first_start_auto_detect(settings: &Path) {
     let values = super::menu_values(settings);
     if !offer_due(&values) || !can_ask() {
@@ -771,6 +768,8 @@ pub fn resolution_for_monitor((w, h): (u32, u32)) -> Option<&'static str> {
 /// The title's own default is 3840x2160 whatever the monitor: on a 2560x1440 one every frame
 /// was made at 4K and scaled down, and frame generation's pacing looked wrong (players' .02
 /// reports). The menu's `resolution_fitted` key keeps this to once.
+// (Kept as Darner has it: no start calls it here yet.)
+#[allow(dead_code)]
 pub fn fit_resolution_to_monitor(settings: &Path, series_s: bool, monitor: Option<(u32, u32)>) {
     let Some(monitor) = monitor else { return };
     if series_s || std::env::var_os("LARP_RESOLUTION").is_some_and(|v| !v.is_empty()) {

@@ -3,22 +3,24 @@
 //!
 //! The engine keeps every file open it has once opened, and knows it by an object ([`GameFile`]) that is made here. A packed file is cut into
 //! blocks, each packed for itself; a table at its beginning says where they are.
+//!
+//! Reads past Windows' copy in memory ([`File::from_drive`]) are from Darner 6c3248b9 (GPL-3.0-or-later).
 
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, c_char};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_HANDLE_EOF, GENERIC_READ, GetLastError, HANDLE, INVALID_HANDLE_VALUE, SetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
     GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReadFile,
 };
-use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::System::IO::OVERLAPPED;
+use windows_sys::Win32::System::Threading::SetEvent;
 
 use super::imports::Ours;
 use super::reads::{self, Packing, Read, Source};
@@ -35,12 +37,25 @@ impl Drive {
         while folder.last().is_some_and(|&end| end == u16::from(b'\\') || end == u16::from(b'/')) {
             folder.pop();
         }
-        Drive { letter, folder }
+        Drive { letter: letter.to_ascii_lowercase(), folder }
     }
 }
 
-/// The game's own (`g`), and the one for what it needs only for a while (`t`).
-static DRIVES: OnceLock<[Drive; 2]> = OnceLock::new();
+/// The game's files, its temporary files and the player's persistent local storage. These letters belong only to the game.
+static DRIVES: OnceLock<[Drive; 3]> = OnceLock::new();
+pub(super) const STORAGE: &str = r"R:\";
+
+fn mounts(folder: &Path, temporary: &Path, storage: &Path) -> [Drive; 3] {
+    // Startup has made these folders. Their absolute, verbatim Windows names also work beyond MAX_PATH.
+    let mount = |letter, folder: &Path| match folder.canonicalize() {
+        Ok(root) => Drive::new(letter, &root),
+        Err(why) => {
+            tracing::warn!("files: cannot resolve {}, using it as given: {why}", folder.display());
+            Drive::new(letter, folder)
+        }
+    };
+    [mount(b'g', folder), mount(b't', temporary), mount(STORAGE.as_bytes()[0], storage)]
+}
 
 /// How many words the engine has room for in a path, with its end.
 const ROOM: usize = 256;
@@ -52,30 +67,83 @@ fn spelled(path: &str) -> String {
     path.replace('/', "\\")
 }
 
-/// Where that is on this machine.
-fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
-    let bare = [r"\??\", r"\\?\", r"\?\"].iter().find_map(|start| spelled.strip_prefix(start)).unwrap_or(spelled);
-    let drive = match bare.as_bytes() {
-        [letter, b':', ..] => drives.iter().find(|drive| drive.letter == letter.to_ascii_lowercase()),
-        _ => None,
+/// Resolve a drive exactly once, at the call to Windows. The engine appends '*' to the gallery root *after* widening it (+5BB757F).
+/// Expanding the root any earlier can exhaust either of its 256-character buffers before FindFirstFileW sees the search.
+fn mapped(drives: &[Drive], path: &[u16]) -> Option<Vec<u16>> {
+    const SLASH: u16 = b'\\' as u16;
+    const Q: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    let bare = match path {
+        [SLASH, Q, Q, SLASH, rest @ ..] | [SLASH, SLASH, Q, SLASH, rest @ ..] | [SLASH, Q, SLASH, rest @ ..] => rest,
+        _ => path,
     };
-    match drive {
-        Some(drive) => {
-            let rest = bare[2..].trim_start_matches('\\');
-            drive.folder.iter().copied().chain("\\".encode_utf16()).chain(rest.encode_utf16()).collect()
-        }
-        None => spelled.encode_utf16().collect(),
+    let [letter, colon, tail @ ..] = bare else { return None };
+    if *colon != u16::from(b':') {
+        return None;
     }
+    let letter = u8::try_from(*letter).ok()?.to_ascii_lowercase();
+    let drive = drives.iter().find(|drive| drive.letter == letter)?;
+    let root = drive.folder.len();
+    let mut out = Vec::with_capacity(root + tail.len() + 2);
+    out.extend_from_slice(&drive.folder);
+    // Verbatim paths need normalized separators. A parent at the root stays on the same virtual drive.
+    let separator = |&c: &u16| c == SLASH || c == u16::from(b'/');
+    for part in tail.split(separator) {
+        match part {
+            [] | [DOT] => {}
+            [DOT, DOT] => out.truncate(root + out[root..].iter().rposition(|&c| c == SLASH).unwrap_or(0)),
+            _ => {
+                out.push(SLASH);
+                out.extend_from_slice(part);
+            }
+        }
+    }
+    if out.len() == root || tail.last().is_some_and(separator) {
+        out.push(SLASH);
+    }
+    Some(out)
+}
+
+fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
+    let path: Vec<_> = spelled.encode_utf16().collect();
+    mapped(drives, &path).unwrap_or(path)
+}
+
+/// A wide Windows import gets the engine's own pointer unless the path is on one of its drives.
+///
+/// # Safety
+/// The path is null or NUL-terminated, and remains valid throughout the call.
+pub(super) unsafe fn with_path<T>(path: *const u16, call: impl FnOnce(*const u16) -> T) -> T {
+    if path.is_null() {
+        return call(path);
+    }
+    // SAFETY: by contract.
+    let name = unsafe { std::slice::from_raw_parts(path, (0..).take_while(|&i| *path.add(i) != 0).count()) };
+    let Some(mut host) = mapped(drives(), name) else { return call(path) };
+    host.push(0);
+    let result = call(host.as_ptr());
+    // SAFETY: keep the file call's last error across the release of its temporary name.
+    unsafe {
+        let error = GetLastError();
+        drop(host);
+        SetLastError(error);
+    }
+    result
 }
 
 fn drives() -> &'static [Drive] {
     DRIVES.get().map_or(&[], |drives| drives)
 }
 
+// Darner 4fa35c6 (GPL-3.0-or-later).
 /// A file that is open for reading at any place, by any number of threads at once.
 pub(super) struct File {
-    /// (Another one after [`Self::anew`].)
-    handle: AtomicPtr<c_void>,
+    /// Handles nobody reads with just now. They are not for overlapped reads, so that the reading thread itself waits for the drive: with an
+    /// overlapped one Windows leaves that to threads of its own if it has not got the bytes in memory, and on a busy processor such a read took five
+    /// times as long. Keep the two priority classes separate because the rank belongs to the handle.
+    /// (With one such handle Windows makes one read wait for the other, so there are as many as there were reads at once.)
+    free: [Mutex<Vec<Handle>>; 2],
+    ahead: super::ahead::Ahead,
     /// Where it is, for Windows; it ends with a nought.
     path: Box<[u16]>,
     /// As the engine spells it, in small letters.
@@ -83,63 +151,57 @@ pub(super) struct File {
     pub(super) bytes: u64,
     /// When it was last written.
     pub(super) time: u64,
-    ahead: super::ahead::Ahead,
-    /// For what is read at the low rank ([`super::quiet`]).
-    quiet: OnceLock<Option<super::quiet::Quiet>>,
 }
 
+/// A handle of our own.
+struct Handle(HANDLE);
 // SAFETY: Windows' handle, which any thread may use.
-unsafe impl Send for File {}
-unsafe impl Sync for File {}
-
-impl Drop for File {
-    fn drop(&mut self) {
-        let handle = *self.handle.get_mut();
-        if handle != INVALID_HANDLE_VALUE {
-            // SAFETY: its own.
-            unsafe { CloseHandle(handle) };
-        }
-    }
-}
-
-/// What a read of this thread's waits for.
-struct Landed(HANDLE);
-impl Drop for Landed {
+unsafe impl Send for Handle {}
+impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: its own.
         unsafe { CloseHandle(self.0) };
     }
 }
-thread_local! {
-    // SAFETY: a new event, which is set by hand and is not yet.
-    static LANDED: Landed = Landed(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
-}
 
 impl File {
     /// `path` ends with a nought.
     pub(super) fn open(path: &[u16], name: &str) -> io::Result<File> {
-        let handle = Self::opened(path)?;
-        let mut file = File { handle: AtomicPtr::new(handle), path: path.into(), name: name.to_lowercase().into(), bytes: 0, time: 0, ahead: Default::default(), quiet: OnceLock::new() };
+        let handle = Self::opened(path, 0)?;
+        let (bytes, time) = Self::about(&handle)?;
+        Ok(File {
+            free: [Mutex::new(vec![handle]), Mutex::default()],
+            ahead: Default::default(),
+            path: path.into(),
+            name: name.to_lowercase().into(),
+            bytes,
+            time,
+        })
+    }
+
+    /// How many bytes it has, and when it was last written.
+    fn about(handle: &Handle) -> io::Result<(u64, u64)> {
         // SAFETY: a structure of numbers.
         let mut about: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: the file's handle, and room for the answer.
-        if unsafe { GetFileInformationByHandle(handle, &mut about) } == 0 {
+        if unsafe { GetFileInformationByHandle(handle.0, &mut about) } == 0 {
             return Err(io::Error::last_os_error());
         }
         let long = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
-        file.bytes = long(about.nFileSizeHigh, about.nFileSizeLow);
-        file.time = long(about.ftLastWriteTime.dwHighDateTime, about.ftLastWriteTime.dwLowDateTime);
-        Ok(file)
+        Ok((
+            long(about.nFileSizeHigh, about.nFileSizeLow),
+            long(about.ftLastWriteTime.dwHighDateTime, about.ftLastWriteTime.dwLowDateTime),
+        ))
     }
 
-    fn opened(path: &[u16]) -> io::Result<HANDLE> {
+    fn opened(path: &[u16], how: u32) -> io::Result<Handle> {
         assert_eq!(path.last(), Some(&0));
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
         // SAFETY: a path with its end.
         let handle = unsafe {
-            CreateFileW(path.as_ptr(), GENERIC_READ, share, std::ptr::null(), OPEN_EXISTING, FILE_FLAG_OVERLAPPED, std::ptr::null_mut())
+            CreateFileW(path.as_ptr(), GENERIC_READ, share, std::ptr::null(), OPEN_EXISTING, how, std::ptr::null_mut())
         };
-        if handle == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(handle) }
+        if handle == INVALID_HANDLE_VALUE { Err(io::Error::last_os_error()) } else { Ok(Handle(handle)) }
     }
 
     /// Opens it once more. A handle for a drive that went stays dead, though the drive is back and has the same letter. (Others may be reading with the
@@ -147,7 +209,9 @@ impl File {
     fn anew(&self) {
         match File::open(&self.path, &self.name) {
             Ok(same) if (same.bytes, same.time) == (self.bytes, self.time) => {
-                self.handle.store(same.handle.swap(INVALID_HANDLE_VALUE, Relaxed), Relaxed);
+                for (pool, fresh) in self.free.iter().zip(same.free) {
+                    *pool.lock().unwrap_or_else(|e| e.into_inner()) = fresh.into_inner().unwrap_or_else(|e| e.into_inner());
+                }
                 tracing::info!("files: {} is opened anew", self.name);
             }
             Ok(_) => tracing::warn!("files: {} is another file by now", self.name),
@@ -174,7 +238,7 @@ impl File {
                     std::thread::sleep(Duration::from_millis(pause));
                     if pause >= ANEW {
                         self.anew();
-                        // (The handle for the low rank is still the old one.)
+                        // Retry a missing drive at normal priority.
                         super::quiet::next(true, false);
                     }
                 }
@@ -186,37 +250,103 @@ impl File {
     /// These bytes will be read next.
     pub(super) fn soon(&self, at: u64, bytes: u64) {
         if super::ahead::on() {
-            self.ahead.ask(self.handle.load(Relaxed), self.bytes, at, bytes);
+            let _ = self.with_handle(false, |handle| {
+                self.ahead.ask(handle, self.bytes, at, bytes);
+                Ok(())
+            });
         }
     }
 
+    /// Only the checkout and return take the lock. Drop failed handles so the retry gets a fresh one.
+    fn with_handle<T>(&self, low: bool, read: impl FnOnce(HANDLE) -> io::Result<T>) -> io::Result<T> {
+        let free = || self.free[usize::from(low)].lock().unwrap_or_else(|e| e.into_inner());
+        let idle = free().pop();
+        let one = match idle {
+            Some(handle) => handle,
+            None => {
+                let handle = Self::opened(&self.path, 0)?;
+                if low {
+                    super::quiet::lower(handle.0);
+                }
+                handle
+            }
+        };
+        let result = read(one.0)?;
+        free().push(one);
+        Ok(result)
+    }
+
+    /// `bytes` of them from `at` on as the drive has them, past what Windows keeps of the file in memory: a copy there that went bad stays bad however
+    /// often it is read.
+    pub(super) fn from_drive(&self, at: u64, bytes: usize) -> io::Result<FromDrive> {
+        let one = Self::opened(&self.path, FILE_FLAG_NO_BUFFERING)?;
+        // The path may lead to another file by now, whose bytes are not the ones that were asked for.
+        if Self::about(&one)? != (self.bytes, self.time) {
+            return Err(io::Error::other("it is another file by now"));
+        }
+        if at.checked_add(bytes as u64).is_none_or(|end| end > self.bytes) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let before = (at % SECTOR as u64) as usize;
+        let count = (before + bytes).div_ceil(SECTOR);
+        let mut sectors = Vec::new();
+        sectors.try_reserve_exact(count).map_err(|_| io::ErrorKind::OutOfMemory)?;
+        sectors.resize(count, Sector([0; SECTOR]));
+        // SAFETY: the sectors, which are bytes.
+        let all = unsafe { std::slice::from_raw_parts_mut(sectors.as_mut_ptr().cast::<u8>(), count * SECTOR) };
+        let mut had = 0;
+        while had < all.len() {
+            let n = Self::read_at(one.0, at - before as u64 + had as u64, &mut all[had..])?;
+            had += n;
+            // (Only the file's end is no whole sector.)
+            if n == 0 || !n.is_multiple_of(SECTOR) {
+                break;
+            }
+        }
+        if had < before + bytes { Err(io::ErrorKind::UnexpectedEof.into()) } else { Ok(FromDrive { sectors, before, bytes }) }
+    }
+
     fn some(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
-        /// (Windows counts them with 32 bits.)
+        self.with_handle(super::quiet::now(), |handle| Self::read_at(handle, at, out))
+    }
+
+    /// `handle` is nobody else's just now, and not for overlapped reads.
+    fn read_at(handle: HANDLE, at: u64, out: &mut [u8]) -> io::Result<usize> {
         const MOST: usize = 1 << 30;
-        let quiet = || self.quiet.get_or_init(|| File::opened(&self.path).ok().map(super::quiet::Quiet::new)).as_ref();
-        let handle = super::quiet::now().then(quiet).flatten().map_or_else(|| self.handle.load(Relaxed), |q| q.handle());
-        LANDED.with(|landed| {
-            // SAFETY: a structure of numbers and nothing.
-            let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
-            place.Anonymous.Anonymous.Offset = at as u32;
-            place.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
-            place.hEvent = landed.0;
-            let mut n = 0;
-            // SAFETY: the file's handle; `out` and `place` stay until the read has ended, which is waited for here.
-            let ended = unsafe {
-                ReadFile(handle, out.as_mut_ptr(), out.len().min(MOST) as u32, std::ptr::null_mut(), &mut place) != 0
-                    || GetLastError() == ERROR_IO_PENDING
-            };
-            // SAFETY: as above.
-            if ended && unsafe { GetOverlappedResult(handle, &place, &mut n, 1) } != 0 {
-                return Ok(n as usize);
-            }
-            // SAFETY: a plain question.
-            match unsafe { GetLastError() } {
-                ERROR_HANDLE_EOF => Ok(0),
-                error => Err(io::Error::from_raw_os_error(error as i32)),
-            }
-        })
+        // Only the two offset fields are used with a synchronous file handle.
+        let mut place = OVERLAPPED::default();
+        place.Anonymous.Anonymous.Offset = at as u32;
+        place.Anonymous.Anonymous.OffsetHigh = (at >> 32) as u32;
+        let mut n = 0;
+        // SAFETY: exclusive handle, opened without FILE_FLAG_OVERLAPPED. The read ends before ReadFile returns.
+        if unsafe { ReadFile(handle, out.as_mut_ptr(), out.len().min(MOST) as u32, &mut n, &mut place) } != 0 {
+            return Ok(n as usize);
+        }
+        let why = io::Error::last_os_error();
+        if why.raw_os_error() == Some(ERROR_HANDLE_EOF as i32) { Ok(0) } else { Err(why) }
+    }
+}
+
+/// A read past Windows' memory begins and ends with a sector of the drive, and so does its place in memory. No drive has larger ones.
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Sector([u8; SECTOR]);
+const SECTOR: usize = 4096;
+
+/// What [`File::from_drive`] has read.
+pub(super) struct FromDrive {
+    sectors: Vec<Sector>,
+    before: usize,
+    bytes: usize,
+}
+
+impl std::ops::Deref for FromDrive {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        // SAFETY: the sectors, which are bytes.
+        let all = unsafe { std::slice::from_raw_parts(self.sectors.as_ptr().cast::<u8>(), self.sectors.len() * SECTOR) };
+        &all[self.before..][..self.bytes]
     }
 }
 
@@ -416,10 +546,10 @@ unsafe fn path_of(path: *const c_char) -> Option<String> {
     (!path.is_null()).then(|| spelled(&unsafe { CStr::from_ptr(path) }.to_string_lossy()))
 }
 
-/// The engine wants a path as Windows has it, into its room of [`ROOM`] words.
+/// Widen the engine's path into its room of [`ROOM`] words. The drive is expanded by the file imports in [`super::opens`].
 extern "system" fn path(out: *mut u16, path: *const c_char) -> *mut u16 {
     // SAFETY: the engine's text.
-    let mut there = unsafe { path_of(path) }.map(|path| real(drives(), &path)).unwrap_or_default();
+    let mut there: Vec<u16> = unsafe { path_of(path) }.unwrap_or_default().encode_utf16().collect();
     if there.len() >= ROOM {
         said(format_args!("a path is too long for the engine: {}", String::from_utf16_lossy(&there)));
         there.clear();
@@ -597,8 +727,8 @@ extern "system" fn end() {}
 
 /// # Safety
 /// `base` is where the game's program is mapped, of the build this is for, and nothing of it runs yet.
-pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path) -> Result<(), String> {
-    if DRIVES.set([Drive::new(b'g', folder), Drive::new(b't', temporary)]).is_err() {
+pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path, storage: &Path) -> Result<(), String> {
+    if DRIVES.set(mounts(folder, temporary, storage)).is_err() {
         return Err("the game's files are installed already".into());
     }
     let replace = |what: &str, rva: usize, entry: &[u8], ours: usize| {

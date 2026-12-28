@@ -29,10 +29,12 @@ cbuffer C : register(b0) {
     float shines;
     // Darner b71ed85 (GPL-3.0-or-later). Scene only, in the output's colour space.
     float3 tint;
+    // The brightest the screen gets, in nits. For RENODX.
+    float peak_nits;
 };
 SamplerState stretch : register(s0);
 
-static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4, UNDER_IS_BRIGHT = 8, OVER_IS_BRIGHT = 16, IN_LIGHT = 32;
+static const uint COVERED = 1, UNDER_IS_PLAIN = 2, OVER_IS_PLAIN = 4, UNDER_IS_BRIGHT = 8, OVER_IS_BRIGHT = 16, IN_LIGHT = 32, RENODX = 64;
 
 float4 corner(uint i : SV_VertexID) : SV_Position {
     return float4(float2(i & 1, i >> 1) * 4.0 - 1.0, 0.0, 1.0);
@@ -126,6 +128,21 @@ float3 mean(Texture2D<float4> picture, float2 p, bool bright) {
     return bright ? pq(sum) : pow(sum, 1.0 / 2.2);
 }
 
+// The picture's light in the manner of RenoDX: a little toe below middle grey, the highlights rolled off toward the screen's peak in luminance, so
+// that their hue stays, and only the very brightest going some way to white. Paper white stays where it is; the interface is laid over it afterwards.
+float3 renodx(float3 nits) {
+    float pw = max(white, 80.0);
+    float3 norm = max(nits, 0.0) / pw;
+    float yn = dot(norm, float3(0.2627, 0.6780, 0.0593));
+    float peak_ratio = max(peak_nits, pw * 2.0) / pw;
+    float y_toe = yn < 0.18 ? 0.18 * pow(max(yn / 0.18, 0.0), 1.04) : yn;
+    float y_out = y_toe <= 1.0 ? y_toe : 1.0 + (peak_ratio - 1.0) * (1.0 - exp(-(y_toe - 1.0) / max(peak_ratio - 1.0, 0.25)));
+    float3 rgb_lum = norm * (y_out / max(yn, 1e-6));
+    float blowout = smoothstep(peak_ratio * 0.7, peak_ratio * 1.15, yn) * 0.15;
+    float3 graded = lerp(rgb_lum, y_out.xxx, blowout);
+    return pq(clamp(graded, 0.0, peak_ratio) * pw);
+}
+
 float4 texel(float4 pixel : SV_Position) : SV_Target {
     float2 at = pixel.xy - origin;
     if (any(at < 0.0) || any(at >= size))
@@ -143,6 +160,8 @@ float4 texel(float4 pixel : SV_Position) : SV_Target {
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
         c.rgb += lift * dark * dark;
     }
+    if ((what & RENODX) != 0 && white > 0.0)
+        c.rgb = renodx(nits_of(c.rgb));
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
         // (Two pixels of the black are under the interface's edge.)

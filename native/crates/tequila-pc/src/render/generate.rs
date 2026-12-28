@@ -154,7 +154,8 @@ pub(super) fn offers() -> (Result<u32, String>, u32) {
 /// DLSS's pictures are made past what the driver offers for the card.
 pub(super) fn unlocked() -> bool {
     let (count, who) = asked();
-    count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), BY_ITSELF.load(Relaxed))
+    // Streamline learns the card's maximum after its first present, later than offered().
+    count > 0 && who == Generator::Dlss && super::unlock::at_work(wanted().unwrap_or(0), super::streamline::most(BY_ITSELF.load(Relaxed)))
 }
 
 /// What AMD's library says of its own: the versions there are for this card. (The first answer counts.)
@@ -570,9 +571,11 @@ struct Way {
     pending: Vec<(u64, Inputs)>,
     /// Its list went to the card, and no present took it yet.
     ran: Option<Inputs>,
+    /// Another submitted frame was replaced before the window could present it.
+    dropped: bool,
 }
 
-static WAY: Mutex<Way> = Mutex::new(Way { pending: Vec::new(), ran: None });
+static WAY: Mutex<Way> = Mutex::new(Way { pending: Vec::new(), ran: None, dropped: false });
 static ANY: AtomicBool = AtomicBool::new(false);
 
 impl Way {
@@ -587,9 +590,14 @@ impl Way {
     fn ran(&mut self, list: u64) {
         let Some(i) = self.pending.iter().position(|&(of, _)| of == list) else { return };
         let mut inputs = self.pending.remove(i).1;
+        self.dropped = self.ran.is_some();
         // (Nobody showed the one before: that the picture has nothing before it still counts.)
         inputs.said.reset |= self.ran.as_ref().is_some_and(|before| before.said.reset);
         self.ran = Some(inputs);
+    }
+
+    fn take(&mut self) -> (Option<Inputs>, bool) {
+        (self.ran.take(), std::mem::take(&mut self.dropped))
     }
 }
 
@@ -611,7 +619,12 @@ pub(super) fn ran(list: u64) {
 
 /// What the frame that is shown now is made of; none: nothing was made as large as the screen for it (a menu, a film, a load).
 pub(super) fn take() -> Option<Inputs> {
-    held(&WAY).ran.take()
+    take_for_streamline().0
+}
+
+/// Only Streamline needs to restart its warmup when one set of inputs overtakes another.
+pub(super) fn take_for_streamline() -> (Option<Inputs>, bool) {
+    held(&WAY).take()
 }
 
 /// Copies left long ago go. (Once a frame.)
@@ -623,7 +636,7 @@ pub(super) fn sweep() {
 pub(super) fn let_go() {
     let mut way = held(&WAY);
     way.pending.clear();
-    way.ran = None;
+    way.take();
     drop(way);
     copies_go();
 }

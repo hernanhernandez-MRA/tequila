@@ -33,6 +33,10 @@ const WORDS: &[(&str, &str, &str)] = &[
 fn choice(row: &str, value: &str, of: &Setting) -> Option<Option<usize>> {
     let find = |word: &str| of.choices.iter().position(|c| c.text.eq_ignore_ascii_case(word));
     let word = WORDS.iter().find(|(r, v, _)| (*r, *v) == (row, value)).map_or(value, |(.., word)| word);
+    // (An output by its place: its text is the name.)
+    if let Some(n) = value.strip_prefix('#').filter(|_| row == "audio_device") {
+        return n.parse::<usize>().ok()?.checked_sub(1).filter(|&at| at < of.choices.len()).map(Some);
+    }
     if row == "leave_out" && !value.is_empty() {
         return find("left out").map(Some);
     }
@@ -53,6 +57,11 @@ fn choice(row: &str, value: &str, of: &Setting) -> Option<Option<usize>> {
     };
     // (An offset of nought is what the game has: the same as off.)
     switch.or_else(number).map(Some)
+}
+
+/// How many choices the setting behind a row has now.
+pub(crate) fn choices(row: &str) -> usize {
+    shown(row).map_or(0, |o| o.def.choices.len())
 }
 
 /// Which of the row's `values` counts now. Nothing: it is no setting of this program.

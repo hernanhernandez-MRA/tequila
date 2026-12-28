@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use larp_game::settings::NrLevel;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -140,10 +141,25 @@ impl Options {
 
 static OPTIONS: Mutex<Options> = Mutex::new(DEFAULTS);
 
-/// They count from the next frame on. (With another preset the model is made anew.)
-pub(crate) fn configure(options: Options) {
-    let before = std::mem::replace(&mut *held(&OPTIONS), options);
-    if before.preset != options.preset {
+/// One of the levels, which are options of `settings.ini`, from the next frame on; not chosen: as [`DEFAULTS`] has it.
+pub(crate) fn ask_level(of: NrLevel, value: Option<f32>) {
+    let mut options = held(&OPTIONS);
+    let (level, usual, least) = match of {
+        NrLevel::Intensity => (&mut options.intensity, DEFAULTS.intensity, 0.0),
+        NrLevel::Structure => (&mut options.structure, DEFAULTS.structure, 0.0),
+        NrLevel::Tone => (&mut options.tone, DEFAULTS.tone, 0.0),
+        NrLevel::Skin => (&mut options.skin, DEFAULTS.skin, DEFAULTS.skin),
+    };
+    *level = value.filter(|v| v.is_finite()).map_or(usual, |v| v.clamp(least, 1.0));
+}
+
+/// The others, which are F1's alone. They count from the next frame on. (With another preset the model is made anew.)
+pub(crate) fn configure(Options { preset, style, mask, ui, .. }: Options) {
+    let mut options = held(&OPTIONS);
+    let before = options.preset;
+    *options = Options { preset, style, mask, ui, ..*options };
+    drop(options);
+    if before != preset {
         EPOCH.fetch_add(1, Relaxed);
         NO_USE.store(false, Relaxed);
     }
@@ -212,11 +228,15 @@ impl Way {
         self.ran = Some(inputs);
     }
 
-    /// Nobody wants them any more.
+    /// A present in flight still owns its copies. Leave the common cache
+    /// alone if frame generation or Frame Warp is using it too.
     fn let_go(&mut self) {
         self.pending.clear();
         self.ran = None;
-        generate::copies_go();
+        ANY.store(false, Release);
+        if generate::asked().0 == 0 && !super::warp::wanted() {
+            generate::copies_go();
+        }
     }
 }
 
@@ -240,6 +260,9 @@ pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &T
 /// They were recorded in the list of this number.
 pub(super) fn recorded(list: u64, inputs: Inputs) {
     let mut way = held(&WAY);
+    if !ASKED.load(Relaxed) || NO_USE.load(Acquire) {
+        return;
+    }
     way.recorded(list, inputs);
     ANY.store(true, Release);
 }
@@ -614,6 +637,12 @@ fn guarded() -> bool {
     *ON.get_or_init(|| says("LARP_NR_GUARDRAILS"))
 }
 
+/// LARP_PC_NR_PRESSURE=0 keeps the original over-budget guardrails.
+fn pressure_guard() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| says("LARP_PC_NR_PRESSURE"))
+}
+
 /// The library is called past NGX.
 static PAST: AtomicBool = AtomicBool::new(false);
 
@@ -653,11 +682,31 @@ struct Room {
 impl Room {
     const NEW: Room = Room { frame: 0, strained: 0, pause: None, back: None };
 
+    /// On budgets up to 12 GiB leave 384 MiB for the engine, elsewhere 128 MiB.
+    /// With the existing thresholds this pauses a small card below 320 MiB for
+    /// twelve frames, or below 128 MiB immediately. Resume only with room for
+    /// the new textures, the reserve and SPARE, after the refused-allocation
+    /// signal has cleared. A creation already in flight counts as resident.
+    fn pressure(&mut self, there: bool, memory: Option<[u64; 2]>, need: u64, roomy: bool) -> bool {
+        let budget = memory.filter(|&[_, room]| room != 0).map(|[used, room]| {
+            let reserve = if room <= 12 << 30 { 384 << 20 } else { 128 << 20 };
+            [used, room.saturating_sub(reserve).max(1)]
+        });
+        if !there && (!roomy || budget.is_some_and(|[used, room]| room.saturating_sub(used) < need.saturating_add(SPARE))) {
+            let slow = self.back.is_some_and(|at| self.frame - at <= JUST) || memory.is_some_and(|[used, room]| room != 0 && used.saturating_sub(room) > FAR_OVER);
+            let pause = self.pause.get_or_insert(Pause { good: 0, roomy: 0, slow });
+            pause.slow |= slow;
+            // No good sample during a refusal, even if the budget just rose.
+            return self.lacks(false, None, need, false);
+        }
+        self.lacks(there, budget, need, roomy)
+    }
+
     /// Whether the model has to do without this frame. `there`: it is made. `memory`: what is used and how much may be; `need`: what it takes itself.
     fn lacks(&mut self, there: bool, memory: Option<[u64; 2]>, need: u64, roomy: bool) -> bool {
         self.frame += 1;
-        let over = |by: u64| memory.is_some_and(|[used, room]| room != 0 && used > room + by);
-        self.strained = if over(SLACK) { self.strained + 1 } else { 0 };
+        let over = |by: u64| memory.is_some_and(|[used, room]| room != 0 && used.saturating_sub(room) > by);
+        self.strained = if over(SLACK) { self.strained.saturating_add(1) } else { 0 };
         let Some(pause) = &mut self.pause else {
             // (Never for its own memory; one that is not made yet begins only where there is room.)
             if !(if there { over(FAR_OVER) || self.strained >= STRAINED } else { over(0) }) {
@@ -667,7 +716,7 @@ impl Room {
             self.pause = Some(Pause { good: 0, roomy: 0, slow: over(FAR_OVER) || again });
             return true;
         };
-        let good = !there && memory.is_some_and(|[used, room]| used + need + SPARE <= room);
+        let good = !there && memory.is_some_and(|[used, room]| room.saturating_sub(used) >= need.saturating_add(SPARE));
         pause.good = if good { pause.good + 1 } else { 0 };
         pause.roomy = if good && roomy { pause.roomy + 1 } else { 0 };
         if if pause.slow { pause.good >= SLOW_FRAMES } else { pause.roomy >= ROOMY_FRAMES || pause.good >= FRAMES } {
@@ -908,12 +957,16 @@ pub(super) unsafe fn over(
 ) -> Option<(ID3D12Resource, DXGI_FORMAT)> {
     let mut s = held(&SESSION);
     if !ASKED.load(Relaxed) {
-        if s.made.take().is_some() || !s.told.last.is_empty() {
+        let old = s.made.take();
+        if old.is_some() || !s.told.last.is_empty() {
             held(&WAY).let_go();
             (s.refused, s.last) = (None, None);
+            s.room = Room::NEW;
             s.told = Told { last: String::new(), waits: None };
             tracing::info!("neural rendering: switched off");
         }
+        drop(s);
+        drop(old);
         return None;
     }
     let inputs = held(&WAY).ran.take();
@@ -941,20 +994,35 @@ pub(super) unsafe fn over(
     if s.refused == Some(key) {
         return None;
     }
-    NO_USE.store(false, Relaxed);
     let Some(seen) = seen_as(key.format, key.hdr).filter(|_| desc.SampleDesc.Count == 1) else {
         s.refuse(key, &format!("it does not take a picture of format {}", key.format));
         return None;
     };
     if guarded() {
-        let there = s.made.is_some();
-        if s.room.lacks(there, super::card::memory_used(), needs(&key), !super::card::short()) {
-            // (Lists on their way keep what they use.)
-            (s.made, s.last) = (None, None);
+        let memory = super::card::memory_used();
+        let roomy = !super::card::short();
+        let lacks = if pressure_guard() {
+            let there = s.ahead.busy || s.made.as_ref().is_some_and(|made| made.key == key);
+            s.room.pressure(there, memory, needs(&key), roomy)
+        } else {
+            let there = s.made.is_some();
+            s.room.lacks(there, memory, needs(&key), roomy)
+        };
+        if lacks {
+            // Lists on their way keep their own Arc. Stop recording new copies
+            // for the duration of the pause, including during a background build.
+            if pressure_guard() && !NO_USE.swap(true, AcqRel) {
+                held(&WAY).let_go();
+            }
+            let old = s.made.take();
+            s.last = None;
             s.say("paused: the card's memory is full; it goes on by itself when there is room", true);
+            drop(s);
+            drop(old);
             return None;
         }
     }
+    NO_USE.store(false, Release);
     let Some(mut inputs) = inputs else {
         // (A menu, a film, a load; or the engine's own upscaler, which names neither.)
         if s.last.is_some_and(|last| last.elapsed() > IDLE) {
@@ -1126,3 +1194,49 @@ unsafe fn resolve(
 #[cfg(test)]
 #[path = "neural_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    #[test]
+    fn small_cards_ignore_a_blip_and_pause_on_sustained_pressure() {
+        for room in [8 << 30, 10 << 30, 12 << 30] {
+            let mut state = Room::NEW;
+            let tight = Some([room - (256 << 20), room]);
+            assert!(!state.pressure(true, tight, 0, false));
+            assert!(!state.pressure(true, Some([room / 2, room]), 0, true));
+            assert!((1..STRAINED).all(|_| !state.pressure(true, tight, 0, false)));
+            assert!(state.pressure(true, tight, 0, false));
+        }
+        let mut large = Room::NEW;
+        assert!((0..2 * STRAINED).all(|_| !large.pressure(true, Some([(16 << 30) - (256 << 20), 16 << 30]), 0, false)));
+    }
+
+    #[test]
+    fn a_spike_or_repeat_pause_needs_a_full_stable_recovery() {
+        let room = 8 << 30;
+        let good = Some([room - (2 << 30), room]);
+        let mut state = Room::NEW;
+        assert!(state.pressure(true, Some([room - (64 << 20), room]), 0, false));
+        assert!((1..SLOW_FRAMES).all(|_| state.pressure(false, good, 0, true)));
+        assert!(state.pressure(false, good, 0, false), "an allocation just failed");
+        assert!((1..SLOW_FRAMES).all(|_| state.pressure(false, good, 0, true)));
+        assert!(!state.pressure(false, good, 0, true));
+        for _ in 0..STRAINED {
+            state.pressure(true, Some([room - (200 << 20), room]), 0, false);
+        }
+        assert!(state.pause.is_some_and(|pause| pause.slow));
+    }
+
+    #[test]
+    fn startup_includes_the_textures_and_spare_before_allocating() {
+        let room = 12 << 30;
+        let need = 512 << 20;
+        let mut state = Room::NEW;
+        assert!(state.pressure(false, Some([room - (1 << 30), room]), need, true));
+        let enough = Some([room - (2 << 30), room]);
+        assert!((1..ROOMY_FRAMES).all(|_| state.pressure(false, enough, need, true)));
+        assert!(!state.pressure(false, enough, need, true));
+    }
+}

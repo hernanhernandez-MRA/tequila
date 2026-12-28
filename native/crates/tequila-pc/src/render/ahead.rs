@@ -5,18 +5,21 @@
 //! ([`Drawn`]), and the next start makes that at once, as much of it as may stay ([`super::pipelines::KEPT`]), what was drawn with last first.
 //! The rest is a step of its own ([`super::prepare`]), as other games of the PC have it: everything is compiled once and kept on disk
 //! ([`super::compiled`]), and from there a pipeline takes some thousandths of a second.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::hash::Hasher;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::thread::JoinHandle;
 
 use super::compiled::{NAMELESS, Name, name};
 use super::created;
 use super::desc::Pipeline;
-use super::fast::Sum;
-use super::pipelines::key;
+use super::fast::{Map, Sum};
+use super::pipelines::{key_into, with_key};
 
 const FILE: &str = "drawn.bin";
 /// In front of the file. Behind it each pipeline: the length of the engine's description (u32), whether it was drawn with the quad mask
@@ -30,6 +33,8 @@ const USED: u32 = 2;
 const NAMES: [u8; 16] = [0xff; 16];
 /// With more than this of lists in it the file is written anew at a start: in the order they say, without them.
 const LISTS: usize = 256 << 10;
+const WAITING: usize = 1024;
+type Set<T> = HashSet<T, BuildHasherDefault<Sum>>;
 
 /// What was drawn with on Tequila's own long drives through the map, by the classic version and this one: names ([`name_of`]) and nothing else, sixteen
 /// bytes each, what was drawn with in the most runs in front. Whoever goes somewhere new, and fast, would wait for the disk at every other street
@@ -39,14 +44,25 @@ pub(super) const OFTEN: &[u8] = include_bytes!("../often.bin");
 
 /// The pipelines of `all` that `names` has, in its order, without those in `drawn`.
 pub(super) fn often<'a>(names: &[u8], all: impl IntoIterator<Item = &'a Pipeline>, drawn: &[Wanted]) -> Vec<Wanted> {
-    let mut place: HashMap<Name, usize> = names.as_chunks::<16>().0.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)).collect();
-    drawn.iter().for_each(|(of, quad)| _ = place.remove(&name_of(of, *quad)));
+    let names = names.as_chunks::<16>().0;
+    let mut place = Map::with_capacity_and_hasher(names.len(), Default::default());
+    place.extend(names.iter().enumerate().map(|(i, n)| (Name::from_le_bytes(*n), i)));
+    // The scan visits both forms of tens of thousands of descriptions. Only matches need owned storage.
+    let mut bytes = Vec::with_capacity(1024);
+    let mut lookup = |of: &Pipeline, quad| {
+        key_into(of, quad, &mut bytes);
+        name(NAMELESS, &bytes)
+    };
+    drawn.iter().for_each(|(of, quad)| _ = place.remove(&lookup(of, *quad)));
     let mut found = Vec::with_capacity(place.len());
     for of in all {
+        if place.is_empty() {
+            break;
+        }
         for quad in [false, true] {
             // (A compute program has one form.)
             if (!quad || of.compute.is_none())
-                && let Some(i) = place.remove(&name_of(of, quad))
+                && let Some(i) = place.remove(&lookup(of, quad))
             {
                 found.push((i, (of.clone(), quad)));
             }
@@ -61,7 +77,7 @@ pub(crate) type Wanted = (Pipeline, bool);
 
 /// What a pipeline is called: by all its description says.
 pub(super) fn name_of(of: &Pipeline, quad: bool) -> Name {
-    name(NAMELESS, &key(of, quad))
+    with_key(of, quad, |bytes| name(NAMELESS, bytes))
 }
 
 fn sum(words: &[u8]) -> u64 {
@@ -70,10 +86,36 @@ fn sum(words: &[u8]) -> u64 {
     s.finish()
 }
 
-/// What was ever drawn with, in a file.
+enum Entry {
+    Pipeline(Box<[u8]>, u32),
+    Lately(Box<[Name]>),
+}
+
+impl Entry {
+    fn bytes(self) -> Vec<u8> {
+        match self {
+            Self::Pipeline(words, kind) => record(&words, kind),
+            Self::Lately(names) => {
+                let words: Vec<u8> = NAMES.into_iter().chain(names.iter().flat_map(|n| n.to_le_bytes())).collect();
+                record(&words, USED)
+            }
+        }
+    }
+}
+
+struct Append {
+    entry: Entry,
+    /// Only the synchronous rollback waits for the writer.
+    done: Option<SyncSender<()>>,
+}
+
+/// Only the writer owns the open file. A full queue can cost a warmup hint, never a draw.
 pub(crate) struct Drawn {
-    /// The file, written at its end, and the names of what stands in it. (By what the descriptions say: their bytes differ from run to run.)
-    known: Mutex<(File, HashSet<Name>)>,
+    known: RwLock<Set<Name>>,
+    to_write: Option<SyncSender<Append>>,
+    writer: Option<JoinHandle<()>>,
+    asynchronous: bool,
+    skipped: Arc<AtomicUsize>,
 }
 
 /// What a file says: its pipelines as they were met, with the engine's words for each; how many of them stand before each list of names, and which
@@ -82,20 +124,27 @@ pub(crate) struct Drawn {
 struct Said<'a> {
     met: Vec<(Wanted, &'a [u8])>,
     lists: Vec<(usize, Vec<usize>)>,
-    names: HashMap<Name, usize>,
+    names: Map<Name, usize>,
     whole: usize,
+}
+
+/// What a list of [`Drawn`]'s has, as it was met.
+#[cfg(test)]
+pub(super) fn met_in(have: &[u8]) -> Vec<Wanted> {
+    Said::of(have).met.into_iter().map(|(of, _)| of).collect()
 }
 
 impl<'a> Said<'a> {
     fn of(have: &'a [u8]) -> Said<'a> {
-        let mut said = Said::default();
-        let Some(mut rest) = have.strip_prefix(TAG) else { return said };
+        let Some(mut rest) = have.strip_prefix(TAG) else { return Said::default() };
+        // Variable-length records, usually a graphics description of several hundred bytes.
+        let mut said = Said { names: Map::with_capacity_and_hasher(rest.len() / 512, Default::default()), ..Said::default() };
         // (The last one may have been cut short: it is written again when it is drawn with.)
         while let Some((words, kind)) = one(rest) {
             rest = &rest[BEFORE + words.len()..];
             if let Some(names) = words.strip_prefix(&NAMES).filter(|_| kind == USED) {
-                let known = |n: &[u8]| said.names.get(&Name::from_le_bytes(n.try_into().expect("sixteen bytes"))).copied();
-                said.lists.push((said.met.len(), names.as_chunks::<16>().0.iter().filter_map(|n| known(n)).collect()));
+                let known = |n: &[u8; 16]| said.names.get(&Name::from_le_bytes(*n)).copied();
+                said.lists.push((said.met.len(), names.as_chunks::<16>().0.iter().filter_map(known).collect()));
             } else if let Ok(of) = created::pipeline(words) {
                 let quad = kind != 0;
                 said.names.entry(name_of(&of, quad)).or_insert_with(|| {
@@ -168,31 +217,88 @@ impl Drawn {
             file.write_all(TAG).map_err(of)?;
         }
         let known = said.names.keys().copied().collect();
-        Ok((Drawn { known: Mutex::new((file, known)) }, order.iter().map(|&i| said.met[i].0.clone()).collect()))
+        let (to_write, waiting) = sync_channel::<Append>(WAITING);
+        let skipped = Arc::<AtomicUsize>::default();
+        let missed = skipped.clone();
+        let write = move || {
+            for append in waiting {
+                let count = missed.swap(0, Relaxed);
+                if count != 0 {
+                    tracing::warn!(count, "PC renderer: drawn.bin queue full, missed warmup hints");
+                }
+                if let Err(why) = file.write_all(&append.entry.bytes()) {
+                    // A short record must remain last so the next open can repair it.
+                    tracing::warn!(%why, "PC renderer: stopped writing drawn.bin");
+                    break;
+                }
+                if let Some(done) = append.done {
+                    let _ = done.send(());
+                }
+            }
+        };
+        let writer = std::thread::Builder::new().name("pipelines drawn".into()).spawn(write).map_err(of)?;
+        let drawn = Drawn {
+            known: RwLock::new(known),
+            to_write: Some(to_write),
+            writer: Some(writer),
+            asynchronous: super::dlss_inputs::says("LARP_PC_DRAWN_ASYNC"),
+            skipped,
+        };
+        Ok((drawn, order.iter().map(|&i| said.met[i].0.clone()).collect()))
+    }
+
+    fn append(&self, entry: Entry) -> bool {
+        let Some(writer) = self.to_write.as_ref() else {
+            tracing::warn!("PC renderer: drawn.bin is closed already, missed a warmup hint");
+            return false;
+        };
+        if !self.asynchronous {
+            let (done, written) = sync_channel(1);
+            return writer.send(Append { entry, done: Some(done) }).is_ok() && written.recv().is_ok();
+        }
+        match writer.try_send(Append { entry, done: None }) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.skipped.fetch_add(1, Relaxed);
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
     }
 
     /// Something is drawn with a pipeline. `words`: how the engine described it.
     pub(crate) fn note(&self, of: &Pipeline, quad: bool, words: &[u8]) {
         let name = name_of(of, quad);
-        let mut k = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-        let (file, known) = &mut *k;
-        if !known.insert(name) {
+        if self.known.read().unwrap_or_else(PoisonError::into_inner).contains(&name) {
             return;
         }
-        // (Not written: the next run meets it anew.)
-        let _ = file.write_all(&record(words, u32::from(quad)));
+        if !self.known.write().unwrap_or_else(PoisonError::into_inner).insert(name) {
+            return;
+        }
+        if !self.append(Entry::Pipeline(words.into(), u32::from(quad))) {
+            // Allow a subsequent observation to retry after a burst.
+            self.known.write().unwrap_or_else(PoisonError::into_inner).remove(&name);
+        }
     }
 
     /// These were drawn with in the last minutes, the latest first: the next start makes them before others.
     pub(crate) fn lately(&self, names: &[Name]) {
         if !names.is_empty() {
-            let words: Vec<u8> = NAMES.into_iter().chain(names.iter().flat_map(|n| n.to_le_bytes())).collect();
-            let _ = self.known.lock().unwrap_or_else(PoisonError::into_inner).0.write_all(&record(&words, USED));
+            self.append(Entry::Lately(names.into()));
         }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner).1.len()
+        self.known.read().unwrap_or_else(PoisonError::into_inner).len()
+    }
+}
+
+impl Drop for Drawn {
+    fn drop(&mut self) {
+        drop(self.to_write.take());
+        if let Some(writer) = self.writer.take() && writer.join().is_err() {
+            tracing::warn!("PC renderer: drawn.bin writer panicked");
+        }
     }
 }
 
@@ -222,28 +328,58 @@ pub(super) fn may_fade(p: &Pipeline) -> bool {
     kind(p).is_some_and(|k| of_the_world(&k))
 }
 
-fn of_the_world((_, pixel, targets, depth): &(bool, bool, Vec<i32>, i32)) -> bool {
-    *pixel && *depth == WORLD_DEPTH && WORLD.contains(&&**targets)
+type Kind<T> = (bool, bool, T, i32);
+
+fn of_the_world<T: AsRef<[i32]>>((_, pixel, targets, depth): &Kind<T>) -> bool {
+    *pixel && *depth == WORLD_DEPTH && WORLD.contains(&targets.as_ref())
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct Targets([i32; 8], u8);
+
+impl AsRef<[i32]> for Targets {
+    fn as_ref(&self) -> &[i32] {
+        &self.0[..usize::from(self.1)]
+    }
+}
+
+fn fixed_kind(p: &Pipeline) -> Option<Kind<Targets>> {
+    let g = p.graphics.as_ref()?;
+    let mut targets = Targets([0; 8], g.targets.NumRenderTargets.min(8) as u8);
+    for (to, f) in targets.0.iter_mut().zip(g.targets.RTFormats).take(usize::from(targets.1)) {
+        *to = f.0;
+    }
+    Some((p.mesh.is_some(), p.pixel.is_some(), targets, g.depth_format.0))
+}
+
+pub(super) fn in_order_fast(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wanted)> {
+    order(all, drawn, fixed_kind, |p| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten())
 }
 
 /// The pipelines of `all` and `drawn`, those that the game will most likely want first, each with a number for that: what was drawn with (0), what is
 /// made of programs something was drawn with, what has one of them, the rest; then, with the quad mask, all of a kind that something was drawn with so,
 /// and of the world's ([`WORLD`]).
 pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wanted)> {
-    let programs = |p: &Pipeline| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten().collect::<Vec<u64>>();
-    let seen: HashSet<u64> = drawn.iter().flat_map(|(p, _)| programs(p)).collect();
-    let mut known: HashSet<Name> = drawn.iter().map(|(p, quad)| name_of(p, *quad)).collect();
+    order(all, drawn, kind, |p| [p.compute, p.mesh, p.vertex, p.pixel].into_iter().flatten().collect::<Vec<u64>>().into_iter())
+}
+
+fn order<T: AsRef<[i32]> + Eq + std::hash::Hash, I: Iterator<Item = u64>>(
+    all: Vec<Pipeline>, drawn: Vec<Wanted>, kind: fn(&Pipeline) -> Option<Kind<T>>, programs: fn(&Pipeline) -> I,
+) -> Vec<(u8, Wanted)> {
+    let seen: Set<u64> = drawn.iter().flat_map(|(p, _)| programs(p)).collect();
+    let mut known = Set::with_capacity_and_hasher(drawn.len() + all.len(), Default::default());
+    known.extend(drawn.iter().map(|(p, quad)| name_of(p, *quad)));
     let mut rest: Vec<(u8, Pipeline)> = all
         .into_iter()
         .filter(|p| known.insert(name_of(p, false)))
         .map(|p| {
-            let of = programs(&p);
-            let among = of.iter().filter(|h| seen.contains(h)).count();
-            (if among == of.len() { 1 } else if among > 0 { 2 } else { 3 }, p)
+            let mut total = 0;
+            let among = programs(&p).inspect(|_| total += 1).filter(|h| seen.contains(h)).count();
+            (if among == total { 1 } else if among > 0 { 2 } else { 3 }, p)
         })
         .collect();
     rest.sort_by_key(|r| r.0);
-    let fading: HashSet<_> = drawn.iter().filter(|(_, quad)| *quad).filter_map(|(p, _)| kind(p)).collect();
+    let fading: Set<_> = drawn.iter().filter(|(_, quad)| *quad).filter_map(|(p, _)| kind(p)).collect();
     let whole = drawn.iter().filter(|(_, quad)| !quad).map(|(p, _)| p).chain(rest.iter().map(|(_, p)| p));
     let fades = whole.filter(|p| kind(p).is_some_and(|k| of_the_world(&k) || fading.contains(&k)) && known.insert(name_of(p, true)));
     let masked: Vec<_> = fades.map(|p| (4, (p.clone(), true))).collect();
@@ -252,6 +388,7 @@ pub(super) fn in_order(all: Vec<Pipeline>, drawn: Vec<Wanted>) -> Vec<(u8, Wante
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use super::*;
     use crate::render::compiled::tests::folder;
     use crate::render::pipelines::{KEPT, Pipelines, STAYS};
@@ -367,7 +504,7 @@ mod tests {
         let most = std::env::var("TEQUILA_TEST_MOST").map_or(900, |v| v.parse().expect("a number"));
         let pipelines = pipelines.at_most(4 * KEPT);
         let made: Vec<_> = drawn.iter().take(most).map(|(p, quad)| pipelines.get(p, *quad)).collect();
-        made.iter().for_each(|m| drop(m.wait(Duration::from_secs(120))));
+        made.iter().for_each(|m| _ = m.wait(Duration::from_secs(120)));
         let made: Vec<_> = made.into_iter().filter(|m| m.state().is_some()).collect();
         let set = |state: &ID3D12PipelineState, list: &ID3D12GraphicsCommandList| {
             let began = Instant::now();
@@ -430,7 +567,7 @@ mod tests {
         let beside = std::env::var("TEQUILA_TEST_MOST").map_or(150, |v| v.parse().expect("a number"));
         let pipelines = pipelines.at_most(4 * KEPT);
         let made: Vec<_> = drawn.iter().take(900).map(|(p, quad)| pipelines.get(p, *quad)).collect();
-        made.iter().for_each(|m| drop(m.wait(Duration::from_secs(120))));
+        made.iter().for_each(|m| _ = m.wait(Duration::from_secs(120)));
         let states: Vec<ID3D12PipelineState> = made.iter().filter_map(|m| m.state().cloned()).collect();
         let list = || {
             // SAFETY: plain creations.
@@ -503,7 +640,7 @@ mod tests {
             records(what);
             let after = pipelines.stats();
             println!("  ({} made meanwhile, {} of them from disk, {} still to do)", after.made - before.made, after.from_disk - before.from_disk, after.waiting);
-            some.iter().for_each(|m| drop(m.wait(Duration::from_secs(120))));
+            some.iter().for_each(|m| _ = m.wait(Duration::from_secs(120)));
         };
         beside_making("beside six threads that make others", &mut records);
         beside_making("beside six threads that make others, all processors busy", &mut |what| with_all_busy(&mut || records(what)));
@@ -542,6 +679,68 @@ mod tests {
         println!("{} came later: {of_kind:?} by kind, {nowhere} not in it", met.len() - known);
         for most in [8_000, 12_000, 16_000, 24_000, 32_000, 48_000, 64_000, 100_000] {
             println!("  among the first {most:6}: {}", found.partition_point(|&n| n < most));
+        }
+    }
+
+    /// What [`super::super::preload`] costs: `TEQUILA_TEST_MOST` states, what lists name first. (See [`of_a_run`]: the second run says it.)
+    #[test]
+    #[ignore = "needs the pack and the list a run of the game kept"]
+    fn what_a_fuller_start_costs() {
+        let gpu = crate::render::testgpu::Gpu::get().expect("a card");
+        let (pipelines, drawn) = of_a_run(&gpu.device);
+        let most = std::env::var("TEQUILA_TEST_MOST").map_or(4 * KEPT, |v| v.parse().expect("a number"));
+        let pipelines = pipelines.at_most(most);
+        let all = created::pipelines(&crate::render::pack::tests::real().with_extension("pipelines")).unwrap();
+        let mut named = drawn;
+        named.extend(often(OFTEN, &all, &named));
+        let began = Instant::now();
+        let more = crate::render::preload::likely(all, named.clone(), most.saturating_sub(named.len()));
+        println!("{} by name, {} more ({} of compute), put in order in {:.0} ms", named.len(), more.len(), more.iter().filter(|(p, _)| p.compute.is_some()).count(), began.elapsed().as_secs_f64() * 1000.0);
+        let before = memory(&gpu.device).0;
+        for (what, some) in [("by name", &named), ("more", &more)] {
+            let began = Instant::now();
+            let made: Vec<_> = some.iter().map(|(p, quad)| pipelines.prepare(p, *quad)).collect();
+            made.iter().for_each(|m| _ = m.wait(Duration::from_secs(600)));
+            let s = pipelines.stats();
+            println!("{what}: {:.1} s; {} made, {} from disk, {} failed: {:.0} MiB of ordinary memory", began.elapsed().as_secs_f64(), s.made, s.from_disk, s.failed, memory(&gpu.device).0 - before);
+        }
+        println!("{}", pipelines.kept());
+    }
+
+    /// What another player's or day's run (`TEQUILA_TEST_NEXT`: its folder) drew with that a start with the lists of `TEQUILA_TEST_KEPT` and [`OFTEN`]
+    /// does not make ahead by those alone, and how early in [`in_order`] it stands: how much more a start has to make to have it.
+    #[test]
+    #[ignore = "needs the lists two runs of the game kept"]
+    fn what_a_fuller_start_would_have_had() {
+        let folder = |name: &str| std::path::PathBuf::from(std::env::var(name).expect("the folder of a run"));
+        let met = |of: &std::path::Path| met_in(&std::fs::read(of.join(FILE)).expect("the list of a run"));
+        let (own, next) = (folder("TEQUILA_TEST_KEPT"), folder("TEQUILA_TEST_NEXT"));
+        let mut all = created::pipelines(&crate::render::pack::tests::real().with_extension("pipelines")).unwrap();
+        all.extend(created::pipelines(&own.join("created.bin")).unwrap_or_default());
+        let mut drawn = if std::env::var("TEQUILA_TEST_NEW").is_ok() { Vec::new() } else { met(&own) };
+        drawn.extend(often(OFTEN, &all, &drawn));
+        let known = drawn.len();
+        let order = in_order(all, drawn);
+        let mut kinds = [0usize; 5];
+        order.iter().for_each(|(kind, _)| kinds[usize::from(*kind)] += 1);
+        let at: HashMap<Name, usize> = order.iter().enumerate().map(|(n, (_, (p, quad)))| (name_of(p, *quad), n)).collect();
+        let next = met(&next);
+        let mut found: Vec<usize> = next.iter().filter_map(|(p, quad)| at.get(&name_of(p, *quad)).copied()).collect();
+        found.sort_unstable();
+        println!("{known} are made ahead by name, {kinds:?} by kind; the other run drew with {}, {} of them in no list", next.len(), next.len() - found.len());
+        println!("  had by name: {}", found.partition_point(|&n| n < known));
+        let mut dense: HashMap<String, (usize, usize)> = HashMap::new();
+        let hits: HashSet<usize> = found.iter().copied().collect();
+        for (i, (tier, (p, quad))) in order.iter().enumerate().skip(known) {
+            let k = kind(p).map_or("compute".into(), |k| format!("{k:?}"));
+            let of = dense.entry(format!("{tier} {k} {quad}")).or_default();
+            *of = (of.0 + usize::from(hits.contains(&i)), of.1 + 1);
+        }
+        let mut dense: Vec<_> = dense.into_iter().filter(|(_, n)| n.0 > 0).collect();
+        dense.sort_by_key(|(_, (hit, all))| std::cmp::Reverse(hit * 1_000_000 / all));
+        dense.iter().take(45).for_each(|(k, (hit, all))| println!("    {hit:4} of {all:6}: {k}"));
+        for most in [8_000, 12_000, 16_000, 24_000, 32_000, 48_000, 64_000, 96_000, 200_000] {
+            println!("  had among the first {most:6}: {}", found.partition_point(|&n| n < most));
         }
     }
 
@@ -694,6 +893,49 @@ mod tests {
     }
 
     #[test]
+    fn a_full_drawn_queue_drops_only_hints_and_leaves_new_names_retryable() {
+        let (to_write, waiting) = sync_channel(1);
+        let drawn = Drawn {
+            known: RwLock::default(), to_write: Some(to_write), writer: None, asynchronous: true, skipped: Arc::default(),
+        };
+        let note = |hash| drawn.note(&of(&compute(hash)), false, &compute(hash));
+        note(1);
+        note(1);
+        note(2);
+        drawn.lately(&[1]);
+        assert_eq!((drawn.len(), drawn.skipped.load(Relaxed)), (1, 2));
+        assert_eq!(waiting.try_recv().unwrap().entry.bytes(), record(&compute(1), 0));
+        note(2);
+        assert_eq!(waiting.try_recv().unwrap().entry.bytes(), record(&compute(2), 0));
+        drop(waiting);
+        note(3);
+        assert_eq!(drawn.len(), 2);
+    }
+
+    #[test]
+    fn racing_notes_write_once_before_recency_in_both_modes() {
+        let at = folder("drawn-workers");
+        for asynchronous in [false, true] {
+            let (mut drawn, _) = Drawn::open(&at).unwrap();
+            drawn.asynchronous = asynchronous;
+            let words = compute(14);
+            let p = of(&words);
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| drawn.note(&p, false, &words));
+                }
+            });
+            drawn.lately(&[name_of(&p, false)]);
+            drop(drawn);
+            let bytes = std::fs::read(at.join(FILE)).unwrap();
+            let said = Said::of(&bytes);
+            assert_eq!(said.lists, [(1, vec![0])]);
+            assert_eq!(bytes.len(), TAG.len() + BEFORE * 2 + words.len() + 32);
+            std::fs::remove_dir_all(&at).unwrap();
+        }
+    }
+
+    #[test]
     fn what_was_drawn_with_is_known_the_next_time() {
         let at = folder("drawn");
         let (drawn, before) = Drawn::open(&at).expect("a list");
@@ -777,7 +1019,10 @@ mod tests {
         let whole = [(1, 2, true), (3, 4, false), (1, 4, false), (1, 2, false), (1, 9, false), (8, 9, false), (7, 0, false)];
         // One faded, so all of its kind may; a compute program draws nothing.
         let masked = [(3, 4, true), (1, 4, true), (1, 9, true), (8, 9, true)];
+        let fast = in_order_fast(all.to_vec(), drawn.clone());
         let came = in_order(all.to_vec(), drawn);
+        let names = |order: &[(u8, Wanted)]| order.iter().map(|(tier, (p, quad))| (*tier, name_of(p, *quad))).collect::<Vec<_>>();
+        assert_eq!(names(&came), names(&fast));
         assert!(came.is_sorted_by_key(|(when, _)| *when));
         let hashes = |came: Vec<(u8, Wanted)>| hashes(&came.into_iter().map(|(_, of)| of).collect::<Vec<_>>());
         assert_eq!(hashes(came), [&whole[..], &masked].concat());

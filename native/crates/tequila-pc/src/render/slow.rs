@@ -103,6 +103,15 @@ pub(crate) fn spent(on: On, time: Duration) {
     }
 }
 
+/// `frames::shown` samples the sums and clears the maxima. Include this handoff in that sample, even for a generated frame.
+/// A failed attempt still took time, but does not end the interval between successful presents.
+pub(super) fn screen(time: Duration, shown: bool, finish: impl FnOnce()) {
+    spent(On::Screen, time);
+    if shown {
+        finish();
+    }
+}
+
 /// For how long at least one of these lasted.
 fn covered(when: &mut [(Instant, Instant)]) -> Duration {
     when.sort_unstable();
@@ -484,6 +493,7 @@ mod tests {
         let ms = Duration::from_millis;
         // (The sums are everybody's: other tests may add to them, so only what is told of the kinds used here is looked at.)
         let mut slow = Slow::default();
+        screen(ms(1), false, || panic!("no frame was handed over"));
         slow.frame(1, ms(500), Duration::ZERO);
         assert!(slow.told().is_empty(), "nobody knows yet what is usual");
         spent(On::Programs, ms(7));
@@ -493,8 +503,12 @@ mod tests {
         spent(On::Programs, ms(20));
         spent(On::Programs, ms(5));
         spent(On::Pages, Duration::from_micros(40));
-        slow.frame(3, ms(48), ms(16));
-        slow.frame(4, ms(70), ms(16));
+        screen(ms(13), true, || {
+            slow.frame(3, ms(48), ms(16));
+        });
+        screen(ms(2), true, || {
+            slow.frame(4, ms(70), ms(16));
+        });
         // One that is felt has a line at once, with the longest of each kind and not the sum. (Others' tests may add to what is unexplained here.)
         spent(On::Compiled, ms(300));
         spent(On::Compiled, ms(290));
@@ -506,6 +520,8 @@ mod tests {
         let told = slow.told();
         assert_eq!(told.len(), 2);
         assert!(told[0].starts_with("frame 4 took 70.0 ms and was over at "), "the longest comes first: {}", told[0]);
+        assert!(told[0].contains("handing the picture over 2.0 ms (1)"), "{}", told[0]);
+        assert!(told[1].contains("handing the picture over 13.0 ms (1)"), "{}", told[1]);
         assert!(!told[0].contains("graphics programs"), "{}", told[0]);
         assert!(told[1].contains("frame 3 took 48.0 ms") && told[1].contains("waiting for graphics programs 25.0 ms (2)"), "{}", told[1]);
         assert!(!told[1].contains("pages"), "too little for a word: {}", told[1]);

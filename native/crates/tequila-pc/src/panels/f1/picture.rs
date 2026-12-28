@@ -253,5 +253,14 @@ pub(super) fn value_name(key: &str, value: &str, name: &'static str) -> String {
             None => crate::panels::f1::base::core::i18n::format("look.start.adapter.none", &[&n]),
         };
     }
+    if key == "audio_device"
+        && let Some(at) = value.strip_prefix('#').and_then(|n| n.parse::<usize>().ok()?.checked_sub(1))
+    {
+        return match crate::settings::sound::label(at) {
+            Some((output, true)) => output,
+            Some((output, false)) => crate::panels::f1::base::core::i18n::format("look.audio.unplugged", &[&output]),
+            None => value.to_owned(),
+        };
+    }
     extra::name(name).to_owned()
 }

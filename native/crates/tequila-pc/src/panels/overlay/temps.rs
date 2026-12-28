@@ -61,6 +61,14 @@ pub(super) fn gpu() -> Reading {
     reading_of(CELSIUS.load(Ordering::Relaxed))
 }
 
+/// The same for the strip: only a reading.
+pub(super) fn celsius() -> Option<u32> {
+    match gpu() {
+        Reading::Celsius(c) => Some(c),
+        Reading::Waiting | Reading::None => None,
+    }
+}
+
 /// How hot the row looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Heat {

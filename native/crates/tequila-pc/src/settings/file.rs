@@ -179,7 +179,11 @@ pub(super) fn default_text() -> String {
         for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only() && !super::once_chosen(s)) {
             out.push('\n');
             out.push_str(&format!("; {}. {}\n", s.label, s.about));
-            let mut tail = format!("Values: {}. {}", values(s), when(s.when));
+            let timing = match s.key {
+                "path_tracing" | "standalone_rtao" => "Off by default.".to_owned(),
+                _ => when(s.when),
+            };
+            let mut tail = format!("Values: {}. {timing}", values(s));
             if let Some(var) = s.env {
                 tail.push_str(&format!(" {var} wins over it."));
             }

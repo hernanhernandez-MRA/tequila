@@ -157,23 +157,21 @@ impl Read<'_> {
     /// Lays pieces out in rows: each at its place in `to`. Which of them could be.
     pub(super) fn lay(&self, pieces: &[(u32, u32)], rows: &[(u64, Rows)], to: &mut [u8]) -> Vec<bool> {
         let whole = self.whole();
-        // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part.
-        let mut cut: Option<(u32, Layout)> = None;
+        // Of a part of the bytes, one slice at a time as if there were no other: its levels where they lie in this part. (One copy for all pieces:
+        // each needs only its own level's place, which is set just before it is laid out.)
+        let mut cut: Option<Layout> = None;
         let mut lay = |&(level, slice): &(u32, u32), &(at, r): &(u64, Rows)| -> Result<(), String> {
             let own = level - self.shift;
             let (layout, slice) = if whole {
                 (self.image, slice)
             } else {
-                if cut.as_ref().is_none_or(|(of, _)| *of != slice) {
+                let l = cut.get_or_insert_with(|| {
                     let mut l = self.image.clone();
                     (l.slices, l.slice_size, l.size) = (1, self.bytes.len() as u64, self.bytes.len() as u64);
-                    for (n, m) in l.mips.iter_mut().enumerate() {
-                        let here = pieces.contains(&(n as u32 + self.shift, slice));
-                        m.offset = if here { place(self.image, n as u32, slice).0 - self.offset } else { 0 };
-                    }
-                    cut = Some((slice, l));
-                }
-                (&cut.as_ref().expect("just made").1, 0)
+                    l
+                });
+                l.mips[own as usize].offset = place(self.image, own, slice).0 - self.offset;
+                (&*l, 0)
             };
             let to = to.get_mut(at as usize..(at + r.bytes()) as usize).ok_or("no room")?;
             layout.detile(self.bytes, own, slice, to, r.pitch as usize, r.pitch as usize * r.rows as usize).map_err(|e| format!("{e:?}"))
@@ -275,6 +273,23 @@ pub(in super::super) mod tests {
         // Of a volume a part is nothing.
         let v = layout(&described(4, 128, 128, 32, 8, 28)).expect("a volume's layout");
         assert_eq!(Read { bytes: &[0; 65536], offset: 0, image: &v, shift: 0 }.pieces((0, 8)), (vec![], true));
+    }
+
+    /// One read that spans parts of two slices: every level is found by its own slice's place, in whatever order they are asked for.
+    #[test]
+    fn a_read_across_two_slices_lays_each_at_its_own_place() {
+        let l = layout(&described(3, 1024, 1024, 3, 11, 98)).expect("a layout");
+        let (tiled, painted) = painted(&l, 13);
+        let (from, to) = (place(&l, 1, 0).0, place(&l, 1, 1).1);
+        let read = Read { bytes: &tiled[from as usize..to as usize], offset: from, image: &l, shift: 0 };
+        let (mut pieces, _) = read.pieces((0, l.desc.mips));
+        assert!(pieces.contains(&(1, 0)) && pieces.contains(&(1, 1)) && pieces.contains(&(0, 0)) && pieces.contains(&(5, 1)));
+        for _ in 0..2 {
+            for (p, got) in pieces.iter().zip(laid(&read, &pieces, 256)) {
+                assert_eq!(got, painted[p], "{p:?}");
+            }
+            pieces.reverse();
+        }
     }
 
     /// The engine describes a cube with fewer levels as a smaller one, and its bytes lie accordingly.

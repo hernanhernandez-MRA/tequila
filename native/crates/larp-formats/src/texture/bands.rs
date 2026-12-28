@@ -27,7 +27,7 @@ unsafe impl Sync for Job {}
 impl Job {
     fn claim(&self) -> Option<usize> {
         self.next
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.count).then_some(n + 1)
             })
             .ok()

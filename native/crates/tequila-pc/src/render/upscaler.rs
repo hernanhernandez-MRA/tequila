@@ -180,7 +180,8 @@ pub(crate) fn frame_begins() {
     let request = REQUEST.load(Relaxed);
     let Some(taken) = *held(&TAKEN) else { return };
     let (wish, mut since) = (asked(), held(&SINCE));
-    if wish == taken || request == 0 {
+    let pt_reset = super::pt::needs_reset();
+    if (wish == taken && !pt_reset) || request == 0 {
         *since = None;
         return;
     }
@@ -273,6 +274,9 @@ extern "system" fn resetting() {
     if was != Some(wish) {
         DRAWN.store(0, Relaxed);
         tracing::info!("upscaler: from now on {wish}");
+    }
+    if super::pt::watching() {
+        super::pt::on_frame_reset(wish.who == Who::Dlss && super::rr::on());
     }
     // SAFETY: the function whose place this took; it takes nothing and answers nothing.
     let engine: extern "system" fn() = unsafe { std::mem::transmute(RESET.load(Acquire)) };

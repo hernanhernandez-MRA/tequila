@@ -1,20 +1,45 @@
-//! The small panel, as Darner's (its `overlay/painted/`): one line over a light shade, how many frames a second, how long one takes and the slowest
-//! hundredth of the last minute's.
+//! The small panel, in Darner's look (its `overlay/painted/`): one thin strip over a shade, flush in its corner so that the game's own HUD stays free:
+//! how many frames a second, how long one takes and the slowest hundredth of the last minute's, how busy the card and the processor are, and the
+//! memory of both.
 use windows_sys::Win32::Graphics::Gdi::*;
 
 use super::super::page::Colour;
 use super::super::paint::Canvas;
 use super::draw::{wide, width};
+use super::look::{Look, Part};
 
 const WHITE: Colour = [255, 255, 255];
 const LABEL: Colour = [213, 162, 212];
 const SHOWN: Colour = [253, 116, 175];
+const FULL: Colour = [255, 110, 110];
 /// It is laid out for a screen so many lines high.
 const LINES: f32 = 941.0;
 /// How large its text is there, how much larger the figures are, and the room at both ends.
-const SIZE: f32 = 18.0;
-const FIGURES: f32 = 1.18;
-const PAD: f32 = 14.0;
+const SIZE: f32 = 14.0;
+const FIGURES: f32 = 1.2;
+const PAD: f32 = 10.0;
+/// How high the strip is.
+const HIGH: f32 = 28.0;
+/// On either side of the line between two figures, and between a figure and its label.
+const AROUND: f32 = 8.0;
+const BESIDE: f32 = 5.0;
+
+/// What there is to say. What is not known is left out, but for how fast the game runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Few {
+    /// Milliseconds: of a frame, and of the slowest hundredth.
+    pub(super) frame: Option<f32>,
+    pub(super) slow: Option<f32>,
+    /// Pictures a second, if some are generated.
+    pub(super) shown: Option<u32>,
+    /// Percent.
+    pub(super) card: Option<f32>,
+    pub(super) processor: Option<f32>,
+    pub(super) celsius: Option<u32>,
+    /// Bytes: of the card's memory used and given, and of the PC's that the game has.
+    pub(super) card_memory: Option<[u64; 2]>,
+    pub(super) memory: Option<u64>,
+}
 
 /// What it says.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,44 +55,75 @@ enum Kind {
     Label,
     /// A label its figure follows.
     Before,
+    /// Memory that is full.
+    Full,
+    /// A line between two figures.
+    Line,
 }
 
 impl Said {
-    /// `frame`, `slow`: milliseconds; `shown`: pictures a second, if some are generated; `detail`: more than how fast it is.
-    pub(super) fn of(frame: Option<f32>, slow: Option<f32>, shown: Option<u32>, detail: bool) -> Said {
-        let rate = |ms: f32| format!("{:.0}", 1000.0 / ms.max(0.001));
-        let mut words = vec![(frame.map_or("-".into(), rate), Kind::Figure), ("FPS".into(), Kind::Label)];
-        if let Some(n) = shown {
-            words.extend([("FG".into(), Kind::Before), (n.to_string(), Kind::Shown)]);
+    pub(super) fn of(few: &Few, look: &Look) -> Said {
+        let known = |v: Option<f32>| v.filter(|v| v.is_finite() && *v > 0.0);
+        let percent = |v: Option<f32>| v.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+        let rate = |ms: f32| format!("{:.0}", (1000.0 / ms).min(9999.0));
+        let mut said = Said { words: vec![(known(few.frame).map_or("-".into(), rate), Kind::Figure), ("FPS".into(), Kind::Label)] };
+        if let Some(n) = few.shown {
+            said.add([("FG".into(), Kind::Before), (n.to_string(), Kind::Shown)]);
         }
-        if let Some(ms) = frame.filter(|_| detail) {
-            words.extend([(format!("{ms:.1}"), Kind::Figure), ("ms".into(), Kind::Label)]);
+        if let Some(ms) = known(few.frame).filter(|_| look.detail) {
+            said.add([(format!("{ms:.1}"), Kind::Figure), ("ms".into(), Kind::Label)]);
         }
-        if let Some(ms) = slow.filter(|_| detail) {
-            words.extend([("1%".into(), Kind::Before), (rate(ms), Kind::Figure)]);
+        if let Some(ms) = known(few.slow).filter(|_| look.detail) {
+            said.add([("1%".into(), Kind::Before), (rate(ms), Kind::Figure)]);
         }
-        Said { words }
+        if let Some(busy) = percent(few.card).filter(|_| look.has(Part::Gpu)) {
+            let warm = few.celsius.map_or(String::new(), |c| format!(" {c}°"));
+            said.add([("GPU".into(), Kind::Before), (format!("{busy:.0}%{warm}"), Kind::Figure)]);
+        }
+        if let Some(busy) = percent(few.processor).filter(|_| look.has(Part::Cpu)) {
+            said.add([("CPU".into(), Kind::Before), (format!("{busy:.0}%"), Kind::Figure)]);
+        }
+        let gigabytes = |bytes: u64| bytes as f64 / f64::from(1 << 30);
+        if let Some([used, given]) = few.card_memory.filter(|m| *m != [0, 0] && look.has(Part::Memory)) {
+            let of = if given > 0 { format!("/{:.0}", gigabytes(given)) } else { String::new() };
+            // (Beyond what Windows gives, the card's memory is swapped.)
+            let kind = if given > 0 && used > given { Kind::Full } else { Kind::Figure };
+            said.add([("VRAM".into(), Kind::Before), (format!("{:.1}{of}G", gigabytes(used)), kind)]);
+        }
+        if let Some(bytes) = few.memory.filter(|&m| m > 0 && look.detail && look.has(Part::Memory)) {
+            said.add([("RAM".into(), Kind::Before), (format!("{:.1}G", gigabytes(bytes)), Kind::Figure)]);
+        }
+        said
+    }
+
+    fn add(&mut self, two: [(String, Kind); 2]) {
+        self.words.push((String::new(), Kind::Line));
+        self.words.extend(two);
     }
 
     /// Its size and texels for a picture so many lines high, `scale` times as large as usual. The shade: how strong it is, and its colours at the
     /// corners (top left, top right, bottom left, bottom right).
     pub(super) fn paint(&self, pen: &mut Pen, height: u32, scale: f32, strength: f32, colours: &[Colour; 4]) -> ([u32; 2], Vec<u32>) {
         let k = (height as f32 / LINES).max(0.5) * scale;
-        let (mut x, mut before, mut drawn) = (PAD, None, Vec::new());
+        let (mut x, mut first, mut drawn, mut lines) = (PAD, true, Vec::new(), Vec::new());
         for (text, kind) in &self.words {
-            let figure = matches!(kind, Kind::Figure | Kind::Shown);
-            x += match before {
-                None => 0.0,
-                Some(Kind::Label) if figure => 14.0,
-                _ => 6.0,
-            };
-            before = Some(*kind);
+            if *kind == Kind::Line {
+                lines.push(((x + AROUND) * k).round() as i32);
+                x += 2.0 * AROUND;
+                first = true;
+                continue;
+            }
+            let figure = matches!(kind, Kind::Figure | Kind::Shown | Kind::Full);
+            if !std::mem::take(&mut first) {
+                x += BESIDE;
+            }
             // (Every text's middle on the line's; the figures' letters sit a little lower than the others'.)
             let (size, lift) = if figure { (SIZE * FIGURES, 1.5) } else { (SIZE, 0.0) };
-            let y = (17.0 - lift - size * 0.62) * k + if figure { size * k * 0.08 } else { 0.0 };
+            let y = (HIGH / 2.0 - lift - size * 0.62) * k + if figure { size * k * 0.08 } else { 0.0 };
             let colour = match kind {
                 Kind::Figure => WHITE,
                 Kind::Shown => SHOWN,
+                Kind::Full => FULL,
                 _ => LABEL,
             };
             let mask = pen.write(text, size * k, figure);
@@ -75,7 +131,7 @@ impl Said {
             drawn.push(([(x * k).round() as i32, y.round() as i32], mask, colour, ((size * k) / 14.0).round().max(1.0) as i32));
             x += wide / k;
         }
-        let size = [((x + PAD) * k).ceil() as u32, (34.0 * k).ceil() as u32];
+        let size = [((x + PAD) * k).ceil() as u32, (HIGH * k).round() as u32];
         let mut laid = Laid { size, texels: vec![[0; 4]; (size[0] * size[1]) as usize] };
         for (at, mask, colour, off) in &drawn {
             // (A dark halo, so that it can be read over a bright picture too.)
@@ -87,6 +143,8 @@ impl Said {
                 laid.put([at[0] + by[0], at[1] + by[1]], mask, colour, covers);
             }
         }
+        let line = Mask { size: [(k.round() as u32).max(1), size[1] / 2], covers: vec![90; ((k.round() as u32).max(1) * (size[1] / 2)) as usize] };
+        lines.iter().for_each(|&x| laid.put([x, size[1] as i32 / 4], &line, WHITE, 1.0));
         laid.shade(strength, colours);
         (size, laid.texels.iter().map(|&[r, g, b, a]| u32::from_be_bytes([a, r, g, b])).collect())
     }
@@ -184,24 +242,49 @@ impl Pen {
 mod tests {
     use super::*;
 
-    #[test]
-    fn it_says_what_is_known() {
-        let words = |said: Said| said.words.into_iter().map(|w| w.0).collect::<Vec<_>>().join(" ");
-        assert_eq!(words(Said::of(Some(16.7), Some(20.0), None, true)), "60 FPS 16.7 ms 1% 50");
-        assert_eq!(words(Said::of(Some(16.7), None, Some(118), true)), "60 FPS FG 118 16.7 ms");
-        assert_eq!(words(Said::of(Some(16.7), Some(20.0), None, false)), "60 FPS");
-        assert_eq!(words(Said::of(None, None, None, true)), "- FPS");
+    const GB: u64 = 1 << 30;
+
+    fn few() -> Few {
+        Few {
+            frame: Some(16.7),
+            slow: Some(20.0),
+            shown: Some(118),
+            card: Some(97.0),
+            processor: Some(55.4),
+            celsius: None,
+            card_memory: Some([GB * 84 / 10, 16 * GB]),
+            memory: Some(9 * GB),
+        }
+    }
+
+    fn words(few: &Few, look: &Look) -> String {
+        Said::of(few, look).words.into_iter().map(|w| if w.1 == Kind::Line { "|".into() } else { w.0 }).collect::<Vec<_>>().join(" ")
     }
 
     #[test]
-    fn its_shade_is_light_and_its_words_are_not() {
-        let said = Said::of(Some(16.7), Some(20.0), None, true);
+    fn it_says_what_is_known() {
+        let look = Look::default();
+        let mut plain = look.clone();
+        plain.detail = false;
+        assert_eq!(words(&few(), &look), "60 FPS | FG 118 | 16.7 ms | 1% 50 | GPU 97% | CPU 55% | VRAM 8.4/16G | RAM 9.0G");
+        assert_eq!(words(&Few { celsius: Some(64), ..few() }, &plain), "60 FPS | FG 118 | GPU 97% 64° | CPU 55% | VRAM 8.4/16G");
+        assert_eq!(words(&Few::default(), &look), "- FPS");
+        let odd = Few { frame: Some(f32::NAN), card: Some(180.0), processor: Some(f32::INFINITY), card_memory: Some([2 * GB, 0]), memory: Some(0), ..Few::default() };
+        assert_eq!(words(&odd, &look), "- FPS | GPU 100% | VRAM 2.0G");
+        let over = Said::of(&Few { card_memory: Some([17 * GB, 16 * GB]), ..few() }, &look);
+        assert!(over.words.iter().any(|(text, kind)| text == "17.0/16G" && *kind == Kind::Full));
+    }
+
+    #[test]
+    fn it_is_one_thin_strip_whose_words_stand_out() {
+        let said = Said::of(&few(), &Look::default());
         let mut pen = Pen::new().unwrap();
         let ([w, h], texels) = said.paint(&mut pen, 1080, 1.0, 0.45, &[[0; 3]; 4]);
-        assert_eq!((h, texels.len()), (40, (w * h) as usize));
+        assert_eq!((h, texels.len()), (32, (w * h) as usize));
+        assert!(w < 1920 / 2, "{w}");
         assert_eq!(texels[0], 115 << 24, "black, multiplied by how much it covers");
         assert!(texels.iter().filter(|&&t| t == u32::MAX).count() > 50, "the figures are white");
         let (large, _) = said.paint(&mut pen, 1080, 2.0, 0.45, &[[0; 3]; 4]);
-        assert!(large[1] == 79 || large[1] == 78, "{large:?}");
+        assert_eq!(large[1], 64);
     }
 }

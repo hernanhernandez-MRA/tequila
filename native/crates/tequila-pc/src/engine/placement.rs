@@ -342,6 +342,13 @@ pub(crate) fn in_front() {
     }
 }
 
+/// The calling thread does little, but a frame may wait for it: it goes before the engine's workers. They spin while they wait, and where there are
+/// more of them than processors, whoever has the same rank stands aside until Windows takes one of them off: up to 90 ms.
+pub(crate) fn waited_for() {
+    // SAFETY: the calling thread's own.
+    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+}
+
 /// The processors for the threads that decode the sound, of those the renderer's have; `None`: any. (Every one of them where the renderer's are not bound,
 /// as they do less than a tenth of one.)
 fn for_sound(asked: Option<&str>, held: Option<usize>, cores: &[(u8, u64)]) -> Option<usize> {
@@ -359,7 +366,7 @@ fn for_sound(asked: Option<&str>, held: Option<usize>, cores: &[(u8, u64)]) -> O
 /// The calling thread is one of those that decode the sound.
 pub(crate) fn sounds() {
     let at = placement();
-    let mask = for_sound(std::env::var("LARP_AUDIO_CORES").ok().as_deref(), at.ours.or(at.bound), &topology().0);
+    let mask = for_sound(Some(crate::settings::sound::cores()), at.ours.or(at.bound), &topology().0);
     // SAFETY: the calling thread.
     let me = unsafe { GetCurrentThread() };
     if let Some(mask) = mask {
@@ -504,6 +511,18 @@ mod tests {
         assert_eq!(wider(at, Some("all")), None);
         // Four slower ones only.
         assert_eq!(placed(&[cores(1, 0, 6, 2), cores(0, 12, 4, 1)], &[(20, 0xFFFF)]).recording, None);
+    }
+
+    #[test]
+    fn the_newer_intels_go_where_their_kind_does() {
+        // 13900K and 14900K: eight fast with two each, sixteen slower.
+        let at = placed(&[cores(1, 0, 8, 2), cores(0, 16, 16, 1)], &[(36, 0xFFFF_FFFF)]);
+        assert_eq!(at, Placement { bound: Some(0xFFFF), behind: Some(0xFFFF_0000), slower: true, ..Default::default() });
+        // Core Ultra with eight fast of one each and sixteen slower: eight are too few to hold everybody, so those that draw had better be there.
+        // (Windows numbers the two kinds in turns.)
+        let mixed: Vec<_> = (0..24).map(|n| (u8::from(matches!(n, 0 | 1 | 10..=13 | 22 | 23)), 1 << n)).collect();
+        let at = placed(&[mixed], &[(36, 0xFF_FFFF)]);
+        assert_eq!(at, Placement { recording: Some(0xC0_3C03), behind: Some(0x3F_C3FC), slower: true, ..Default::default() });
     }
 
     #[test]

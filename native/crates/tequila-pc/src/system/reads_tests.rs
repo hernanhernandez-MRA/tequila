@@ -1,4 +1,4 @@
-use super::super::files::tests::{Folder, bytes, stream, threads};
+use super::super::files::tests::{Folder, bytes, stream, threads, went_bad};
 use super::*;
 
 fn read_from(from: Source, stored: usize, packing: Packing, out: &mut [u8]) -> Read {
@@ -132,6 +132,25 @@ fn a_read_that_fails_ends_too() {
     let mut out = vec![1; 100];
     assert!(!now(vec![read_from(Source::File(file, all.len() as u64 - 50), 100, Packing::None, &mut out)]));
     assert!(out.iter().all(|&byte| byte == 0));
+}
+
+/// What went bad in the PC's memory is taken from the drive.
+#[test]
+fn what_is_damaged_in_memory_alone_comes_from_the_drive() {
+    threads();
+    let folder = Folder::new("bad");
+    let was = bytes(5000, 16);
+    let mut all = stream(&was);
+    folder.file("drive.rpf", &all);
+    all[2000] ^= 0x40;
+    folder.file("kept.rpf", &all);
+    let file = went_bad(&folder.0.join("kept.rpf"), &folder.0.join("drive.rpf"));
+    // (By whoever asks, and by the threads. The place is longer than the stream: the rest is nought.)
+    for ask in [1, 5] {
+        let mut out = vec![vec![1; 6000]; ask];
+        assert!(now(out.iter_mut().map(|out| read_from(Source::File(file, 0), all.len(), Packing::Stream, out)).collect()));
+        assert!(out.iter().all(|out| out[..5000] == was && out[5000..].iter().all(|&byte| byte == 0)));
+    }
 }
 
 /// What cannot be read for a moment is read a moment later.

@@ -78,9 +78,9 @@ fn switch(name: &'static str, read: fn(&str) -> bool) -> bool {
 /// The value the engine gets for `key`: `chosen` by the player or none, `own` the engine's. None: its own stays.
 pub(super) fn held(key: &'static str, chosen: Option<f64>, own: Option<f64>) -> Option<f64> {
     if key == "async_compute_enabled" {
-        let ours = ours(ASYNC_BY_ITSELF, crate::render::ends_beside());
-        TOLD.store(ours.into(), Relaxed);
-        return async_compute(chosen, crate::engine::threads::expanded(), has_queues(), ours);
+        let on = preferred();
+        TOLD.store(on.into(), Relaxed);
+        return async_compute(chosen, crate::engine::threads::expanded(), has_queues(), automatic(on, checked_policy()));
     }
     if key == "manual_mip_bias" && chosen.is_none() && own.is_some_and(|v| v < 0.0) && leaves_bias_out() {
         // (Made for the console's own upscaler, it draws fine patterns too sharp for ours.)
@@ -109,8 +109,24 @@ pub(super) fn tex_upgrades_turn() -> bool {
 }
 
 /// Whether the title computes beside the graphics queue where the player says nothing, and the end of a frame does not run beside the next one
-/// ([`ours`]). (Its own value is off. It takes the title's own five recording threads, so this also settles how many there are: [`begins_async`].)
+/// ([`ours`]). It takes the title's own five recording threads, so this also settles how many there are: [`begins_async`].
 const ASYNC_BY_ITSELF: bool = true;
+
+/// `LARP_PC_ASYNC_POLICY=0` restores the settings-only startup prediction and the old RR preference during play.
+fn checked_policy() -> bool {
+    static CHECKED: OnceLock<bool> = OnceLock::new();
+    *CHECKED.get_or_init(|| !no("LARP_PC_ASYNC_POLICY"))
+}
+
+fn preferred() -> bool {
+    let beside = if checked_policy() { crate::render::will_end_beside() } else { crate::render::ends_beside() };
+    ours(ASYNC_BY_ITSELF, beside)
+}
+
+/// Some builds start with async already on. Giving way to overlap must write off in that case too.
+fn automatic(on: bool, checked: bool) -> Option<f64> {
+    if on { Some(1.0) } else { checked.then_some(0.0) }
+}
 
 /// The end of a frame beside the next one wants the card's units for computing at the same time as the title's own work there, and brings more: with
 /// both a frame takes longer than with that alone.
@@ -127,7 +143,7 @@ pub(super) fn async_turns() -> bool {
     if !ASYNC_BY_ITSELF {
         return false;
     }
-    let now = ours(ASYNC_BY_ITSELF, crate::render::ends_beside());
+    let now = preferred();
     if !turned(TOLD.swap(now.into(), Relaxed), now) || super::value_of("async_compute_enabled").is_some() {
         return false;
     }
@@ -150,12 +166,12 @@ fn has_queues() -> bool {
 
 // As in larp-hle's effective_block_value_with: the engine has only twelve
 // context slots. Keep its settings in step with the switch in engine/threads.
-fn async_compute(chosen: Option<f64>, expanded: bool, queues: bool, by_itself: bool) -> Option<f64> {
-    if expanded || !queues { Some(0.0) } else { chosen.or(by_itself.then_some(1.0)) }
+fn async_compute(chosen: Option<f64>, expanded: bool, queues: bool, by_itself: Option<f64>) -> Option<f64> {
+    if expanded || !queues { Some(0.0) } else { chosen.or(by_itself) }
 }
 
 fn at_start(chosen: Option<f64>, queues: bool, by_itself: bool) -> bool {
-    async_compute(chosen, false, queues, by_itself).is_some_and(|v| v != 0.0)
+    queues && chosen.map_or(by_itself, |v| v != 0.0)
 }
 
 /// Whether the title is to begin with asynchronous compute. That is settled together with the number of its recording threads, before it runs: with
@@ -238,17 +254,17 @@ mod tests {
     #[test]
     fn extra_recording_threads_hold_async_compute_off_even_after_an_edit() {
         for chosen in [None, Some(1.0), Some(0.0), None] {
-            for by_itself in [false, true] {
+            for by_itself in [None, Some(0.0), Some(1.0)] {
                 assert_eq!(async_compute(chosen, true, true, by_itself), Some(0.0));
                 assert_eq!(async_compute(chosen, false, false, by_itself), Some(0.0));
             }
-            assert_eq!(async_compute(chosen, false, true, false), chosen);
+            assert_eq!(async_compute(chosen, false, true, None), chosen);
         }
     }
 
     #[test]
     fn the_player_s_word_for_async_compute_comes_before_ours() {
-        assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| async_compute(chosen, false, true, true)), [Some(1.0), Some(0.0), Some(1.0)]);
+        assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| async_compute(chosen, false, true, Some(1.0))), [Some(1.0), Some(0.0), Some(1.0)]);
         assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, true, true)), [true, false, true]);
         assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, true, false)), [false, false, true]);
         assert_eq!([None, Some(0.0), Some(1.0)].map(|chosen| at_start(chosen, false, true)), [false; 3]);
@@ -258,7 +274,8 @@ mod tests {
     fn async_compute_gives_way_to_the_end_of_a_frame_beside_the_next() {
         assert_eq!([(false, false), (false, true), (true, false), (true, true)].map(|(by_itself, beside)| ours(by_itself, beside)), [false, false, true, false]);
         // With it the player's own word still counts, and at the start it settles the threads too.
-        assert_eq!([None, Some(1.0)].map(|chosen| async_compute(chosen, false, true, ours(true, true))), [None, Some(1.0)]);
+        assert_eq!([None, Some(1.0)].map(|chosen| async_compute(chosen, false, true, automatic(ours(true, true), false))), [None, Some(1.0)]);
+        assert_eq!([None, Some(1.0)].map(|chosen| async_compute(chosen, false, true, automatic(ours(true, true), true))), [Some(0.0), Some(1.0)]);
         assert_eq!([None, Some(1.0)].map(|chosen| at_start(chosen, true, ours(true, true))), [false, true]);
         // The engine hears of a change once, and of none before it had a first value.
         assert_eq!([(2, true), (2, false), (0, false), (1, true), (0, true), (1, false)].map(|(told, now)| turned(told, now)), [false, false, false, false, true, true]);

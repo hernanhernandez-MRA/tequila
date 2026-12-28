@@ -106,6 +106,23 @@ pub struct Run {
     pub param: u32,
     pub count: u32,
     pub views: Vec<(u32, TableView)>,
+    /// Title root parameters, not indices into the context's four tables. Bindings accept the full u8 range.
+    slot_mask: [u64; 4],
+}
+
+impl Run {
+    pub(super) fn new(param: u32, count: u32, views: Vec<(u32, TableView)>) -> Self {
+        let mut slot_mask = [0; 4];
+        for (_, v) in &views {
+            slot_mask[usize::from(v.slot / 64)] |= 1 << (v.slot % 64);
+        }
+        Self { param, count, views, slot_mask }
+    }
+
+    #[inline]
+    pub(super) fn uses_slot(&self, slot: u8) -> bool {
+        self.slot_mask[usize::from(slot / 64)] & (1 << (slot % 64)) != 0
+    }
 }
 
 /// `count` samplers from entry `first` of a table, in one run of the sampler heap.

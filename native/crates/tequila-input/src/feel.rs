@@ -76,7 +76,9 @@ fn entry_jump(at: usize, entry_len: usize, to: usize) -> Option<Vec<u8>> {
 }
 
 fn playstation_open() -> bool {
-    crate::playstation::connected()
+    // Only DualSense has audio-driven PadHaptics replacing Xbox rumble tracks;
+    // DualShock 4 relies on dual eccentric rumble motors and must keep them.
+    crate::playstation::dualsense_connected()
 }
 
 extern "system" fn engine_lookup(class: u32) -> usize {

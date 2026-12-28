@@ -35,6 +35,8 @@ pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
 /// F7 switches the `first_person` option even when the menu is closed.
 pub const FIRST_PERSON: u32 = 0x200;
+/// F3 switches the `neural_rendering` option while the menu is closed.
+const NEURAL_VK: u8 = 0x72;
 /// Keep each host slot and the selected HID input distinct from Escape
 /// until we compute navigation edges. Only the closing sources get a hold.
 pub(crate) const PAD_BACK: u32 = 0x400;
@@ -229,6 +231,8 @@ pub(super) struct Menu {
     limiter_seen: u64,
     /// Left and right mouse buttons at the last poll (clicks on rows and tabs).
     mouse_held: [bool; 2],
+    /// F3 was down at the last poll.
+    neural_held: bool,
 }
 
 impl Default for Menu {
@@ -255,6 +259,7 @@ impl Default for Menu {
             note: None,
             limiter_seen: 0,
             mouse_held: [false; 2],
+            neural_held: false,
         }
     }
 }
@@ -264,7 +269,7 @@ fn picture_page(key: &str) -> usize {
     match key {
         "hdr" | "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white"
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
-        | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
+        | "aim_vignette" | "dark_edges" | "heat_haze" | "yellow_filter" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
         | "panel_scale" | "perf_alerts" => HDR_FX_PAGE,
         _ => PICTURE_PAGE,
@@ -778,7 +783,65 @@ fn poll_with_pad_ids(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], i
         }
     }
     s.menu.back_ids = ids;
-    poll(s, held, anything, raw_vks)
+    // A press the menu had (a rebind takes any key) must not count once it closes.
+    let neural = raw_vks.contains(&NEURAL_VK);
+    let neural_pressed = !std::mem::replace(&mut s.menu.neural_held, neural) && neural;
+    let taken = poll(s, held, anything, raw_vks);
+    if neural_pressed && !taken && !s.menu.open && neural_key_free(raw_vks, &mnk::bound_keys()) {
+        toggle_neural_rendering(s);
+    }
+    taken
+}
+
+/// Alt combinations are Windows' own, and a control the player put on F3 keeps it.
+fn neural_key_free(raw_vks: &[u8], bound: &[(larp_core::pad::PadControl, Vec<u8>)]) -> bool {
+    !raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5)) && !bound.iter().any(|(_, keys)| keys.contains(&NEURAL_VK))
+}
+
+/// F3: neural rendering on or off at once, saved like the menu's row.
+fn toggle_neural_rendering(s: &mut State) {
+    let Some(o) = s.opts.iter().position(|o| o.def.target == Target::NeuralRendering) else { return };
+    let on = s.opts[o].written() != Some(1.0);
+    change(s, o, Some(usize::from(on)));
+    if (s.opts[o].written() == Some(1.0)) == on {
+        tracing::info!(on, "settings: neural rendering toggled (F3)");
+        let body = if on { dlss::nr::status() } else { "Press F3 to turn it on again.".to_owned() };
+        neural_toast(if on { "ON" } else { "OFF" }, body);
+    } else {
+        // The menu is closed: its note would come up at a later, unrelated opening.
+        let why = s.menu.note.take().unwrap_or_else(|| "It could not be changed.".to_owned());
+        neural_toast("ERROR", why);
+    }
+}
+
+/// A short notice at the top of the picture. A thread of its own paints it and
+/// takes it away; the next one replaces it at once.
+fn neural_toast(badge: &'static str, body: String) {
+    use std::sync::{OnceLock, mpsc};
+    const STAYS: Duration = Duration::from_millis(1800);
+    type Said = (&'static str, String);
+    static TOASTS: OnceLock<Option<mpsc::Sender<Said>>> = OnceLock::new();
+    let toasts = TOASTS.get_or_init(|| {
+        let (say, heard) = mpsc::channel::<Said>();
+        let shows = move || {
+            let mut next = heard.recv().ok();
+            while let Some((badge, body)) = next {
+                let shown = Panel::try_show_screenshot("NEURAL RENDERING", &body, badge, false);
+                let newer = heard.recv_timeout(STAYS);
+                drop(shown);
+                next = newer.ok().or_else(|| heard.recv().ok());
+            }
+        };
+        std::thread::Builder::new()
+            .name("neural-toast".to_owned())
+            .spawn(shows)
+            .map_err(|error| tracing::warn!(%error, "settings: no notice for F3"))
+            .ok()
+            .map(|_| say)
+    });
+    if let Some(toasts) = toasts {
+        toasts.send((badge, body)).ok();
+    }
 }
 
 fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
@@ -2007,7 +2070,7 @@ mod tests {
         ]));
         for key in [
             "gamma", "first_person", "first_person_fov", "depth_of_field", "vignette",
-            "aim_vignette", "dark_edges", "heat_haze", "motion_blur", "motion_blur_limit",
+            "aim_vignette", "dark_edges", "heat_haze", "yellow_filter", "motion_blur", "motion_blur_limit",
             "motion_blur_scale", "scaling_mode", "taa", "sync_interval", "rain_fix",
             "panel_scale", "perf_alerts",
         ] {
@@ -2941,11 +3004,40 @@ mod tests {
         let reread = options(&s.path, &file::File::parse(&saved));
         assert_eq!(reread[on].written(), Some(1.0));
         assert_eq!(reread[scale].written(), Some(0.5));
+        // F3 switches the same option and saves it.
+        toggle_neural_rendering(&mut s);
+        assert!(!nr::asked());
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = off"));
+        toggle_neural_rendering(&mut s);
+        assert!(nr::asked());
+        assert!(std::fs::read_to_string(&s.path).unwrap().contains("neural_rendering = on"));
         change(&mut s, on, None);
         change(&mut s, scale, None);
         assert!(!nr::asked());
         assert_eq!(nr::scale(), 1.0);
         std::fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
+    fn f3_is_left_to_alt_and_to_a_control_bound_to_it() {
+        use larp_core::pad::PadControl;
+        assert!(neural_key_free(&[NEURAL_VK], &[]));
+        assert!(neural_key_free(&[NEURAL_VK, 0x57], &[(PadControl::LeftTrigger, vec![0x57])]));
+        assert!(!neural_key_free(&[NEURAL_VK, 0x12], &[]));
+        assert!(!neural_key_free(&[NEURAL_VK], &[(PadControl::LeftTrigger, vec![NEURAL_VK])]));
+    }
+
+    /// Without the option in the state nothing switches: only who sees the press is looked at.
+    #[test]
+    fn a_press_of_f3_in_the_menu_does_not_count_after_it_closes() {
+        let mut s = open_menu();
+        assert!(poll_with_pad_ids(&mut s, 0, true, &[NEURAL_VK], [0; BACK_PADS]));
+        assert!(s.menu.neural_held);
+        close(&mut s);
+        poll_with_pad_ids(&mut s, 0, true, &[NEURAL_VK], [0; BACK_PADS]);
+        assert!(s.menu.neural_held);
+        poll_with_pad_ids(&mut s, 0, false, &[], [0; BACK_PADS]);
+        assert!(!s.menu.neural_held);
     }
 
     /// The screen effects' help texts carry their warnings: each is shown whole in the

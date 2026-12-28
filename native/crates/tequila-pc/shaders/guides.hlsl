@@ -10,6 +10,9 @@
 #define LARP_MIN_HIT 0.12
 #define LARP_DEPTH_EDGE 0.04
 #define LARP_DEPTH_EDGE_MIN 0.08
+#define SKIP_HIT (1u << 6)
+#define ROUGH_IN_NORMAL (1u << 7)
+#define FIREFLY_BIAS_FIX (1u << 8)
 
 float larp_valid(float value, float fallback)
 {
@@ -75,8 +78,6 @@ float larp_hit_distance(Texture2D<float> hit_tex, Texture2D<float> depth_tex, ui
 // The texels it reads around the pixels of an 8x8 group are 8x8 in all: each thread reads one for the group.
 groupshared float2 larp_taps[64]; // the hit distance (0: does not count) and the linear depth there
 groupshared uint larp_glossy; // whether a pixel of the group takes them
-static bool larp_hit_later = false; // the pass leaves the hit distance to the group,
-static float larp_hit_rough = 2.0; // of this roughness; 2: it is written already
 
 float2 larp_tap(Texture2D<float> hit_tex, Texture2D<float> depth_tex, int2 q, uint2 hit_size,
     bool has_depth, bool inverted, float near_plane, float far_plane)
@@ -131,7 +132,7 @@ cbuffer Constants : register(b0) {
     float scale_y;
     float3 back;
     // bit 0: how far mirrored light went is bound; 1: the mask is made; 2: depth; 3: depth inverted; 4: the engine's mask; 5: its mask of what is
-    // seen through; 10: two texels each way lie over one of how far mirrored light went
+    // seen through; 6: raw rays supply the distance; 7: t1 and t2 are identical; 8: protect rough reflections; 10: half-size hit input
     uint flags;
     uint hit_width;
     uint hit_height;
@@ -198,25 +199,30 @@ float view_angle(uint2 pixel, float3 n) {
     return n_dot_v;
 }
 
-void convert(uint3 id) {
-    if (id.x >= width || id.y >= height) {
-        return;
-    }
-    if ((flags & 2u) != 0u) {
-        float bias;
-        if ((flags & 16u) != 0u) {
-            bias = saturate(reactive_in[id.xy]);
-        } else {
-            float3 c = color_in[id.xy].rgb;
-            float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
-            float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
-            bias = saturate((luma - 4.0) / 12.0) * 0.85;
+void write_bias(uint2 pixel, float roughness) {
+    float bias;
+    if ((flags & 16u) != 0u) {
+        bias = saturate(reactive_in[pixel]);
+    } else {
+        float3 c = color_in[pixel].rgb;
+        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+        bias = saturate((luma - 4.0) / 12.0) * 0.85;
+        // A bright single ray is weak evidence of a changing pixel. Fade
+        // out that guess by the hit filter's rough cutoff. Sky has no surface.
+        if ((flags & FIREFLY_BIAS_FIX) != 0u && roughness <= 1.0) {
+            bias *= 1.0 - smoothstep(0.0, LARP_ROUGH_CUTOFF, roughness);
         }
-        if ((flags & 32u) != 0u) {
-            bias = max(bias, saturate(transparency_in[id.xy]));
-        }
-        reactive_out[id.xy] = bias;
     }
+    // Real particle, glass and reactive weights always take precedence.
+    if ((flags & 32u) != 0u) {
+        bias = max(bias, saturate(transparency_in[pixel]));
+    }
+    reactive_out[pixel] = bias;
+}
+
+// Return linear roughness for the hit filter and bias mask. Sky returns 2.
+float convert(uint3 id) {
     float4 normal_texel = normals_in[id.xy];
     float4 albedo_texel = albedo_in[id.xy];
     float3 albedo = albedo_texel.rgb;
@@ -226,12 +232,13 @@ void convert(uint3 id) {
     // .rgb all zero (its normal's low bytes) and only .a set: the whole texel decides.
     if (!any(normal_texel) && !any(albedo) && !any(specular)) {
         // No surface (the sky, a cleared texel): neutral albedo, no specular or
-        // normal guide, and the sky's steady hit distance (never left unwritten).
+        // normal guide, and the sky's steady hit distance unless raw rays supply it.
         albedo_out[id.xy] = float4(0.5, 0.5, 0.5, 1.0);
         specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
         normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        hit_out[id.xy] = LARP_SKY_HIT;
-        return;
+        if ((flags & SKIP_HIT) == 0u)
+            hit_out[id.xy] = LARP_SKY_HIT;
+        return 2.0;
     }
     albedo = larp_valid3(albedo);
     specular = larp_valid3(specular);
@@ -239,11 +246,14 @@ void convert(uint3 id) {
     float3 n = oct24(normal_texel.gba);
     float length_squared = dot(n, n);
     n = normal_ok && length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
-    float rough_texel = rough_in[id.xy][0];
+    float rough_texel = normal_texel.r;
+    [branch] if ((flags & ROUGH_IN_NORMAL) == 0u)
+        rough_texel = rough_in[id.xy].r;
     float roughness = saturate(rough_texel);
     roughness = 1.0 - roughness;
     // A texel with a broken normal or roughness is guided as a rough one.
     roughness = normal_ok && isfinite(rough_texel) ? roughness : 1.0;
+    // Decode the title's packed F0 before integrating the specular albedo.
     float3 x2 = saturate(specular) * saturate(specular);
     specular = x2 * (2.0 - x2);
     // Wave 12B (NEAT `0b50429`): the material id in the albedo target's alpha (low 5 bits) says
@@ -261,21 +271,22 @@ void convert(uint3 id) {
     albedo_out[id.xy] = float4(albedo, 1.0);
     specular_out[id.xy] = float4(larp_valid3(specular), 1.0);
     normals_out[id.xy] = float4(n, roughness);
-    if (larp_hit_later) {
-        larp_hit_rough = roughness;
-        return;
-    }
-    hit_out[id.xy] = larp_hit_distance(hit_in, depth_in, id.xy, uint2(width, height), uint2(hit_width, hit_height),
-        roughness, (flags & 1u) != 0u, (flags & 4u) != 0u, (flags & 8u) != 0u, near_plane, far_plane);
+    return roughness;
 }
 
 // `convert` with the group's reads of the hit distance in place of each pixel's own, where bit 10 of `flags` says that
 // two texels each way lie over one of the snapshot.
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint3 at : SV_GroupThreadID, uint index : SV_GroupIndex) {
-    larp_hit_later = true;
-    convert(id);
-    float rough = larp_hit_rough;
+    float rough = 2.0;
+    if (id.x < width && id.y < height) {
+        rough = convert(id);
+        if ((flags & 2u) != 0u)
+            write_bias(id.xy, rough);
+    }
+    // Uniform across the dispatch, including every lane of partial groups.
+    [branch] if ((flags & SKIP_HIT) != 0u)
+        return;
     bool has_depth = (flags & 4u) != 0u;
     bool inverted = (flags & 8u) != 0u;
     float hit;

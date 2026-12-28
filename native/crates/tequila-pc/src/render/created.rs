@@ -200,6 +200,22 @@ pub(crate) fn pipelines(path: &Path) -> Result<Vec<Pipeline>, String> {
     list(&data).map(|l| l.0)
 }
 
+/// What the engine created on Tequila's own drives and the list beside the pack does not have: mostly programs that list knows, with another state
+/// (depth test, blending, targets), which the engine creates in the middle of play and draws with at once. Each takes the driver 80 to 500 ms there. In
+/// the form of the list. (Written by the test `what_was_created_is_written_down_for_others`.)
+pub(super) const MET: &[u8] = include_bytes!("../met.bin");
+
+pub(super) fn met() -> &'static [Pipeline] {
+    static ALL: OnceLock<Vec<Pipeline>> = OnceLock::new();
+    ALL.get_or_init(|| match list(MET) {
+        Ok((all, _)) => all,
+        Err(why) => {
+            tracing::warn!(why, "PC renderer: the pipelines met on other drives");
+            Vec::new()
+        }
+    })
+}
+
 /// One startup snapshot for pc-met and pc-ahead. The writer still checks and repairs its own growing file separately.
 pub(super) struct List {
     pub path: PathBuf,
@@ -390,4 +406,54 @@ fn one_list_has_all_of_another() {
     let without = some.difference(&all).count();
     println!("{} and {}: {without} of the second are not in the first", all.len(), some.len());
     assert_eq!(without, 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::super::ahead::name_of;
+    use super::super::pack::Pack;
+    use super::*;
+
+    #[test]
+    fn what_other_drives_met_is_whole_and_there_once() {
+        let (all, whole) = list(MET).unwrap();
+        assert_eq!(whole, MET.len());
+        let names: HashSet<_> = all.iter().map(|p| name_of(p, false)).collect();
+        assert_eq!((names.len(), met().len()), (all.len(), all.len()));
+        assert!(all.len() > 80 && all.iter().all(|p| p.form == 0));
+    }
+
+    /// `TEQUILA_TEST_KEPT`: folders of runs with `;` between, `TEQUILA_TEST_PACK`: the pack with its list. What they created, the list does not have and the
+    /// pack has the programs of goes into the file, with what stands there already.
+    #[test]
+    #[ignore = "writes a file of the source, from the lists runs of the game kept"]
+    fn what_was_created_is_written_down_for_others() {
+        let real = super::super::pack::tests::real();
+        let pack = Pack::open(&real).unwrap();
+        let known: HashSet<_> = pipelines(&real.with_extension("pipelines")).unwrap().iter().map(|p| name_of(p, false)).collect();
+        let (mut out, mut seen) = (TAG.to_vec(), HashSet::new());
+        let folders = std::env::var("TEQUILA_TEST_KEPT").expect("folders of runs");
+        let files = folders.split(';').map(|f| std::fs::read(Path::new(f).join(super::super::met::PIPELINES)).unwrap_or_default());
+        for have in std::iter::once(MET.to_vec()).chain(files) {
+            let mut r = Reader(have.strip_prefix(TAG).unwrap_or_default());
+            let (mut met, mut new) = (0, 0);
+            while !r.0.is_empty() {
+                let Ok(record) = r.word().and_then(|len| r.take(len as usize)) else { break };
+                let Ok(of) = pipeline(record) else { continue };
+                met += 1;
+                let programs = [(of.compute, Stage::Compute), (of.mesh, Stage::Mesh), (of.vertex, Stage::Vertex), (of.pixel, Stage::Pixel)];
+                let there = programs.into_iter().all(|(hash, stage)| hash.is_none_or(|hash| pack.has(hash, stage)));
+                if there && !known.contains(&name_of(&of, false)) && seen.insert(name_of(&of, false)) {
+                    new += 1;
+                    out.extend((record.len() as u32).to_le_bytes());
+                    out.extend(record);
+                }
+            }
+            println!("{met} in a list, {new} of them new");
+        }
+        std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/met.bin"), &out).unwrap();
+        println!("{} pipelines, {} bytes", seen.len(), out.len());
+    }
 }

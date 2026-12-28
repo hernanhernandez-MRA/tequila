@@ -153,6 +153,8 @@ fn scale_pcm16_wav_in_place(wav: &mut [u8], volume: u8) {
 
 /// Plays the player's sound, or ours. Not for the game's thread: it reads files.
 pub fn play(rich: bool, volume: u8, override_paths: &[&Path]) {
+    // (It is none of the game's streams, and still part of how loud the game is.)
+    let volume = (f32::from(volume) * tequila_sound::loudness()).round() as u8;
     if volume == 0 {
         return;
     }

@@ -280,13 +280,19 @@ uint shadowCandidates(inout ShadowQuery rq, uint tableBase)
 }
 
 #include "sun_block.hlsli"
+#include "shadow_first.hlsli"
 
 void comp_main()
 {
     uint4 _85 = asuint(_62_m0[1u]);
     uint _87 = gl_WorkGroupID.x + _85.w;
+#ifdef LARP_PC_SHADOW_TILE
+    // SV_GroupIndex is in [0,31] for this one-wave group.
+    uint _96 = WaveGetLaneIndex();
+#else
     uint _90 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _96 = (_90 & 4294967264u) + WaveGetLaneIndex();
+#endif
     uint _101 = _85.y;
     uint _109 = min((((_101 + 128u) >> 5u) << 2u), 2147483584u);
     uint _133 = _85.x;
@@ -297,10 +303,17 @@ void comp_main()
     uint _140 = _136.w;
     uint4 _143 = asuint(_62_m0[3u]);
     uint _144 = _143.x;
+#ifdef LARP_PC_SHADOW_TILE
+    // As in fb515ca9, let only the first active lane fetch the packed
+    // tile. Broadcast the one word before splitting its two bytes and flags.
+    uint tile = 0u;
+    if (WaveIsFirstLane())
+#else
     uint _236;
     uint _237;
     uint _238;
     if (firstbitlow(WaveActiveBallot(true).x) == countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)))
+#endif
     {
         uint _156 = tableSlot(_101 + 448u);
         bool _158 = (_156 >> 31u) != 0u;
@@ -310,7 +323,11 @@ void comp_main()
         uint _207 = rawViewShift(_196);
         uint _209 = (asuint(asfloat(heap_ByteAddressBuffer(_163).Load<uint>((min((_158 ? (_156 << 4u) : 0u), 2147483584u) >> 2u) * 4 + 0))) & 31u) << 3u;
         uint _210 = _209 + _207;
-        uint _225 = WaveReadLaneFirst(asuint(heap_RWBuffer_float4(min(tableSlot(_133 + 1920u), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_197).Load<uint>((min(((_210 < _207) ? _209 : _210), 2147483584u) >> 2u) * 4 + 0))) + (_87 >> 3u)), 134217727u)].xxxx.x));
+        uint packedTile = asuint(heap_RWBuffer_float4(min(tableSlot(_133 + 1920u), 999999u))[min((asuint(asfloat(heap_ByteAddressBuffer(_197).Load<uint>((min(((_210 < _207) ? _209 : _210), 2147483584u) >> 2u) * 4 + 0))) + (_87 >> 3u)), 134217727u)].xxxx.x);
+#ifdef LARP_PC_SHADOW_TILE
+        tile = packedTile;
+#else
+        uint _225 = WaveReadLaneFirst(packedTile);
         _236 = (_225 >> 16u) & 65535u;
         _237 = ((_225 >> 8u) & 255u) << 4u;
         _238 = (_225 & 255u) << 4u;
@@ -320,6 +337,7 @@ void comp_main()
         _236 = 0u;
         _237 = 0u;
         _238 = 0u;
+#endif
     }
     uint _243 = asuint(asfloat(table_lists.Load<uint>((_109 >> 2u) * 4 + 0)));
     uint _251 = rawViewShift(_243);
@@ -332,17 +350,27 @@ void comp_main()
     float _275 = _272.y;
     float _276 = _272.z;
     float _277 = _272.w;
+#ifdef LARP_PC_SHADOW_TILE
+    tile = WaveReadLaneFirst(tile);
+    uint _281 = (tile & 255u) << 4u;
+    uint _282 = ((tile >> 8u) & 255u) << 4u;
+#else
     uint4 _278 = WaveActiveBallot(true);
     uint _280 = firstbitlow(_278.x);
     uint _281 = WaveReadLaneAt(_238, _280);
     uint _282 = WaveReadLaneAt(_237, _280);
+#endif
     uint _283 = _281 + (((_87 << 3u) & 8u) + (_96 % 8u));
     uint _284 = _282 + (((_87 << 1u) & 12u) + ((_96 / 8u) % 4u));
     float _285 = float(_283);
     uint _286 = asuint(_285);
     float _287 = float(_284);
     uint _288 = asuint(_287);
+#ifdef LARP_PC_SHADOW_TILE
+    uint _289 = tile >> 16u;
+#else
     uint _289 = WaveReadLaneAt(_236, _280);
+#endif
     if ((_285 < _273) && (_287 < _275))
     {
         uint _297 = min((((_101 + 352u) >> 5u) << 2u), 2147483584u);
@@ -3320,9 +3348,9 @@ void comp_main()
                                         uint64_t _11202 = (uint64_t(_137) | (uint64_t(_11197) << 32ull)) >> 8ull;
                                         uint _11203 = uint(_11202);
                                         uint _11205 = uint(_11202 >> 32ull);
-                                        uint4 _11206 = WaveActiveBallot(true);
+                                        uint4 _11206 = shadow_first_mask();
                                         uint _11209 = 516u | _3553;
-                                        uint _11211 = WaveReadLaneAt(_11203, firstbitlow(_11206.x));
+                                        uint _11211 = shadow_first(_11203, _11206);
                                         uint64_t _11213 = uint64_t(_11211) << 8ull;
                                         uint _11217 = uint(_11213) | 48u;
                                         uint _11222 = min(((_11217 >> 16u) | ((uint(_11213 >> 32ull) & 255u) << 16u)), 2097151u);
@@ -5140,9 +5168,9 @@ void comp_main()
                                                 uint64_t _23586 = (uint64_t(_137) | (uint64_t(_23581) << 32ull)) >> 8ull;
                                                 uint _23587 = uint(_23586);
                                                 uint _23589 = uint(_23586 >> 32ull);
-                                                uint4 _23590 = WaveActiveBallot(true);
+                                                uint4 _23590 = shadow_first_mask();
                                                 uint _23593 = 516u | _16058;
-                                                uint _23594 = WaveReadLaneAt(_23587, firstbitlow(_23590.x));
+                                                uint _23594 = shadow_first(_23587, _23590);
                                                 uint64_t _23596 = uint64_t(_23594) << 8ull;
                                                 uint _23600 = uint(_23596) | 48u;
                                                 uint _23605 = min(((_23600 >> 16u) | ((uint(_23596 >> 32ull) & 255u) << 16u)), 2097151u);
@@ -8671,8 +8699,8 @@ void comp_main()
                                                     uint64_t _38235 = (uint64_t(_137) | (uint64_t(_38230) << 32ull)) >> 8ull;
                                                     uint _38236 = uint(_38235);
                                                     uint _38238 = uint(_38235 >> 32ull);
-                                                    uint4 _38239 = WaveActiveBallot(true);
-                                                    uint _38242 = WaveReadLaneAt(_38236, firstbitlow(_38239.x));
+                                                    uint4 _38239 = shadow_first_mask();
+                                                    uint _38242 = shadow_first(_38236, _38239);
                                                     uint _38243 = 516u | _30714;
                                                     uint64_t _38245 = uint64_t(_38242) << 8ull;
                                                     uint _38249 = uint(_38245) | 48u;
@@ -10648,8 +10676,8 @@ void comp_main()
                                                             uint64_t _50258 = (uint64_t(_137) | (uint64_t(_50253) << 32ull)) >> 8ull;
                                                             uint _50259 = uint(_50258);
                                                             uint _50261 = uint(_50258 >> 32ull);
-                                                            uint4 _50262 = WaveActiveBallot(true);
-                                                            uint _50265 = WaveReadLaneAt(_50259, firstbitlow(_50262.x));
+                                                            uint4 _50262 = shadow_first_mask();
+                                                            uint _50265 = shadow_first(_50259, _50262);
                                                             uint _50266 = 516u | _43096;
                                                             uint64_t _50268 = uint64_t(_50265) << 8ull;
                                                             uint _50272 = uint(_50268) | 48u;
@@ -14866,9 +14894,9 @@ void comp_main()
                                         uint64_t _66189 = (uint64_t(_137) | (uint64_t(_66184) << 32ull)) >> 8ull;
                                         uint _66190 = uint(_66189);
                                         uint _66192 = uint(_66189 >> 32ull);
-                                        uint4 _66193 = WaveActiveBallot(true);
+                                        uint4 _66193 = shadow_first_mask();
                                         uint _66196 = 516u | _58579;
-                                        uint _66197 = WaveReadLaneAt(_66190, firstbitlow(_66193.x));
+                                        uint _66197 = shadow_first(_66190, _66193);
                                         uint64_t _66199 = uint64_t(_66197) << 8ull;
                                         uint _66203 = uint(_66199) | 48u;
                                         uint _66208 = min(((_66203 >> 16u) | ((uint(_66199 >> 32ull) & 255u) << 16u)), 2097151u);
@@ -16726,9 +16754,9 @@ void comp_main()
                                                 uint64_t _78573 = (uint64_t(_137) | (uint64_t(_78568) << 32ull)) >> 8ull;
                                                 uint _78574 = uint(_78573);
                                                 uint _78576 = uint(_78573 >> 32ull);
-                                                uint4 _78577 = WaveActiveBallot(true);
+                                                uint4 _78577 = shadow_first_mask();
                                                 uint _78580 = 516u | _71042;
-                                                uint _78581 = WaveReadLaneAt(_78574, firstbitlow(_78577.x));
+                                                uint _78581 = shadow_first(_78574, _78577);
                                                 uint64_t _78583 = uint64_t(_78581) << 8ull;
                                                 uint _78587 = uint(_78583) | 48u;
                                                 uint _78592 = min(((_78587 >> 16u) | ((uint(_78583 >> 32ull) & 255u) << 16u)), 2097151u);
@@ -20216,8 +20244,8 @@ void comp_main()
                                                     uint64_t _93175 = (uint64_t(_137) | (uint64_t(_93170) << 32ull)) >> 8ull;
                                                     uint _93176 = uint(_93175);
                                                     uint _93178 = uint(_93175 >> 32ull);
-                                                    uint4 _93179 = WaveActiveBallot(true);
-                                                    uint _93182 = WaveReadLaneAt(_93176, firstbitlow(_93179.x));
+                                                    uint4 _93179 = shadow_first_mask();
+                                                    uint _93182 = shadow_first(_93176, _93179);
                                                     uint _93183 = 516u | _85682;
                                                     uint64_t _93185 = uint64_t(_93182) << 8ull;
                                                     uint _93189 = uint(_93185) | 48u;
@@ -22137,8 +22165,8 @@ void comp_main()
                                                             uint64_t _105152 = (uint64_t(_137) | (uint64_t(_105147) << 32ull)) >> 8ull;
                                                             uint _105153 = uint(_105152);
                                                             uint _105155 = uint(_105152 >> 32ull);
-                                                            uint4 _105156 = WaveActiveBallot(true);
-                                                            uint _105159 = WaveReadLaneAt(_105153, firstbitlow(_105156.x));
+                                                            uint4 _105156 = shadow_first_mask();
+                                                            uint _105159 = shadow_first(_105153, _105156);
                                                             uint _105160 = 516u | _98014;
                                                             uint64_t _105162 = uint64_t(_105159) << 8ull;
                                                             uint _105166 = uint(_105162) | 48u;
@@ -26033,9 +26061,9 @@ void comp_main()
                                     uint64_t _121060 = (uint64_t(_137) | (uint64_t(_121055) << 32ull)) >> 8ull;
                                     uint _121061 = uint(_121060);
                                     uint _121063 = uint(_121060 >> 32ull);
-                                    uint4 _121064 = WaveActiveBallot(true);
+                                    uint4 _121064 = shadow_first_mask();
                                     uint _121067 = 516u | _113493;
-                                    uint _121068 = WaveReadLaneAt(_121061, firstbitlow(_121064.x));
+                                    uint _121068 = shadow_first(_121061, _121064);
                                     uint64_t _121070 = uint64_t(_121068) << 8ull;
                                     uint _121074 = uint(_121070) | 48u;
                                     uint _121079 = min(((_121074 >> 16u) | ((uint(_121070 >> 32ull) & 255u) << 16u)), 2097151u);
@@ -27768,9 +27796,9 @@ void comp_main()
                                             uint64_t _133389 = (uint64_t(_137) | (uint64_t(_133384) << 32ull)) >> 8ull;
                                             uint _133390 = uint(_133389);
                                             uint _133392 = uint(_133389 >> 32ull);
-                                            uint4 _133393 = WaveActiveBallot(true);
+                                            uint4 _133393 = shadow_first_mask();
                                             uint _133396 = 516u | _125889;
-                                            uint _133397 = WaveReadLaneAt(_133390, firstbitlow(_133393.x));
+                                            uint _133397 = shadow_first(_133390, _133393);
                                             uint64_t _133399 = uint64_t(_133397) << 8ull;
                                             uint _133403 = uint(_133399) | 48u;
                                             uint _133408 = min(((_133403 >> 16u) | ((uint(_133399 >> 32ull) & 255u) << 16u)), 2097151u);
@@ -31116,8 +31144,8 @@ void comp_main()
                                                 uint64_t _147796 = (uint64_t(_137) | (uint64_t(_147791) << 32ull)) >> 8ull;
                                                 uint _147797 = uint(_147796);
                                                 uint _147799 = uint(_147796 >> 32ull);
-                                                uint4 _147800 = WaveActiveBallot(true);
-                                                uint _147803 = WaveReadLaneAt(_147797, firstbitlow(_147800.x));
+                                                uint4 _147800 = shadow_first_mask();
+                                                uint _147803 = shadow_first(_147797, _147800);
                                                 uint _147804 = 516u | _140448;
                                                 uint64_t _147806 = uint64_t(_147803) << 8ull;
                                                 uint _147810 = uint(_147806) | 48u;
@@ -32928,8 +32956,8 @@ void comp_main()
                                                         uint64_t _159715 = (uint64_t(_137) | (uint64_t(_159710) << 32ull)) >> 8ull;
                                                         uint _159716 = uint(_159715);
                                                         uint _159718 = uint(_159715 >> 32ull);
-                                                        uint4 _159719 = WaveActiveBallot(true);
-                                                        uint _159722 = WaveReadLaneAt(_159716, firstbitlow(_159719.x));
+                                                        uint4 _159719 = shadow_first_mask();
+                                                        uint _159722 = shadow_first(_159716, _159719);
                                                         uint _159723 = 516u | _152624;
                                                         uint64_t _159725 = uint64_t(_159722) << 8ull;
                                                         uint _159729 = uint(_159725) | 48u;
