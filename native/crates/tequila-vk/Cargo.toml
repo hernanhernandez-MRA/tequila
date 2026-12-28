@@ -1,0 +1,27 @@
+[package]
+name = "tequila-vk"
+description = "Vulkan directly: the card, what it can, and DXIL to SPIR-V (docs/vulkan-route-plan.md §5–§6)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+# Links dxil-spirv's C API (`dxil_spirv_c.h`). Needs `TEQUILA_DXIL_SPIRV_DIR`
+# at build time: the directory holding `libdxil-spirv-c-shared` and the header.
+dxil = []
+
+[dependencies]
+ash.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[[bin]]
+name = "make-spv"
+path = "src/bin/make-spv.rs"
+required-features = ["dxil"]
+
+[lints]
+workspace = true
