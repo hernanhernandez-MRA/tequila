@@ -289,7 +289,7 @@ pub(crate) fn facts() -> Facts {
 }
 
 #[cfg(not(windows))]
-fn facts() -> Facts {
+pub(crate) fn facts() -> Facts {
     let (gpu, vendor, vram_gb, nvidia_driver, adapters) = crate::hardware::linux_facts();
     Facts {
         gpu,
